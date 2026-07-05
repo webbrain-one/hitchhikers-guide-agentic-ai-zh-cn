@@ -1,0 +1,414 @@
+\chapter{奖励模型训练}
+\label{sec:reward-models}
+
+奖励模型是人类偏好与 RL 训练信号之间的桥梁。训练良好的奖励模型是 RLHF 成功的关键；训练不佳则会导致奖励黑客（reward hacking）和未对齐行为。本章介绍奖励模型的理论基础、实用训练技巧和架构选择。
+
+\section{Bradley-Terry 模型 --- 完整推导}
+\label{sec:bradley-terry}
+
+Bradley-Terry 模型~\cite{bradley1952rank}是成对偏好学习的标准概率框架。给定同一提示 $q$ 的两个回答 $y_1$ 和 $y_2$，该模型假设：
+
+\[
+P(y_1 \succ y_2 \mid q) = \sigma(r(y_1, q) - r(y_2, q))
+    = \frac{e^{r(y_1,q)}}{e^{r(y_1,q)} + e^{r(y_2,q)}},
+\]
+
+其中 $r: \mathcal{Y} \times \mathcal{Q} \to \mathbb{R}$ 是标量奖励函数，$\sigma$ 是 sigmoid 函数。
+
+\subsubsection*{最大似然估计}
+\label{maximum-likelihood-estimation}
+
+给定由偏好对组成的数据集 $\mathcal{D} = \{(q^{(k)}, y_w^{(k)}, y_l^{(k)})\}_{k=1}^N$，MLE 目标为：
+
+\[
+\mathcal{L}_{\text{BT}}(\phi) =
+    -\frac{1}{N}\sum_{k=1}^N \log \sigma\!\bigl(r_\phi(y_w^{(k)}, q^{(k)}) - r_\phi(y_l^{(k)}, q^{(k)})\bigr),
+\]
+
+其中 $r_\phi$ 是由 $\phi$ 参数化的神经网络。这是一个二元交叉熵损失，其中“正类”是被偏好的回答。
+
+\begin{keybox}[Bradley-Terry 假设]
+\begin{enumerate}
+  \item 偏好是\emph{传递的}：如果 $y_1 \succ y_2$ 且 $y_2 \succ y_3$，则 $y_1 \succ y_3$。
+  \item 偏好由一个\emph{标量}奖励决定（没有多维偏好）。
+  \item 偏好概率只取决于奖励的\emph{差值}。
+  \item 不同成对样本之间的偏好是\emph{独立的}（没有标注者效应）。
+\end{enumerate}
+
+这些假设在实践中经常被违反，因此需要 Plackett-Luce 排序模型和多维奖励模型等扩展。
+\end{keybox}
+
+\subsubsection*{间隔损失扩展}
+\label{margin-loss-extension}
+
+一种常见扩展会加入间隔 $m$，确保胜出回答和落败回答的奖励之间至少存在一定差距：
+
+\[
+\mathcal{L}_{\text{margin}} =
+    -\frac{1}{N}\sum_{k=1}^N \log \sigma\!\bigl(r_\phi(y_w^{(k)}, q^{(k)}) - r_\phi(y_l^{(k)}, q^{(k)}) - m\bigr).
+\]
+
+\section{奖励模型架构}
+\label{sec:rm-architectures}
+
+\begin{intuitionbox}[LLM 上的分类头]
+标准奖励模型架构会以一个预训练 LLM 为基础，将语言建模头（把隐藏状态映射到词表 logits）替换为标量回归头（把最终隐藏状态映射到单个奖励值）。
+\end{intuitionbox}
+
+该架构由以下部分组成：
+
+\begin{enumerate}
+  \item \textbf{主干网络（Backbone）}：预训练 LLM（例如 Llama、Mistral），用于把提示-回答对编码为一串隐藏状态。
+  \item \textbf{池化（Pooling）}：抽取最后一个 token 位置的隐藏状态（对于 decoder-only 模型），或抽取 \texttt{[CLS]} token（对于 encoder 模型）。
+  \item \textbf{回归头}：线性层 $W \in \mathbb{R}^{d \times 1}$，将池化后的隐藏状态映射为标量奖励。
+\end{enumerate}
+
+\begin{examplebox}[TRL 中的奖励模型训练]
+\begin{lstlisting}[style=pythonstyle]
+from trl import RewardConfig, RewardTrainer
+from transformers import AutoModelForSequenceClassification
+
+# Load model with scalar head (num_labels=1)
+model = AutoModelForSequenceClassification.from_pretrained(
+    "meta-llama/Llama-3.1-8B-Instruct",
+    num_labels=1,
+)
+
+config = RewardConfig(
+    output_dir="reward_model",
+    per_device_train_batch_size=4,
+    gradient_accumulation_steps=4,
+    learning_rate=1e-5,
+    num_train_epochs=1,
+    # Margin loss
+    center_rewards_coefficient=0.01,
+)
+
+trainer = RewardTrainer(
+    model=model,
+    args=config,
+    train_dataset=dataset,  # must have chosen/rejected columns
+)
+trainer.train()
+\end{lstlisting}
+\end{examplebox}
+
+\section{奖励模型训练技巧}
+\label{sec:rm-tricks}
+
+\subsubsection*{奖励中心化}
+\label{reward-centering}
+
+奖励模型的原始输出可以有任意尺度和偏移。对奖励做中心化（减去均值）可以稳定 RL 训练：
+
+\[
+r_{\text{centered}}(y, q) = r_\phi(y, q) - \mathbb{E}_{y' \sim \pi_\theta}[r_\phi(y', q)].
+\]
+
+在 TRL 中，这通过 \texttt{center\_rewards\_coefficient} 参数实现。它会向奖励模型损失中加入一个正则项，用来惩罚非零均值奖励。
+
+\subsubsection*{长度偏差校正}
+\label{length-bias-correction}
+
+奖励模型存在一个已知的\emph{长度偏差}：无论质量如何，都倾向于给更长的回答分配更高奖励。可以通过以下方式校正：
+
+\begin{enumerate}
+  \item \textbf{长度归一化}：将奖励除以回答长度。
+  \item \textbf{长度受控训练}：把长度作为特征纳入训练，并训练模型对长度不敏感。
+  \item \textbf{校准}：使用事后回归移除长度效应。
+\end{enumerate}
+
+\subsubsection*{间隔损失}
+\label{margin-losses}
+
+在 Bradley-Terry 损失中加入间隔 $m$，可以确保奖励模型为被偏好和不被偏好的回答打出有实质差异的分数：
+
+\[
+\mathcal{L}_{\text{margin}} = \max\!\bigl(0,\; m - (r_w - r_l)\bigr).
+\]
+
+\section{过程奖励模型 vs.~结果奖励模型}
+\label{sec:prm-orm}
+
+\begin{keybox}[PRM 与 ORM 对比]
+\begin{tabular}{@{}lp{5cm}p{8cm}@{}}
+\toprule
+\textbf{属性} & \textbf{ORM} & \textbf{PRM} \\
+\midrule
+奖励信号 & 仅最终答案 & 每个推理步骤 \\
+训练数据 & (prompt, answer, correct?) & (prompt, steps, step labels) \\
+标注成本 & 低 & 高 \\
+信用分配 & 稀疏 & 密集 \\
+奖励黑客 & 更容易被利用 & 更难被利用 \\
+最适合 & 简单任务 & 多步推理 \\
+模型推理成本 & 低 & 高（为每一步打分） \\
+\bottomrule
+\end{tabular}
+\end{keybox}
+
+\begin{intuitionbox}[何时使用 PRM]
+过程奖励模型在以下情况中最有价值：
+
+\begin{itemize}
+  \item 任务需要多步推理（数学、代码、逻辑）。
+  \item 最终答案是二元的（正确/错误），但中间步骤质量不同。
+  \item 你希望将奖励模型用于\emph{搜索}（例如使用步骤分数的 beam search）。
+  \item 你能获得步骤级标注（或能够自动生成）。
+\end{itemize}
+
+对于简单任务（情感、毒性、事实性），ORM 已经足够，而且成本低得多。
+\end{intuitionbox}
+
+\begin{examplebox}[LLM 的 RLHF 中的 PBRS]
+\textbf{原始奖励}：二元正确性（最终答案正确则为 1，否则为 0）--- 对多步推理来说极其稀疏。
+
+\textbf{势函数}：$\Phi(s) =$ 来自验证器的部分分数（例如逻辑有效的中间推理步骤所占比例）。
+
+\textbf{塑形奖励}：智能体会为每个有效推理步骤获得增量信号，同时仍然保证最优策略依然会最大化最终答案的正确性。
+
+\textbf{实际实现}：
+
+\begin{itemize}
+  \item 为思维链中的每一步打分的过程奖励模型（PRM）
+  \item 代码生成中的中间编译检查
+  \item 多部分答案的部分匹配分数
+\end{itemize}
+
+这是 Potential-Based Reward Shaping（PBRS）~\cite{ng1999policy}在 LLM 场景中的直接应用---塑形奖励会保留最优策略这一理论保证，使 PRM 成为推理任务中引入密集奖励的一种有理论依据的方法。
+\end{examplebox}
+
+\subsubsection*{自动 PRM 标注}
+\label{automatic-prm-annotation}
+
+步骤级标注可以通过以下方式自动生成：
+
+\begin{enumerate}
+  \item \textbf{蒙特卡洛 rollout}：对每个中间步骤采样多个补全，并使用最终到达正确答案的比例作为步骤奖励。
+  \item \textbf{LLM-as-judge}：使用强 LLM 评估每个步骤。
+  \item \textbf{形式化验证}：对于数学/代码，使用验证器检查每个步骤。
+\end{enumerate}
+
+\section{RLVR 的基于规则的奖励}
+\label{sec:rule-based-rewards}
+
+基于可验证奖励的强化学习（RLVR）使用确定性的、基于规则的奖励函数，而不是学得的奖励模型。这大幅减少了奖励黑客（虽然模型仍可能利用格式技巧、边界情况或记忆测试用例），也是 DeepSeek-R1~\cite{deepseek2025r1}采用的方法。
+
+\begin{examplebox}[TRL 中的基于规则的奖励函数]
+\begin{lstlisting}[style=pythonstyle]
+import re
+
+def format_reward(completions, **kwargs):
+    """Reward for using <think>...</think><answer>...</answer> format."""
+    rewards = []
+    pattern = r"<think>.*?</think>\s*<answer>.*?</answer>"
+    for completion in completions:
+        text = completion[0]["content"]
+        rewards.append(1.0 if re.fullmatch(pattern, text, re.DOTALL) else 0.0)
+    return rewards
+
+def correctness_reward(completions, ground_truth, **kwargs):
+    """Reward for correct final answer."""
+    rewards = []
+    for completion, gt in zip(completions, ground_truth):
+        text = completion[0]["content"]
+        match = re.search(r"<answer>(.*?)</answer>", text, re.DOTALL)
+        if match:
+            answer = match.group(1).strip()
+            rewards.append(1.0 if answer == gt else 0.0)
+        else:
+            rewards.append(0.0)
+    return rewards
+
+def code_execution_reward(completions, test_cases, **kwargs):
+    """Reward for code that passes test cases."""
+    import subprocess, tempfile, os
+    rewards = []
+    for completion, tests in zip(completions, test_cases):
+        code = completion[0]["content"]
+        passed = 0
+        for test in tests:
+            with tempfile.NamedTemporaryFile(
+                mode="w", suffix=".py", delete=False
+            ) as f:
+                f.write(code + "\n" + test)
+                fname = f.name
+            try:
+                result = subprocess.run(
+                    ["python", fname], capture_output=True,
+                    timeout=5, text=True
+                )
+                passed += int(result.returncode == 0)
+            except Exception:
+                pass
+            finally:
+                os.unlink(fname)
+        rewards.append(passed / len(tests))
+    return rewards
+\end{lstlisting}
+\end{examplebox}
+
+\begin{warningbox}[基于规则的奖励陷阱]
+\begin{itemize}
+  \item \textbf{格式博弈}：模型学会生成正确格式，却没有生成正确内容。应始终组合格式奖励和正确性奖励。
+  \item \textbf{测试用例泄漏}：如果测试用例出现在训练数据中，模型就会记住这些用例。
+  \item \textbf{超时利用}：模型可能生成会超时的代码（以避免失败）。应使用严格超时，并显式惩罚超时。
+  \item \textbf{奖励稀疏性}：二元奖励（0/1）对于复杂任务可能过于稀疏。可以考虑部分分数或中间奖励。
+\end{itemize}
+\end{warningbox}
+
+\section{多目标奖励 --- 组合策略}
+\label{sec:multi-objective-rewards}
+
+使用多个奖励信号训练时，组合策略会显著影响最终得到的策略。
+
+\begin{keybox}[多奖励组合策略]
+\begin{enumerate}
+  \item \textbf{加权求和}：$r = \sum_n w_n r_n$。简单，但对尺度敏感。
+  \item \textbf{先归一化再求和（GDPO）}：在组内将每个奖励归一化为零均值和单位方差，然后按权重求和。尺度不变。
+  \item \textbf{字典序}：按优先级顺序优化奖励；只有在高优先级奖励打平时，才考虑低优先级奖励。
+  \item \textbf{约束式}：在满足次级奖励约束的前提下最大化主奖励。
+  \item \textbf{Pareto}：维护策略的 Pareto 前沿，并根据偏好选择。
+\end{enumerate}
+\end{keybox}
+
+\begin{examplebox}[TRL 中的多奖励训练]
+\begin{lstlisting}[style=pythonstyle]
+from trl import GRPOConfig, GRPOTrainer
+
+config = GRPOConfig(
+    # GDPO: normalise each reward independently
+    multi_objective_aggregation="normalize_then_sum",
+    reward_weights=[1.0, 0.3, 0.1],  # correctness, format, length
+    num_generations=8,
+)
+
+trainer = GRPOTrainer(
+    model=model,
+    reward_funcs=[
+        correctness_reward,
+        format_reward,
+        length_penalty_reward,
+    ],
+    args=config,
+    train_dataset=dataset,
+)
+\end{lstlisting}
+\end{examplebox}
+
+\section{Listwise 基于排序的奖励}
+\label{listwise-rank-based-rewards}
+
+Bradley-Terry 模型处理的是\emph{成对}偏好（$y_w \succ y_l$），但许多实际场景会同时涉及多个回答的排序。Listwise 奖励模型从完整排序中学习，可以提供更丰富的训练信号，并支持更好的校准。
+
+\subsubsection*{动机：超越成对比较}
+\label{motivation-beyond-pairwise}
+
+\begin{intuitionbox}[为什么使用 Listwise？]
+\begin{itemize}
+  \item \textbf{更丰富的信号}：$K$ 个回答的排序包含 $\binom{K}{2}$ 个隐含成对比较，同时也捕捉\emph{相对间隔}（第 1 名比第 3 名好多少）。
+  \item \textbf{更好的校准}：成对 BT 模型只学习奖励的\emph{差值}；listwise 模型会学习绝对奖励尺度。
+  \item \textbf{天然适配 GRPO}：GRPO 会为每个提示生成 $N$ 个回答并对其排序---listwise 奖励直接对齐这一工作流。
+  \item \textbf{标注者效率}：给 5 个回答排序，比独立标注所有 10 个可能的成对比较更快。
+\end{itemize}
+\end{intuitionbox}
+
+\subsubsection*{Plackett-Luce 模型}
+\label{plackett-luce-model}
+
+Plackett-Luce（PL）模型~\cite{plackett1975analysis}是 Bradley-Terry 模型在完整排序场景下的标准扩展。给定 $K$ 个回答 $y_1, \ldots, y_K$ 以及排序 $\pi$（其中 $\pi(1)$ 是最佳回答）：
+
+\begin{keybox}[Plackett-Luce 似然]
+\[
+P(\pi \mid q) = \prod_{i=1}^{K} \frac{e^{r_\phi(y_{\pi(i)}, q)}}{\sum_{j=i}^{K} e^{r_\phi(y_{\pi(j)}, q)}}
+\]
+\textbf{直觉}：依次选择剩余项中的最佳项。在每一步，选择项 $\pi(i)$ 的概率是在剩余项上的 softmax。
+
+\textbf{损失函数}：
+\[
+\mathcal{L}_{\text{PL}}(\phi) = -\frac{1}{|\mathcal{D}|} \sum_{(q, \pi) \in \mathcal{D}} \sum_{i=1}^{K-1} \left[ r_\phi(y_{\pi(i)}, q) - \log \sum_{j=i}^{K} e^{r_\phi(y_{\pi(j)}, q)} \right]
+\]
+\end{keybox}
+
+\begin{intuitionbox}[Plackett-Luce 可约化为 Bradley-Terry]
+当 $K=2$ 时，PL 模型给出：$P(y_1 \succ y_2) = \frac{e^{r(y_1)}}{e^{r(y_1)} + e^{r(y_2)}} = \sigma(r(y_1) - r(y_2))$ --- 这正是 Bradley-Terry 模型。PL 是它的严格推广。
+\end{intuitionbox}
+
+\subsubsection*{ListMLE 与基于排序的损失}
+\label{listmle-and-rank-based-losses}
+
+\begin{keybox}[Listwise 损失函数]
+\begin{itemize}
+  \item \textbf{ListMLE}~\cite{xia2008listwise}：直接最大化真实排序的 PL 似然。简单且有效。
+  \item \textbf{ListNet}~\cite{cao2007listnet}：最小化模型 top-1 概率分布与真实分布之间的 KL 散度：
+\[
+\mathcal{L}_{\text{ListNet}} = -\sum_{i=1}^{K} P_{\text{true}}(y_i \text{ 为最佳}) \cdot \log P_{\text{model}}(y_i \text{ 为最佳})
+\]
+ 其中 $P_{\text{model}}(y_i \text{ 为最佳}) = \frac{e^{r_\phi(y_i)}}{\sum_j e^{r_\phi(y_j)}}$。
+  \item \textbf{LambdaRank}~\cite{burges2006lambdarank}：按排序指标变化（例如 NDCG）加权成对梯度。当排序质量在顶部更重要时很有用。
+  \item \textbf{RankNet}~\cite{burges2005ranknet}：对所有成对样本求和的成对交叉熵---等价于对从排序中抽取的全部 $\binom{K}{2}$ 个成对样本应用 BT。
+\end{itemize}
+\end{keybox}
+
+\subsubsection*{用于 GRPO 和拒绝采样的 Listwise 奖励}
+\label{listwise-rewards-for-grpo-and-rejection-sampling}
+
+\begin{keybox}[与 GRPO 集成]
+GRPO 会自然地产生带排序的组：对于每个提示，$N$ 个回答会被打分并排序。listwise 奖励模型可以直接在这些排序上训练：
+
+\begin{enumerate}
+  \item \textbf{生成}：从策略中为每个提示采样 $N=8$ 个回答。
+  \item \textbf{排序}：使用已有奖励模型（或人类标注者）生成完整排序 $\pi$。
+  \item \textbf{训练 listwise RM}：在 $(q, \pi)$ 元组上优化 PL 损失。
+  \item \textbf{用于 GRPO}：listwise RM 为每个回答分配标量奖励 $r(y_i, q)$；GRPO 将优势计算为 $\hat{A}_i = (r_i - \mu) / \sigma$。
+\end{enumerate}
+
+\textbf{相对成对方法的优势}：listwise RM 会同时看到全部 $N$ 个回答，从而学到第 1 名应该比第 $N$ 名有高得多的奖励（而不只是“比另一个回答略好”）。
+\end{keybox}
+
+\subsubsection*{实践注意事项}
+\label{practical-considerations}
+
+\begin{warningbox}[Listwise 训练挑战]
+\begin{itemize}
+  \item \textbf{标注成本}：完整排序成本很高。部分排序（8 个中取 top-3）可以在质量损失很小的情况下降低成本。
+  \item \textbf{并列}：真实排序经常存在并列。可使用针对并列的 Plackett-Luce 扩展：为并列项分配相同概率质量。
+  \item \textbf{位置偏差}：标注者倾向于偏好先展示的项目。应随机化展示顺序，并训练去偏。
+  \item \textbf{列表长度}：通常在 $K=4$--8 上训练。更长列表（$K>16$）会增加噪声，收益不大。
+  \item \textbf{一致性}：不同标注者给出的排序可能不一致。可使用标注者间一致性（$\kappa > 0.6$）作为质量过滤器。
+\end{itemize}
+\end{warningbox}
+
+\begin{examplebox}[Plackett-Luce 训练代码]
+\begin{lstlisting}[style=pythonstyle]
+import torch
+import torch.nn.functional as F
+
+def plackett_luce_loss(rewards, rankings):
+    """
+    Args:
+        rewards: (batch, K) - predicted scalar rewards for K responses
+        rankings: (batch, K) - ground-truth ranking indices (0 = best)
+    Returns:
+        scalar loss
+    """
+    batch_size, K = rewards.shape
+    # Sort rewards by ground-truth ranking order
+    sorted_rewards = torch.gather(rewards, 1, rankings)  # (batch, K)
+
+    # PL log-likelihood: sum over positions
+    loss = 0.0
+    for i in range(K - 1):
+        # Log-softmax over remaining items (position i to K)
+        remaining = sorted_rewards[:, i:]           # (batch, K-i)
+        log_probs = remaining[:, 0] - torch.logsumexp(remaining, dim=1)
+        loss -= log_probs.mean()
+
+    return loss / (K - 1)
+
+# Example: 8 responses per prompt, ranked by annotator
+rewards = reward_model(responses)          # (batch, 8)
+rankings = torch.argsort(human_scores, descending=True)  # best first
+loss = plackett_luce_loss(rewards, rankings)
+loss.backward()
+\end{lstlisting}
+\end{examplebox}

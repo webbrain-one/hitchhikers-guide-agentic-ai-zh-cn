@@ -1,0 +1,609 @@
+\chapter{强化学习入门}
+\label{sec:rl}
+
+强化学习（Reinforcement Learning，RL）是这样一种范式：\textbf{智能体}通过与\textbf{环境}交互来学习做出序贯决策，接收\textbf{奖励}作为反馈，并优化其\textbf{策略}，以最大化随时间累积的奖励~\cite{sutton2018reinforcement}。不同于监督学习（它需要带标签的输入--输出对），RL 通过\emph{试错}发现最优行为。
+
+\begin{figure}[ht!]
+\centering
+\includegraphics[width=0.85\textwidth]{figures/fig_020_fig20.png}
+\caption{强化学习概览：智能体与环境交互，接收奖励作为反馈，并通过试错更新其策略。不同于从带标签样本对中学习的监督学习，RL 通过经验最大化奖励来学习应该做什么。}
+\end{figure}
+
+\section{马尔可夫决策过程（MDP）}
+\label{the-markov-decision-process-mdp}
+
+马尔可夫决策过程（MDP）是一个五元组 $(S, A, P, R, \gamma)$：
+
+\begin{itemize}
+  \item $S$: 状态空间 --- 环境所有可能的配置
+  \item $A$: 动作空间 --- 智能体可用的所有动作
+  \item $P(s'|s, a)$: 转移函数 --- 在状态 $s$ 执行动作 $a$ 后到达状态 $s'$ 的概率
+  \item $R(s, a, s')$: 奖励函数 --- 一次转移的即时标量反馈
+  \item $\gamma \in [0, 1]$: 折扣因子 --- 相对于即时奖励，未来奖励被赋予多大权重
+\end{itemize}
+
+\textbf{马尔可夫性质}: 未来只取决于当前状态，而不取决于历史：
+\[
+P(s_{t+1} | s_t, a_t, s_{t-1}, a_{t-1}, \ldots) = P(s_{t+1} | s_t, a_t)
+\]
+这使问题变得可处理。
+
+\begin{intuitionbox}[智能体--环境交互循环]
+在每个时间步 $t$：
+
+\begin{enumerate}
+  \item 智能体观测状态 $s_t$
+  \item 智能体根据策略 $\pi(a|s)$ 选择动作 $a_t$
+  \item 环境转移到 $s_{t+1} \sim P(\cdot|s_t, a_t)$
+  \item 智能体接收奖励 $r_t = R(s_t, a_t, s_{t+1})$
+  \item 重复，直到达到终止状态或时域长度 $T$
+\end{enumerate}
+\end{intuitionbox}
+
+\section{核心概念与定义}
+\label{core-concepts-and-definitions}
+
+\textbf{策略} $\pi(a|s)$: 从状态到动作概率的映射。确定性策略：$a = \pi(s)$。随机策略：$a \sim \pi(\cdot|s)$。
+
+\textbf{回报}（累积折扣回报）:
+\begin{equation}
+G_t = \sum_{k=0}^{\infty} \gamma^k r_{t+k} = r_t + \gamma r_{t+1} + \gamma^2 r_{t+2} + \cdots
+\end{equation}
+
+\textbf{价值函数}（在策略 $\pi$ 下，从状态 $s$ 出发的期望回报）:
+\begin{equation}
+V^\pi(s) = \mathbb{E}_\pi\left[G_t \mid s_t = s\right] = \mathbb{E}_\pi\left[\sum_{k=0}^{\infty} \gamma^k r_{t+k} \mid s_t = s\right]
+\end{equation}
+
+\textbf{动作价值函数}（从状态 $s$ 出发，采取动作 $a$，随后遵循 $\pi$ 的期望回报）:
+\begin{equation}
+Q^\pi(s, a) = \mathbb{E}_\pi\left[G_t \mid s_t = s, a_t = a\right]
+\end{equation}
+
+\textbf{优势函数}（动作 $a$ 相比平均水平好多少）:
+\begin{equation}
+A^\pi(s, a) = Q^\pi(s, a) - V^\pi(s)
+\end{equation}
+
+\textbf{Bellman 方程}（递归关系）:
+\begin{align}
+V^\pi(s) &= \sum_a \pi(a|s) \sum_{s'} P(s'|s,a)\left[R(s,a,s') + \gamma V^\pi(s')\right] \\
+Q^\pi(s,a) &= \sum_{s'} P(s'|s,a)\left[R(s,a,s') + \gamma \sum_{a'} \pi(a'|s') Q^\pi(s', a')\right]
+\end{align}
+
+\begin{keybox}[最优策略与 Bellman 最优性]
+最优策略 $\pi^*$ 满足：
+\begin{equation}
+V^*(s) = \max_a \sum_{s'} P(s'|s,a)\left[R(s,a,s') + \gamma V^*(s')\right]
+\end{equation}
+
+\begin{equation}
+Q^*(s,a) = \sum_{s'} P(s'|s,a)\left[R(s,a,s') + \gamma \max_{a'} Q^*(s', a')\right]
+\end{equation}
+一旦已知 $Q^*$，最优策略就很简单：$\pi^*(s) = \arg\max_a Q^*(s,a)$。
+\end{keybox}
+
+\newpage
+\section{强化学习方法分类}
+\label{taxonomy-of-rl-methods}
+
+强化学习算法可以沿多个维度分类。理解这个分类体系有助于为给定问题选择合适的方法。
+
+\begin{figure}[ht!]
+\centering
+\includegraphics[width=0.85\textwidth]{figures/fig_021_fig21.png}
+\end{figure}
+
+\begin{keybox}[关键分类维度]
+\textbf{无模型与基于模型}:
+
+\begin{itemize}
+  \item \textbf{无模型}: 直接从经验中学习策略或价值函数。不需要知道环境动态。对 LLM 最实用（语言动态难以建模）。
+  \item \textbf{基于模型}: 学习或使用环境转移 $P(s'|s,a)$ 的模型。可以提前规划。样本效率更高，但需要准确的模型。
+\end{itemize}
+
+\textbf{基于价值与基于策略}:
+
+\begin{itemize}
+  \item \textbf{基于价值}: 学习 $Q(s,a)$ 或 $V(s)$，再把策略推导为 $\arg\max_a Q(s,a)$。适用于离散且较小的动作空间（例如 Atari）。面对连续或大型动作空间时较困难。
+  \item \textbf{基于策略}: 直接参数化并优化 $\pi_\theta(a|s)$。适合连续或高维动作空间。对 LLM 必不可少（词表 = 32K--128K 个动作）。
+  \item \textbf{Actor-Critic}: 结合二者 --- 策略（actor）提出动作，价值函数（critic）评估这些动作。面向 LLM 的 PPO 属于 actor-critic。
+\end{itemize}
+
+\textbf{同策略与离策略}:
+
+\begin{itemize}
+  \item \textbf{同策略}: 从\emph{当前}策略生成的数据中学习。每次更新后都必须重新生成数据。示例：REINFORCE、PPO、A2C。稳定性更好，但样本效率较低。
+  \item \textbf{离策略}: 从\emph{任意}策略（包括旧版本或其他智能体）生成的数据中学习。可以复用过去经验。示例：Q-learning、DQN、SAC。样本效率更高，但更难稳定。
+\end{itemize}
+\end{keybox}
+
+\section{时序差分（TD）学习}
+\label{temporal-difference-td-learning}
+
+TD 学习~\cite{sutton1988learning}采用自举 --- 它使用其他价值估计来更新价值估计，而不需要等待完整回合结束。
+
+\subsection{理解 TD 误差：作为学习信号的“惊讶”}
+\label{understanding-td-error-surprise-as-a-learning-signal}
+
+\textbf{TD 误差}衡量的是智能体对未来奖励的\textbf{当前估计}，与执行一步之后\textbf{新更新的估计}之间的差异。简单说，它就是智能体\emph{原以为}会发生什么，与\emph{实际}发生了什么加上它接下来预期会得到什么之间的差。它表示智能体的“惊讶”。
+
+\begin{examplebox}[直觉：驾驶类比]
+想象你正在开车回家，并预计这趟路需要 30 分钟。
+
+\begin{itemize}
+  \item \textbf{预测}: 总共 30 分钟。
+  \item \textbf{实际变化}: 10 分钟后，你遇到了意外道路施工。GPS 更新后显示，你现在还剩 35 分钟路程。
+  \item \textbf{TD 误差}: 现在的总预期时间是 45 分钟（已过 10 分钟 + 剩余 35 分钟）。新估计（45 分钟）与旧估计（30 分钟）之间的差就是\textbf{+15 分钟 TD 误差}。你会利用这种“惊讶”在下次调整路线。
+\end{itemize}
+
+\textbf{正 TD 误差}意味着结果好于预期 $\rightarrow$ 提高该状态的价值。
+
+\textbf{负 TD 误差}意味着结果差于预期 $\rightarrow$ 降低该状态的价值。
+\end{examplebox}
+
+\subsection{时序差分（TD）误差公式}
+\label{the-td-error-formula}
+
+\begin{equation}
+\boxed{\delta_t = R_{t+1} + \gamma V(S_{t+1}) - V(S_t)}
+\end{equation}
+
+\begin{itemize}
+  \item $R_{t+1}$: 执行动作后收到的\textbf{即时奖励}。
+  \item $\gamma V(S_{t+1})$: 下一状态的估计\textbf{折扣价值}（智能体预期从下一状态开始能得到什么，并按折扣因子 $\gamma$ 缩放）。
+  \item $V(S_t)$: 当前状态价值的\textbf{原始估计}。
+\end{itemize}
+
+组合项 $(R_{t+1} + \gamma V(S_{t+1}))$ 称为 \textbf{TD 目标}。因此：
+\begin{equation}
+\text{TD 误差} = \text{TD 目标} - \text{旧估计}
+\end{equation}
+
+\subsection{智能体如何使用 TD 误差}
+\label{how-the-agent-uses-td-error}
+
+智能体调整自己的价值函数，使 TD 误差趋近于零：
+\begin{equation}
+\boxed{V(S_t) \leftarrow V(S_t) + \alpha \cdot \delta_t}
+\end{equation}
+
+\begin{itemize}
+  \item 如果 $\delta_t > 0$: 结果好于预测 $\rightarrow$ 提高 $V(S_t)$，让智能体寻求这个状态。
+  \item 如果 $\delta_t < 0$: 结果差于预测 $\rightarrow$ 降低 $V(S_t)$，让智能体避开这个状态。
+  \item 如果 $\delta_t = 0$: 预测完全正确 $\rightarrow$ 不需要更新（收敛）。
+\end{itemize}
+
+\begin{intuitionbox}[TD 与蒙特卡洛]
+\textbf{蒙特卡洛}: 等到回合结束，使用实际回报 $G_t$。无偏但方差高（单条完整轨迹可能不具代表性）。
+
+\textbf{TD}: 每一步之后使用估计的未来价值 $\gamma V(s_{t+1})$ 进行更新。有偏（取决于 $V$ 的准确性），但方差低得多（一步更新，不会累积噪声）。
+
+\textbf{TD($\lambda$)}: 在 TD(0) 与蒙特卡洛之间插值。$\lambda=0$: 纯 TD。$\lambda=1$: 纯 MC。这正是 GAE 为 PPO 所做的事情（使用 $\lambda=0.95$）。
+\end{intuitionbox}
+
+\textbf{TD 目标}: $y_t = r_t + \gamma V(s_{t+1})$ --- 我们要朝其移动的“更好估计”。
+
+\textbf{多步 TD}（n-step 回报）:
+\begin{equation}
+G_t^{(n)} = r_t + \gamma r_{t+1} + \cdots + \gamma^{n-1} r_{t+n-1} + \gamma^n V(s_{t+n})
+\end{equation}
+
+\section{价值型方法：Q-learning}
+\label{q-learning}
+
+Q-learning~\cite{watkins1989learning}是基础性的\textbf{离策略、基于价值}算法。不管当前遵循的策略是什么，它都会直接学习最优 $Q^*$。
+
+\textbf{更新规则}:
+\begin{equation}
+\boxed{Q(s_t, a_t) \leftarrow Q(s_t, a_t) + \alpha\left[r_t + \gamma \max_{a'} Q(s_{t+1}, a') - Q(s_t, a_t)\right]}
+\end{equation}
+
+\begin{intuitionbox}[为什么 Q-learning 是离策略]
+更新使用 $\max_{a'} Q(s_{t+1}, a')$ --- 下一状态中\emph{最佳}动作的价值，而不管智能体实际采取了哪个动作。这意味着目标总是在最优策略下计算的，即使行为策略正在随机探索（$\epsilon$-greedy）。
+
+这就是为什么 Q-learning 可以从回放缓冲区、示范或任何经验来源学习。数据不需要来自当前策略。
+\end{intuitionbox}
+
+\textbf{SARSA}~\cite{rummery1994online}（同策略替代方案）: 使用\emph{实际采取的}动作，而不是最大值：
+\begin{equation}
+Q(s_t, a_t) \leftarrow Q(s_t, a_t) + \alpha\left[r_t + \gamma Q(s_{t+1}, a_{t+1}) - Q(s_t, a_t)\right]
+\end{equation}
+
+\textbf{深度 Q 网络（Deep Q-Networks，DQN）}~\cite{mnih2015human}: 用神经网络 $Q_\theta(s,a)$ 替代表格型 $Q(s,a)$。关键创新：经验回放缓冲区（离策略数据复用）、目标网络（稳定性）、$\epsilon$-greedy 探索。
+
+\textbf{DQN 损失函数}: 网络通过最小化从回放缓冲区采样的小批量上的均方 TD 误差来训练：
+\begin{equation}
+\boxed{\mathcal{L}(\theta) = \mathbb{E}_{(s,a,r,s') \sim \mathcal{B}}\!\left[\left(r + \gamma \max_{a'} Q_{\bar{\theta}}(s', a') - Q_\theta(s, a)\right)^2\right]}
+\end{equation}
+
+其中 $Q_{\bar{\theta}}$ 是\textbf{目标网络} --- $Q_\theta$ 的一个冻结副本，只每隔 $C$ 步更新一次（例如 $C = 10{,}000$）。这可以防止移动目标问题：如果没有它，预测和目标会同时移动，从而导致发散。
+
+\textbf{梯度更新}: 对损失关于 $\theta$ 求梯度（注意：目标 $y$ 被当作常数处理 --- 没有梯度流经 $\bar{\theta}$）：
+\begin{equation}
+\nabla_\theta \mathcal{L} = -\mathbb{E}\!\left[\underbrace{\left(r + \gamma \max_{a'} Q_{\bar{\theta}}(s', a') - Q_\theta(s, a)\right)}_{\text{TD 误差 } \delta}\; \nabla_\theta Q_\theta(s, a)\right]
+\end{equation}
+
+\begin{equation}
+\theta \leftarrow \theta - \alpha \cdot \delta \cdot \nabla_\theta Q_\theta(s, a)
+\end{equation}
+
+\textbf{学习流程}（每个训练步）:
+
+\begin{enumerate}
+  \item \textbf{动作选择}: 通过 $\epsilon$-greedy 选择动作：以概率 $\epsilon$ 采取随机动作，否则 $a = \arg\max_a Q_\theta(s, a)$。在前 1M 步中将 $\epsilon$ 从 1.0 退火到 0.01。
+  \item \textbf{存储}: 将转移 $(s, a, r, s', d)$ 保存到回放缓冲区 $\mathcal{B}$（容量 $\sim$1M）。
+  \item \textbf{采样}: 从 $\mathcal{B}$ 中均匀抽取 32 个转移组成小批量。
+  \item \textbf{计算目标}: $y = r + \gamma(1 - d)\max_{a'} Q_{\bar{\theta}}(s', a')$（如果为终止状态，则未来价值为零）。
+  \item \textbf{更新}: 对 $(y - Q_\theta(s,a))^2$ 做梯度下降。将梯度裁剪到 $[-1, 1]$（Huber 损失变体）。
+  \item \textbf{同步目标网络}: 每隔 $C$ 步，复制 $\bar{\theta} \leftarrow \theta$。
+\end{enumerate}
+
+\subsection{理解回放缓冲区}
+\label{understanding-replay-buffers}
+
+\textbf{回放缓冲区}~\cite{lin1992self}（经验回放）是一种数据存储机制，用于保存过去的经验，使智能体日后可以重新从中学习。智能体不是在执行动作后立即丢弃数据，而是把转移存入记忆库，并随机采样小批量用于训练。
+
+\textbf{存储内容}: 每个转移都是一个元组：
+\begin{equation}
+e_t = (s_t, a_t, r_t, s_{t+1}, d_t)
+\end{equation}
+其中 $d_t$ 是一个布尔标志，表示回合是否结束。
+
+\begin{keybox}[为什么回放缓冲区必不可少]
+\begin{itemize}
+  \item \textbf{打破数据相关性}: 连续步骤高度相关。神经网络在顺序数据上的泛化较差。从缓冲区随机采样会让训练样本近似独立同分布（i.i.d.）。
+  \item \textbf{防止灾难性遗忘}: 如果没有缓冲区，智能体可能刚通过一个高难度关卡，又在随后 10K 步里卡在更靠后的关卡上，结果忘了之前那一关是怎么过的。缓冲区能确保它继续练习旧场景。
+  \item \textbf{提高样本效率}: 运行环境可能很慢。回放缓冲区允许从同一个转移进行多次权重更新，从每一步中提取更多价值。
+\end{itemize}
+\end{keybox}
+
+\begin{lstlisting}[style=pythonstyle]
+import random
+from collections import deque
+
+class ReplayBuffer:
+    def __init__(self, capacity):
+        self.buffer = deque(maxlen=capacity)  # Bounded queue
+
+    def push(self, state, action, reward, next_state, done):
+        self.buffer.append((state, action, reward, next_state, done))
+
+    def sample(self, batch_size):
+        # Break correlation by selecting random experiences
+        return random.sample(self.buffer, batch_size)
+
+    def __len__(self):
+        return len(self.buffer)
+\end{lstlisting}
+
+\begin{intuitionbox}[优先经验回放（PER）]
+在标准缓冲区中，所有经验的采样概率相同。但有些经验更有学习价值。\textbf{PER}~\cite{schaul2016prioritized}按\textbf{TD 误差幅值}缩放采样概率 --- 如果某个转移造成了巨大的“惊讶”（高 $|\delta_t|$），智能体就会更频繁地采样它，以便更快修正模型。这会在 Atari 基准上将学习速度提高 2--3$\times$。
+\end{intuitionbox}
+
+\begin{warningbox}[为什么 Q-learning 不适用于 LLM]
+语言生成中的动作空间是完整词表（$|A| = 32\text{K}$--$128\text{K}$），状态空间是所有可能的 token 序列（无限）。在每个 token 位置上对 128K 个动作计算 $\max_a Q(s,a)$ 是计算上不可行的。这就是 LLM 的 RL 使用\textbf{基于策略}方法（PPO、GRPO）的原因。
+\end{warningbox}
+
+\section{策略梯度方法 --- REINFORCE}
+\label{policy-gradient-methods-reinforce}
+
+不再学习价值函数并由此推导策略，而是直接优化策略参数 $\theta$，以最大化期望回报~\cite{williams1992simple}。
+
+\textbf{目标}: $J(\theta) = \mathbb{E}_{\tau \sim \pi_\theta}[R(\tau)] = \mathbb{E}_{\pi_\theta}\left[\sum_{t=0}^T r_t\right]$
+
+\textbf{策略梯度定理}:
+\begin{equation}
+\boxed{\nabla_\theta J(\theta) = \mathbb{E}_{\pi_\theta}\left[\sum_{t=0}^T \nabla_\theta \log \pi_\theta(a_t|s_t) \cdot G_t\right]}
+\end{equation}
+
+\begin{keybox}[策略梯度定理 --- 形式化推导（5 步）]
+\textbf{第 1 步}: 定义目标。我们想最大化期望回报：
+\[
+J(\theta) = \mathbb{E}_{\tau \sim \pi_\theta}\!\left[\sum_{t=0}^T r_t\right] = \sum_\tau P(\tau|\theta) R(\tau)
+\]
+其中 $P(\tau|\theta) = p(s_0)\prod_{t=0}^T \pi_\theta(a_t|s_t)\, p(s_{t+1}|s_t, a_t)$ 是轨迹概率。
+
+\textbf{第 2 步}: 取梯度。只有 $\pi_\theta$ 项依赖于 $\theta$（动力学 $p$ 不依赖）：
+\[
+\nabla_\theta J = \sum_\tau \nabla_\theta P(\tau|\theta)\, R(\tau)
+\]
+
+\textbf{第 3 步}: 应用\textbf{对数导数技巧}: $\nabla_\theta P(\tau|\theta) = P(\tau|\theta)\, \nabla_\theta \log P(\tau|\theta)$：
+\[
+\nabla_\theta J = \mathbb{E}_{\tau \sim \pi_\theta}\!\left[\nabla_\theta \log P(\tau|\theta)\, R(\tau)\right]
+\]
+
+\textbf{第 4 步}: 展开 $\log P(\tau|\theta)$。$\log p(s_0)$ 和 $\log p(s_{t+1}|s_t,a_t)$ 项在 $\nabla_\theta$ 下消失：
+\[
+\nabla_\theta \log P(\tau|\theta) = \sum_{t=0}^T \nabla_\theta \log \pi_\theta(a_t|s_t)
+\]
+
+\textbf{第 5 步}: 合并。由于因果性，每个 $\nabla\log\pi$ 只与未来回报 $G_t = \sum_{t'=t}^T r_{t'}$ 配对：
+\[
+\boxed{\nabla_\theta J = \mathbb{E}_{\pi_\theta}\!\left[\sum_{t=0}^T \nabla_\theta \log \pi_\theta(a_t|s_t) \cdot G_t\right]}
+\]
+\end{keybox}
+
+\begin{intuitionbox}[妙处在哪里]
+这个梯度\textbf{不需要对环境动力学} $p(s'|s,a)$ 求导。对数导数技巧把它转换成一个期望，我们只需要\emph{运行策略并观察奖励}就能估计这个期望。用优势 $\hat{A}_t = G_t - V(s_t)$ 替换 $G_t$，可以在不引入偏差的情况下降低方差（因为对任何依赖状态的基线，都有 $\mathbb{E}[\nabla\log\pi \cdot b(s)] = 0$）。
+\end{intuitionbox}
+
+\textbf{REINFORCE 算法}~\cite{williams1992simple}（Williams，1992）:
+
+\begin{enumerate}
+  \item 在 $\pi_\theta$ 下采样完整轨迹 $\tau = (s_0, a_0, r_0, s_1, a_1, r_1, \ldots)$
+  \item 为每个时间步计算回报 $G_t = \sum_{k=0}^{T-t} \gamma^k r_{t+k}$
+  \item 更新：$\theta \leftarrow \theta + \alpha \sum_t \nabla_\theta \log \pi_\theta(a_t|s_t) \cdot G_t$
+\end{enumerate}
+
+\begin{intuitionbox}[REINFORCE 直觉 --- “按奖励加权的最大似然”]
+$\nabla_\theta \log \pi_\theta(a_t|s_t)$ 是提高动作 $a_t$ 概率的方向。乘以 $G_t$ 意味着：
+
+\begin{itemize}
+  \item 高奖励轨迹：提高所有已执行动作的概率（正的 $G_t$）
+  \item 低奖励轨迹：降低已执行动作的概率（经过基线后为负的 $G_t$）
+\end{itemize}
+
+这其实就像一种监督学习——“标签”就是你实际采取的动作，再按这些动作最终效果的好坏加权。
+\end{intuitionbox}
+
+\textbf{使用基线降低方差}:
+\begin{equation}
+\nabla_\theta J(\theta) = \mathbb{E}_{\pi_\theta}\left[\sum_{t=0}^T \nabla_\theta \log \pi_\theta(a_t|s_t) \cdot (G_t - b(s_t))\right]
+\end{equation}
+任何不依赖 $a_t$ 的基线 $b(s_t)$ 都能保持梯度无偏，同时降低方差。最佳选择：$b(s_t) = V^\pi(s_t)$。此时 $G_t - V(s_t) \approx A^\pi(s_t, a_t)$ = 优势。
+
+\begin{warningbox}[REINFORCE 的局限性]
+\begin{itemize}
+  \item \textbf{高方差}: 每个梯度都使用一条轨迹。稳定更新需要数千个样本。
+  \item \textbf{没有自举}: 必须等待完整回合（不能给中间步骤分配信用）。
+  \item \textbf{样本效率低}: 数据只使用一次，然后就被丢弃（同策略）。
+  \item \textbf{没有步长控制}: 可能迈出灾难性的大策略步。
+\end{itemize}
+
+这些局限推动了后续演进：REINFORCE $\to$ Actor-Critic $\to$ TRPO $\to$ \textbf{PPO}。
+\end{warningbox}
+
+\section{策略与价值结合：actor-critic 方法}
+\label{actor-critic-methods}
+
+将策略梯度（actor）与学习得到的价值函数（critic）结合起来，在保持策略优化灵活性的同时降低方差。
+
+\textbf{架构}:
+
+\begin{itemize}
+  \item \textbf{actor} $\pi_\theta(a|s)$: 策略。提出动作。
+  \item \textbf{critic} $V_\phi(s)$ 或 $Q_\phi(s,a)$: 评估某个状态/动作有多好。提供低方差基线。
+\end{itemize}
+
+\textbf{actor 更新}（使用来自 critic 的优势估计）:
+\begin{equation}
+\nabla_\theta J = \mathbb{E}\left[\nabla_\theta \log \pi_\theta(a_t|s_t) \cdot \hat{A}_t\right], \quad \hat{A}_t = r_t + \gamma V_\phi(s_{t+1}) - V_\phi(s_t)
+\end{equation}
+
+\textbf{critic 更新}（最小化 TD 误差）:
+\begin{equation}
+\mathcal{L}_\text{critic} = \mathbb{E}\left[(r_t + \gamma V_\phi(s_{t+1}) - V_\phi(s_t))^2\right]
+\end{equation}
+
+\begin{keybox}[面向 LLM 的 PPO 演进路径]
+\begin{enumerate}
+  \item \textbf{REINFORCE}~\cite{williams1992simple}: 高方差，无自举 $\rightarrow$ 对 LLM 不实用
+  \item \textbf{A2C/A3C}~\cite{mnih2016asynchronous}（优势 actor-critic，Advantage Actor-Critic）: 使用基于 TD 的优势估计。方差更低。但步长无界。
+  \item \textbf{TRPO}~\cite{schulman2015trust}: 约束策略更新之间的 KL 散度。稳定但昂贵（二阶方法）。
+  \item \textbf{PPO}~\cite{schulman2017proximal}: 裁剪策略比率，仅用一阶优化就达到与 TRPO 类似的稳定性。LLM RL 训练的标准方法。
+  \item \textbf{GRPO}: 完全移除 critic。使用组统计量作为基线。更简单，并且对可验证奖励有效。
+\end{enumerate}
+\end{keybox}
+
+\section{广义优势估计（GAE）}
+\label{generalized-advantage-estimation-gae}
+
+\textbf{动机}: actor-critic 框架需要对优势 $A(s,a) = Q(s,a) - V(s)$ 有一个好的估计，也就是这个动作比平均水平好多少？但这里存在一个根本张力：
+
+\begin{itemize}
+  \item \textbf{1 步 TD 优势估计}（$r_t + \gamma V(s_{t+1}) - V(s_t)$）: 低方差（只有一个随机步骤），但\textbf{有偏差} --- 如果价值函数 $V$ 错了，优势估计就会系统性偏离。
+  \item \textbf{蒙特卡洛优势估计}（$G_t - V(s_t)$）: 无偏（使用实际回报），但\textbf{高方差} --- 许多随机奖励的总和会在不同回合之间剧烈波动。
+\end{itemize}
+
+GAE~\cite{schulman2016high}（Schulman 等，2016）通过单个参数 $\lambda \in [0, 1]$，在这两个极端之间提供一种\textbf{平滑插值}。它对所有 $n$ 取值下的 $n$ 步优势估计做指数加权平均，从而在偏差与方差之间做出有理有据的权衡。
+
+\textbf{核心思想}: 在每个时间步计算 1 步 TD 误差 $\delta_t$，然后用指数衰减权重 $(\gamma\lambda)^l$ 将它们混合起来 --- 近期 TD 误差获得完整权重，远期误差被降权：
+
+\begin{equation}
+\boxed{\hat{A}_t^{\text{GAE}} = \sum_{l=0}^{T-t} (\gamma\lambda)^l \delta_{t+l}, \quad \delta_t = r_t + \gamma V(s_{t+1}) - V(s_t)}
+\end{equation}
+
+\begin{figure}[ht!]
+\centering
+\includegraphics[width=0.85\textwidth]{figures/fig_022_fig22.png}
+\caption{GAE 数据流：每个 TD 残差 $\delta_{t+l}^V$ 在求和前都会按 $(\gamma\lambda)^l$ 加权。更高的 $\lambda$ 会纳入更多未来残差（更低偏差、更高方差）。}
+\end{figure}
+
+\begin{intuitionbox}[$\lambda$ 控制什么 --- 偏差-方差权衡]
+\begin{itemize}
+  \item $\lambda = 0$: $\hat{A}_t = \delta_t = r_t + \gamma V(s_{t+1}) - V(s_t)$。完全信任价值函数。低方差；但如果 $V$ 不准确，就会有偏差。
+  \item $\lambda = 1$: $\hat{A}_t = \sum_l \gamma^l r_{t+l} - V(s_t)$。完整蒙特卡洛回报减去基线。无偏但方差很高。
+  \item $\lambda = 0.95$（标准值）: 常用折中点。大体信任 $V$，同时用实际回报修正远期影响。之所以有效，是因为初始训练后价值头会变得较准确。
+\end{itemize}
+
+对 LLM 而言通常为：$\gamma = 1.0$（没有时间折扣 --- 单轮生成中所有 token 同等重要），$\lambda = 0.95$。
+\end{intuitionbox}
+
+\subsection{广义优势估计（GAE）中的偏差和方差}
+\label{intuitive-mapping-of-bias-and-variance-in-gae}
+
+在监督学习中，偏差和方差来自结构性的模型假设。在通过 GAE 进行强化学习时，它们来自\textbf{你在多大程度上信任一个有缺陷的模型，以及在多大程度上信任一个混沌的环境}：
+
+\begin{itemize}
+  \item \textbf{偏差（系统性错位）:} 当估计器依赖价值网络 $V_\theta$ 的结构性假设和不完美预测时产生。如果 $\theta$ 训练不足或容量不够，基线估计就会系统性出错。
+  \item \textbf{方差（样本抖动）:} 当估计器依赖很长且不受约束的环境轨迹时产生。随机转移、随机种子和策略执行噪声会在长时程上累积，导致经验样本奖励在不同 rollout（采样轨迹）之间剧烈摆动。
+\end{itemize}
+
+\subsection{架构谱系：边界分析}
+\label{the-architectural-spectrum-boundary-analysis}
+
+\begin{figure}[ht!]
+\centering
+\includegraphics[width=0.85\textwidth]{figures/fig_023_fig23.png}
+\caption{GAE 中的偏差与方差：$\lambda$ 控制二者权衡。较小的 $\lambda$（左）通过自举带来高偏差 / 低方差；较大的 $\lambda$（右）使用完整蒙特卡洛回报，带来低偏差 / 高方差。最优选择（$\lambda \in [0.9, 0.95]$）在稳定训练和准确的长时程信用分配之间取得平衡。}
+\end{figure}
+
+超参数 $\lambda$ 就像一把滑尺，在两种基本的估计范式之间连续滑动。
+
+\begin{keybox}[高偏差 / 低方差极限（$\lambda = 0$）]
+\begin{equation}
+\hat{A}_t^{\text{GAE}(\gamma, 0)} = \delta_t^V = r_t + \gamma V_\theta(s_{t+1}) - V_\theta(s_t)
+\end{equation}
+
+\begin{itemize}
+  \item \textbf{行为}: 优势估计很大程度由参数 $\theta$ 的当前状态决定。
+  \item \textbf{直觉}: \textbf{偏差}很高，因为网络是在 1 步窗口内给自己的表现打分；如果 $V_\theta$ 不准确，梯度更新就会被污染。\textbf{方差}低，因为它忽略了 $t+1$ 之后的未来随机事件，从而带来平滑、稳定的参数更新。
+  \item \textbf{风险}: 策略陷入次优局部最小值 --- 永远发现不了复杂的延迟奖励序列。
+\end{itemize}
+\end{keybox}
+
+\begin{keybox}[低偏差 / 高方差极限（$\lambda = 1$）]
+当 $\lambda = 1$ 时，中间价值项会逐项相消，使 GAE 化为蒙特卡洛回报减去基线：
+\begin{equation}
+\hat{A}_t^{\text{GAE}(\gamma, 1)} = \sum_{l=0}^{\infty} \gamma^l r_{t+l} - V_\theta(s_t)
+\end{equation}
+
+\begin{itemize}
+  \item \textbf{行为}: 丢弃自举前瞻项，并把整个回合的真实奖励直接求和。
+  \item \textbf{直觉}: 相对于真实环境动态完全\textbf{无偏} --- 衡量的是实际奖励，而不是神经网络近似。然而，它表现出极高的\textbf{方差}：回合早期的微小扰动可能导致总回报完全分化，使策略更新变得不稳定。
+  \item \textbf{风险}: 破坏性的梯度更新；训练爆炸。
+\end{itemize}
+\end{keybox}
+
+\subsection{权衡矩阵}
+\label{the-trade-off-matrix}
+
+通过选择 $\lambda \in [0.95, 0.99]$，GAE 可以最小化优势估计的总均方误差：
+
+\begin{table}[ht!]
+\centering
+\small
+\caption{GAE 参数选择的实践对比。}
+\begin{tabularx}{\textwidth}{@{}lXXX@{}}
+\toprule
+\textbf{配置} & \textbf{统计性质} & \textbf{核心依赖} & \textbf{实践风险} \\
+\midrule
+$\lambda = 0$ & 高偏差、低方差 & 模型参数（$\theta$） & 策略陷入次优局部最小值 \\
+$\lambda \in [0.95, 0.99]$ & 平衡（最优 MSE） & 混合融合 & 需要根据环境随机性调优 \\
+$\lambda = 1$ & 低偏差、高方差 & 实际环境 rollout & 破坏性梯度更新；训练爆炸 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection[调优 lambda 的诊断信号]{调优 $\lambda$ 的诊断信号}
+\label{diagnostics-for-tuning-lambda}
+
+监控训练曲线可以直接看出偏差或方差哪一方占主导：
+
+\begin{enumerate}
+  \item \textbf{高方差指标}: 策略熵急剧下降，同时价值函数的解释方差变得高度为负或剧烈波动 $\rightarrow$ 策略更新噪声很大。\textbf{修正}: 降低 $\lambda$，让目标更新更平滑。
+  \item \textbf{高偏差指标}: 智能体早期训练稳定，但完全无法发现复杂的延迟奖励序列 $\rightarrow$ 由于自举而低估长时程依赖。\textbf{修正}: 将 $\lambda$ 提高到更接近 $1.0$，让策略暴露于真实下游轨迹信号。
+\end{enumerate}
+
+\section{同策略 vs 离策略 --- 详细比较}
+\label{on-policy-vs-off-policy-detailed-comparison}
+
+\begin{center}
+\small
+\begin{tabularx}{\textwidth}{@{}lXX@{}}
+\toprule
+ & \textbf{同策略} & \textbf{离策略} \\
+\midrule
+\textbf{数据来源} & 仅当前策略 $\pi_\theta$ & 任意策略（回放缓冲区） \\
+\textbf{更新后} & 旧数据失效，必须重新生成 & 旧数据仍可使用 \\
+\textbf{样本效率} & 低（数据只用一次） & 高（数据可重复使用多次） \\
+\textbf{稳定性} & 更稳定（分布一致） & 可能发散（分布不匹配） \\
+\textbf{示例} & REINFORCE, PPO, A2C, GRPO & Q-learning, DQN, SAC, DPO \\
+\textbf{对 LLM} & PPO, GRPO（每步生成新数据） & DPO（静态偏好数据集） \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\begin{intuitionbox}[RLHF 方法中的同策略/离策略]
+\textbf{PPO/GRPO 是同策略方法}: 用当前策略生成响应，计算优势估计，更新，丢弃数据，再重新生成。这就是为什么生成占 60\% 的计算量 --- 因为每一步都要重新生成。
+
+\textbf{DPO 是离策略方法}: 在固定偏好数据集上训练。训练期间不生成。成本低得多，但会受到分布漂移影响（随着策略变化，数据会变旧）。
+
+\textbf{Online DPO 是混合方法}: 生成新数据（同策略生成），但使用 DPO 的监督损失（离策略风格优化）。兼具二者收益。
+
+\textbf{PPO 的巧妙之处}: 使用裁剪比率 $r = \pi_\text{new}/\pi_\text{old}$，从一批同策略数据中挤出多步梯度更新（4 个 epoch），以受控方式使它“略微离策略”。
+\end{intuitionbox}
+
+\section{基于模型 vs 无模型}
+\label{model-based-vs-model-free}
+
+\begin{center}
+\small
+\begin{tabularx}{\textwidth}{@{}lXX@{}}
+\toprule
+ & \textbf{无模型} & \textbf{基于模型} \\
+\midrule
+\textbf{学到什么} & 直接学习策略 $\pi$ 和/或价值 $V$/$Q$ & 环境模型 $\hat{P}(s'|s,a)$ \\
+\textbf{规划} & 不做规划，反应式决策 & 可以模拟未来轨迹 \\
+\textbf{样本效率} & 低（必须经历所有情况） & 高（可以在想象中规划） \\
+\textbf{准确性} & 没有模型偏差 & 模型误差会累积 \\
+\textbf{何时使用} & 复杂/未知动态 & 动态简单且需要效率 \\
+\textbf{示例} & PPO, DQN, SAC~\cite{haarnoja2018soft} & MuZero~\cite{schrittwieser2020mastering}, Dreamer~\cite{hafner2020dream}, AlphaGo~\cite{silver2016mastering} \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\begin{intuitionbox}[为什么 LLM RL 是无模型的]
+语言生成的动态很简单（把 token 追加到序列 --- 确定性转移）。环境的“模型”不是瓶颈。难点在\textbf{奖励} --- 预测人类会偏好什么。这使得基于模型的方法对 LLM RL 来说没有必要。
+
+RLHF 中的奖励模型在某种意义上也可被视为一种“模型”（它预测人类偏好），但它被用作奖励信号，而不是用于规划/仿真。LLM RL 本质上是无模型策略优化。
+\end{intuitionbox}
+
+\section{奖励塑形}
+\label{reward-shaping}
+
+\textbf{奖励塑形}~\cite{ng1999policy} 是一种技术，开发者用它修改或补充环境的原始奖励函数。其主要目标是将\textbf{稀疏奖励}场景 --- 智能体只有在最终任务完成时才收到反馈 --- 转换为带有中间反馈信号的\textbf{密集奖励}场景，从而加速收敛。
+
+\subsection{数学框架}
+\label{the-mathematical-framework}
+
+设时间步 $t$ 的原始奖励为 $R_t(s, a, s')$。塑形后的奖励会添加一个辅助塑形函数 $F$:
+\begin{equation}
+\boxed{R'_t(s, a, s') = R_t(s, a, s') + F(s, a, s')}
+\end{equation}
+
+\begin{warningbox}[朴素塑形的风险：奖励黑客]
+如果 $F(s, a, s')$ 被任意设计，智能体就会找到结构性漏洞，在忽略全局目标的同时最大化辅助信号。
+
+\textbf{示例}: 一个因到达中间地标而获得奖励的导航智能体，可能学会围绕单一检查点无限循环以累积无限奖励 --- 却永远不到达目的地。
+
+在 LLM 中：如果模型因“听起来很自信”而获得奖励，它可能学会不管准确性如何，总是以 ``Absolutely!'' 开头。
+\end{warningbox}
+
+\subsection{基于势函数的奖励塑形（PBRS）}
+\label{potential-based-reward-shaping-pbrs}
+
+为了在数学上保证塑形\textbf{不会}改变最优策略，可以使用\textbf{基于势函数的奖励塑形（PBRS）}。塑形函数 $F$ 被约束为状态之间标量势函数 $\Phi$ 的差：
+\begin{equation}
+\boxed{F(s, a, s') = \gamma\, \Phi(s') - \Phi(s)}
+\end{equation}
+
+其中 $\Phi: \mathcal{S} \to \mathbb{R}$ 是实值势函数，用来衡量某个状态离目标有多近、有多理想；$\gamma$ 是折扣因子。
+
+完整的 PBRS 奖励为：
+\begin{equation}
+R'(s, a, s') = R(s, a, s') + \gamma\, \Phi(s') - \Phi(s)
+\end{equation}
+
+\subsection{理论保证}
+\label{theoretical-guarantees}
+
+\begin{keybox}[PBRS 策略不变性定理]
+\begin{itemize}
+  \item \textbf{策略不变性}: 塑形奖励 $R'$ 下的最优策略 $\pi^*$ 与原始奖励 $R$ 下的最优策略\textbf{相同}。塑形不会引入次优行为。
+  \item \textbf{循环免疫性}: 任何从同一状态出发并回到同一状态的循环轨迹，其净势函数变化都恰好为零（$\Phi(s) - \Phi(s) = 0$）。智能体无法利用循环进行奖励黑客。
+  \item \textbf{收敛加速}: 尽管最优策略不变，塑形奖励会提供更密集的梯度信号，使智能体在稀疏奖励环境中的收敛速度提升 5--50$\times$。
+\end{itemize}
+\end{keybox}

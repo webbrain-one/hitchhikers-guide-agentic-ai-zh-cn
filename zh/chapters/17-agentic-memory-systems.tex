@@ -1,0 +1,1263 @@
+\chapter{智能体记忆系统}
+\label{sec:agentic-memory}
+
+\section{动机：为什么智能体需要记忆}
+\label{sec:memory-motivation}
+
+大语言模型从根本上说是无状态的函数近似器：给定一个 prompt $x$，它们会生成后续内容的分布 $p_\theta(y \mid x)$。每次模型推理调用都从零开始。\emph{上下文窗口（context window）}，也就是模型能够注意到的有限 token 序列，是生成时唯一可用的信息。对于短小、自包含的任务，这已经足够。对于长周期的智能体式任务，它却是一个根本瓶颈。
+
+\begin{keybox}[上下文窗口瓶颈]
+令 $L$ 表示最大上下文长度（例如 GPT-4o 的 $L = 128{,}000$ 个 token）。单个 token 大约编码 4 个字符；一本典型图书包含 $\sim\!500{,}000$ 个词 $\approx 670{,}000$ 个 token。即使不考虑成本，一个运行多天的自主智能体也会累积观察、工具输出和推理轨迹，这些内容\emph{无法}放进任何固定窗口。记忆系统是工程上对这一物理约束的回应。
+\end{keybox}
+
+当智能体缺少持久记忆时，会出现三种不同的失败模式：
+
+\begin{enumerate}
+  \item \textbf{上下文灾难性遗忘。} 一旦某个事件滑出上下文窗口，它就会不可挽回地丢失。智能体无法回看 10,000 个 token 之前做出的决策。
+  \item \textbf{无法从经验中学习。} 没有情节式存储时，每个回合都是智能体的第一次。成功策略无法复用，错误会被重复。
+  \item \textbf{缺少个性化。} 用户偏好、领域事实和关系历史必须在每个会话中重新建立，既损害用户体验，也拖累效率。
+\end{enumerate}
+
+\begin{intuitionbox}[作为认知架构的记忆]
+认知科学在生物智能体中区分了几类记忆系统~\cite{tulving1985memory, squire1992declarative}：\emph{工作记忆（working memory）}（对信息的主动操作）、\emph{情节记忆（episodic memory）}（自传式事件）、\emph{语义记忆（semantic memory）}（世界知识），以及\emph{程序性记忆（procedural memory）}（技能和习惯）。有效的智能体式 AI 系统也能从类似区分中受益，并不是因为我们在模拟神经科学，而是因为这些类别反映了真正不同的\emph{访问模式}、\emph{更新频率}和\emph{检索机制}。
+\end{intuitionbox}
+
+形式化地说，我们把智能体建模为元组 $\mathcal{A} = (\pi_\theta, \mathcal{M}, \mathcal{R}, \mathcal{W})$，其中 $\pi_\theta$ 是策略（LLM），$\mathcal{M}$ 是记忆存储，$\mathcal{R}: \mathcal{Q} \times \mathcal{M} \to \mathcal{D}$ 是把查询映射到检索到的文档的检索函数，$\mathcal{W}: \mathcal{M} \times \mathcal{E} \to \mathcal{M}$ 是用新经验 $\mathcal{E}$ 更新记忆的写入函数。在每个步骤 $t$，智能体观察到 $o_t$，检索相关上下文 $c_t = \mathcal{R}(o_t, \mathcal{M})$，然后采取动作：
+\[
+a_t \sim \pi_\theta\!\left(\cdot \;\middle|\; [s_t;\, c_t;\, h_t]\right),
+\]
+其中 $s_t$ 是当前系统 prompt，$c_t$ 是检索到的记忆，$h_t$ 是近期上下文内历史。采取动作后，智能体可以写入新信息：$\mathcal{M} \leftarrow \mathcal{W}(\mathcal{M},\, (o_t, a_t, r_t))$。
+
+\section{记忆类型分类}
+\label{sec:memory-taxonomy}
+
+\begin{figure}[ht!]
+\centering
+\includegraphics[width=0.85\textwidth]{figures/fig_052_memory-taxonomy.png}
+\caption{智能体记忆系统的四分法分类，对应认知科学中的区分。每种记忆类型都有不同的访问模式、更新频率和检索机制。}
+\label{fig:memory-taxonomy}
+\end{figure}
+
+\subsection{工作记忆（短期）}
+\label{working-memory-short-term}
+
+工作记忆是智能体的\emph{活动工作区}：也就是当前正在被操作的信息。在 LLM 智能体中，它对应于：
+
+\begin{itemize}
+  \item \textbf{草稿区。} 在生成最终答案之前写入专用缓冲区的中间推理步骤（例如思维链~\cite{wei2022chain}、scratchpad~\cite{nye2021show}）。
+  \item \textbf{思维链缓冲区。} 在答案 token $a$ 之前生成的推理 token 序列 $z_1, z_2, \ldots, z_k$，建模为 $p(a \mid x) = \sum_z p(a \mid x, z)\,p(z \mid x)$。
+  \item \textbf{对话上下文。} 保存在上下文窗口中的近期轮次历史 $[(u_1, a_1), \ldots, (u_t, a_t)]$。
+\end{itemize}
+
+工作记忆是\emph{快速的}（检索延迟为零，因为它已经在上下文中）、\emph{易失的}（上下文清空后丢失），并且\emph{容量受限}（受 $L$ 约束）。
+
+\subsection{情节记忆（基于经验）}
+\label{episodic-memory-experience-based}
+
+情节记忆存储按上下文和时间索引的\emph{具体过去事件}。对于智能体而言：
+
+\begin{itemize}
+  \item \textbf{过去交互。} 先前对话、任务尝试及其结果的完整或摘要记录。
+  \item \textbf{成功轨迹。} 可作为少样本示例被检索出来，用于相似未来任务的高奖励动作序列。
+  \item \textbf{失败案例。} 带有根因注释的已记录错误，使智能体能够避免重复犯错。
+  \item \textbf{检索增强的情节回忆。} 给定新任务 $q$，检索最相似的 $k$ 个过去情节 $\{e_i\}_{i=1}^k$，并把它们放入上下文。
+\end{itemize}
+
+情节记忆通常实现为向量存储（第~\ref{sec:rag-memory} 节），并对情节摘要做 embedding。
+
+\subsection{语义记忆（世界知识）}
+\label{semantic-memory-world-knowledge}
+
+语义记忆编码与具体情节解耦的\emph{一般事实和概念}：
+
+\begin{itemize}
+  \item \textbf{事实性知识。} 实体、属性和关系（例如 ``巴黎是法国的首都''）。
+  \item \textbf{领域概念。} 与智能体任务领域相关的定义、分类体系和本体。
+  \item \textbf{知识图谱。} 结构化表示 $\mathcal{G} = (\mathcal{V}, \mathcal{E})$，其中节点 $v \in \mathcal{V}$ 是实体，边 $e \in \mathcal{E}$ 是类型化关系。
+\end{itemize}
+
+与情节记忆不同，语义记忆是\emph{上下文无关的}：水在 $100^\circ$C 沸腾这一事实，不受它在何时何地被学到的影响。
+
+\subsection{程序性记忆（技能）}
+\label{procedural-memory-skills}
+
+程序性记忆编码\emph{如何做事}，也就是已经自动化的技能和动作模式：
+
+\begin{itemize}
+  \item \textbf{学到的工具使用模式。} 哪个任务应调用哪个 API，如何格式化输入，如何处理错误。
+  \item \textbf{动作序列。} 多步骤过程（例如 ``部署代码：运行测试 $\to$ 构建镜像 $\to$ 推送 $\to$ 更新 manifest''）。
+  \item \textbf{作为记忆的策略。} 模型权重 $\theta$ 本身编码了程序性知识；在成功轨迹上微调是一种程序性记忆巩固。
+\end{itemize}
+
+\begin{examplebox}[记忆类型分类]
+一个帮助软件开发的智能体会使用：
+
+\begin{itemize}
+  \item \textbf{工作记忆}：当前正在编辑的文件、刚收到的错误消息。
+  \item \textbf{情节记忆}：``上周我通过在第 42 行添加空值检查，修复了模块 X 中类似的 \texttt{NullPointerException}。''
+  \item \textbf{语义记忆}：``Python 的 \texttt{asyncio.gather} 会并发运行协程；除非设置 \texttt{return\_exceptions=True}，否则异常会传播。''
+  \item \textbf{程序性记忆}：标准调试流程：复现 $\to$ 隔离 $\to$ 提出假设 $\to$ 测试 $\to$ 修复。
+\end{itemize}
+\end{examplebox}
+
+\section{记忆架构}
+\label{sec:memory-architectures}
+
+\subsection{基于 RAG 的记忆}
+\label{sec:rag-memory}
+
+检索增强生成（Retrieval-Augmented Generation，RAG）~\cite{lewis2020retrieval} 是 LLM 智能体外部记忆的主导范式。记忆存储 $\mathcal{M}$ 是一组文档 $\{d_i\}_{i=1}^N$；检索会把查询 $q$ 映射到一个排序后的子集。
+
+\paragraph{Embedding 存储和向量数据库。}
+\label{embedding-stores-and-vector-databases.}
+
+每个文档 $d_i$ 由 embedding 模型 $\phi$ 编码：$\mathbf{v}_i = \phi(d_i) \in \mathbb{R}^{D}$。查询也以同样方式编码：$\mathbf{q} = \phi(q)$。检索按相似度返回 top-$k$ 文档：
+\[
+\text{Retrieve}(q, \mathcal{M}, k) = \underset{S \subseteq [N],\, |S|=k}{\arg\max} \sum_{i \in S} \text{sim}(\mathbf{q}, \mathbf{v}_i),
+\]
+其中 $\text{sim}(\cdot,\cdot)$ 通常是余弦相似度。近似最近邻（ANN）索引（FAISS~\cite{johnson2019billion}、HNSW~\cite{malkov2018efficient}、ScaNN~\cite{guo2020scann}）使 $N \sim 10^7$ 规模的检索变得可行。
+
+\paragraph{检索策略。}
+\label{retrieval-strategies.}
+
+\begin{itemize}
+  \item \textbf{稠密检索。} 查询和文档都由神经编码器编码（例如 DPR~\cite{karpukhin2020dense}、\texttt{text-embedding-3-large}）。它能捕捉语义相似性，但需要 GPU 模型推理。
+  \item \textbf{稀疏检索。} 基于 token 重叠的 BM25 或 TF-IDF。速度快、可解释，并且对精确关键词匹配很强。
+  \item \textbf{混合检索。} 通过 reciprocal rank fusion（RRF）组合稠密和稀疏分数：
+\[
+\text{RRF}(d, k) = \sum_{r \in \text{rankers}} \frac{1}{k + \text{rank}_r(d)},
+\]
+其中 $k=60$ 是平滑常数。混合检索持续优于任一单独方法~\cite{chen2022hybrid}。
+\end{itemize}
+
+\paragraph{重排序。}
+\label{re-ranking.}
+
+cross-encoder 重排序器 $f_\psi(q, d) \in [0,1]$ 会将每个已检索文档与查询联合打分，以 $O(k)$ 次前向传播为代价提供更高准确率。流程是：用 ANN 检索 $k' \gg k$ 个候选，用 cross-encoder 重排序，返回 top $k$。
+
+\begin{warningbox}[检索幻觉风险]
+RAG 并不能消除幻觉，它可能\emph{引入}幻觉。如果检索到的文档已经过时、不正确，或只是表面相关，模型可能会自信地纳入错误信息。应始终包含来源元数据（来源、时间戳、置信度），并考虑忠实性验证步骤。
+\end{warningbox}
+
+\subsection{基于摘要的记忆}
+\label{summarization-based-memory}
+
+当逐字存储过于昂贵或噪声太大时，\emph{摘要}会在存储前压缩信息。
+
+\paragraph{渐进式摘要。}
+\label{progressive-summarization.}
+
+在每个步骤 $t$，智能体维护一个滚动摘要 $S_t$。当新信息 $e_t$ 到达时：
+\[
+S_{t+1} = \text{LLM}\!\left(\texttt{``Summarize: [}S_t\texttt{] + [}e_t\texttt{]''}\right).
+\]
+这会让记忆大小保持为 $O(1)$，但有丢失细节的风险。
+
+\paragraph{层级压缩。}
+\label{hierarchical-compression.}
+
+把记忆组织成层级 $L_0 \supset L_1 \supset \cdots \supset L_K$，其中 $L_0$ 是逐字内容，每个 $L_{i+1}$ 是 $L_i$ 的摘要。检索先检查 $L_K$（最压缩、最快），再按需向下钻取。这类似 Forte~\cite{forte2022building} 的\emph{渐进式摘要}技术。
+
+\paragraph{何时摘要，何时逐字存储。}
+\label{when-to-summarize-vs.-store-verbatim.}
+
+\begin{itemize}
+  \item 逐字存储：精确事实、代码片段、数值结果、用户引述。
+  \item 摘要：叙事上下文、推理链、冗余观察。
+  \item 丢弃：噪声、没有信息含量的失败工具调用。
+\end{itemize}
+
+\subsection{基于图的记忆}
+\label{graph-based-memory}
+
+\paragraph{知识图谱。}
+\label{knowledge-graphs.}
+
+知识图谱 $\mathcal{G} = (\mathcal{V}, \mathcal{E}, \mathcal{R})$ 将事实存储为三元组 $(h, r, t)$，其中 $h, t \in \mathcal{V}$ 是实体，$r \in \mathcal{R}$ 是关系。智能体可以通过 SPARQL~\cite{harris2013sparql}、Cypher~\cite{francis2018cypher}，或自然语言到图查询的翻译来查询。
+
+\paragraph{实体-关系抽取。}
+\label{entity-relation-extraction.}
+
+新观察由抽取模型 $\text{IE}: \text{text} \to \{(h_i, r_i, t_i)\}$ 解析，并合并到 $\mathcal{G}$ 中。共指消解和实体链接用于确保一致性。
+
+\paragraph{GraphRAG。}
+\label{graphrag.}
+
+GraphRAG~\cite{edge2024local} 用图遍历增强 RAG：给定查询，先检索种子实体，再通过 $k$-hop 邻域遍历扩展，从而带出那些 embedding 相似度无法直接匹配到的相关事实。这对多跳推理尤其强大：
+\[
+\text{GraphRetrieve}(q, \mathcal{G}, k) = \bigcup_{v \in \text{seeds}(q)} \mathcal{N}_k(v, \mathcal{G}),
+\]
+其中 $\mathcal{N}_k(v, \mathcal{G})$ 是 $v$ 在 $\mathcal{G}$ 中的 $k$-hop 邻域。
+
+\paragraph{时序知识图谱。}
+\label{temporal-knowledge-graphs.}
+
+事实具有有效区间：$(h, r, t, [t_\text{start}, t_\text{end}])$。时序 KG~\cite{lacroix2020tensor} 支持诸如 ``2023 年 OpenAI 的 CEO 是谁？'' 这样的查询，而不会混淆过去状态和当前状态。
+
+\subsection{键值记忆网络}
+\label{key-value-memory-networks}
+
+可微记忆网络~\cite{weston2014memory, sukhbaatar2015end} 将记忆表示为一组键值对 $\{(\mathbf{k}_i, \mathbf{v}_i)\}_{i=1}^M$，并用基于软注意力的检索：
+\[
+\alpha_i = \text{softmax}\!\left(\frac{\mathbf{q}^\top \mathbf{k}_i}{\sqrt{D}}\right), \qquad
+  \mathbf{c} = \sum_{i=1}^M \alpha_i \mathbf{v}_i.
+\]
+检索到的上下文 $\mathbf{c}$ 是查询的可微函数，因此可以端到端训练。现代 Transformer 注意力是这一机制的一个特例。对于智能体式使用，记忆槽可以通过梯度下降更新，也可以通过显式写入操作更新。
+
+\subsection{MemGPT 与虚拟上下文管理}
+\label{sec:memgpt}
+
+MemGPT~\cite{packer2023memgpt} 引入了类似操作系统虚拟内存的\emph{虚拟上下文}抽象。记忆被组织为多个层级：
+
+\paragraph{Page-In / Page-Out 策略。}
+\label{page-in-page-out-strategies.}
+
+智能体根据以下因素决定把\emph{哪些}记忆提升到热上下文（page-in），以及把\emph{哪些}记忆逐出（page-out）：
+
+\begin{itemize}
+  \item \textbf{近期性：} 最近访问的条目更可能再次需要。
+  \item \textbf{相关性：} 与当前查询相似度高的条目。
+  \item \textbf{重要性：} 写入时标记为高重要性的条目。
+\end{itemize}
+
+\paragraph{自导向记忆管理。}
+\label{self-directed-memory-management.}
+
+在 MemGPT 中，LLM 自身会把记忆管理函数调用（\path{memory_search}、\path{memory_insert}、\path{memory_delete}）作为动作空间的一部分发出。这使得记忆管理成为一种\emph{习得行为}，而不是硬编码策略，也自然成为 RL 训练的目标（第~\ref{sec:rl-memory} 节）。
+
+\section{记忆操作}
+\label{sec:memory-operations}
+
+\subsection{写入：提交到记忆}
+\label{write-committing-to-memory}
+
+并不是每个观察都应该被存储。写入决策是一个过滤问题：
+\[
+\text{Write}(e) = \mathbf{1}\!\left[\text{importance}(e) > \tau\right],
+\]
+其中 $\tau$ 是阈值，$\text{importance}(e)$ 可以是：
+
+\begin{itemize}
+  \item \textbf{惊讶度：} $-\log p_\theta(e \mid \text{context})$，意外事件更有信息量。
+  \item \textbf{奖励信号：} 与高 $|r_t|$（正或负）相关的事件值得记住。
+  \item \textbf{LLM 自评：} 提示模型按 1--10 的尺度评估重要性。
+\end{itemize}
+
+\paragraph{矛盾检测。}
+\label{contradiction-detection.}
+
+在写入新事实 $f_\text{new}$ 之前，检查它是否与现有记忆冲突：
+\[
+\text{Conflict}(f_\text{new}, \mathcal{M}) = \exists\, f \in \mathcal{M} : \text{Contradicts}(f_\text{new}, f).
+\]
+矛盾检测可以通过 NLI 模型实现，也可以通过提示 LLM 实现。发生冲突时，智能体必须决定：覆盖、带时间戳同时保留两者，或标记为需要人工审查。
+
+\paragraph{记忆格式和粒度。}
+\label{memory-format-and-granularity.}
+
+除了存储\emph{什么}，\emph{如何}存储也非常重要。记忆条目的范围可以从原子事实到冗长转录文本，不同选择有不同权衡：
+
+\begin{table}[ht!]
+\centering
+\caption{记忆粒度的权衡。}
+\begin{tabular}{@{}lp{4.4cm}p{7.1cm}@{}}
+\toprule
+\textbf{格式} & \textbf{优点} & \textbf{缺点} \\
+\midrule
+\textbf{原子事实}\\
+
+``用户偏好 Python。'' & 检索精确；可组合；易于去重和矛盾检测 & 丢失上下文；抽取错误；对细微信息较脆弱 \\
+\textbf{结构化笔记}\\
+
+(A-MEM~\cite{xu2025amem}) & 元数据丰富（标签、链接）；支持图遍历；平衡精确性和上下文 & 写入成本更高；需要设计 schema \\
+\textbf{摘要情节}\\
+
+(MemGPT~\cite{packer2023memgpt}) & 保留叙事连贯性；紧凑；适合多轮推理 & 摘要有损；难以局部更新 \\
+\textbf{逐字转录} & 无损；没有抽取错误；支持精确引用 & 存储量大；检索噪声高；扫描成本高 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+在实践中，生产系统通常会组合多种粒度~\cite{chhikara2025mem0}：抽取原子事实以便精确回忆，维护摘要情节以保留叙事上下文，并把逐字转录归档到冷存储，便于日后审计。Generative Agents 架构~\cite{park2023generative} 将观察存储为原子的 ``memory objects''，包含自然语言描述、重要性分数和时间戳，从而同时支持精确检索和时序推理。
+
+\paragraph{设计准则。}
+\label{design-guidelines.}
+
+\begin{itemize}
+  \item \textbf{让粒度匹配查询类型。} 如果用户问事实型问题（``我的 API key 是什么？''），原子事实更有优势。如果用户问上下文型问题（``我们为什么决定使用 Redis？''），则需要情节摘要。
+  \item \textbf{在可承受的范围内按最细粒度存储}，然后在其上构建更粗粒度的视图。从原子事实生成摘要很容易；从有损摘要中还原原子事实则不可能。
+  \item \textbf{包含来源。} 每个记忆条目都应链接回其来源（对话轮次、文档、工具输出），这样智能体可以验证，用户也可以审计。
+\end{itemize}
+
+\subsection{读取 / 检索}
+\label{read-retrieve}
+
+\paragraph{查询构造。}
+\label{query-formulation.}
+
+检索查询 $q$ 不一定要是原始观察。更好的策略包括：
+
+\begin{itemize}
+  \item \textbf{HyDE（Hypothetical Document Embeddings）~\cite{gao2022precise}：} 生成一个假设答案，对其做 embedding，并把该 embedding 作为查询。
+  \item \textbf{查询扩展：} 生成查询的多个改写，并取检索结果的并集。
+  \item \textbf{Step-back prompting：} 在检索前，把具体查询抽象成更一般的问题。
+\end{itemize}
+
+\paragraph{时间衰减和近期偏置。}
+\label{temporal-decay-and-recency-bias.}
+
+较旧的记忆可能没那么相关。一个按时间加权的分数为：
+\[
+\text{score}(d, q, t) = \lambda \cdot \text{sim}(\mathbf{q}, \mathbf{v}_d) + (1-\lambda) \cdot \exp\!\left(-\frac{t - t_d}{\tau_\text{decay}}\right),
+\]
+其中 $t_d$ 是记忆的创建时间，$\tau_\text{decay}$ 控制衰减率。Generative Agents 论文~\cite{park2023generative} 使用了类似的近期性加权检索。
+
+\subsection{更新：冲突解决和巩固}
+\label{update-conflict-resolution-and-consolidation}
+
+记忆巩固会合并相关记忆，以减少冗余，并提炼出更高层的模式：
+\[
+\mathcal{M}' = \text{Consolidate}(\mathcal{M}) = \text{Cluster}(\mathcal{M}) \cup \text{Summarize}(\text{Cluster}(\mathcal{M})).
+\]
+
+\paragraph{遗忘机制。}
+\label{forgetting-mechanisms.}
+
+生物记忆会遗忘，人工记忆也应该如此。策略包括：
+
+\begin{itemize}
+  \item \textbf{LRU 逐出：} 当容量超限时移除最近最少使用的条目。
+  \item \textbf{按重要性加权遗忘：} $p(\text{forget}\,|\,d) \propto \exp(-\text{importance}(d))$。
+  \item \textbf{间隔重复：} 被反复访问的记忆保留更久，遵循指数遗忘曲线~\cite{ebbinghaus1885memory}。
+\end{itemize}
+
+\subsection{反思：元认知操作}
+\label{reflect-meta-cognitive-operations}
+
+反思~\cite{park2023generative, shinn2023reflexion} 是一种更高阶的记忆操作：智能体读取自己的记忆并生成\emph{洞见}：
+\[
+\text{Reflect}(\mathcal{M}) \to \{i_1, i_2, \ldots\} \subset \mathcal{M}_\text{semantic},
+\]
+其中每个洞见 $i_j$ 都是从多个情节记忆中导出的更高层抽象。
+
+\begin{examplebox}[实践中的反思（Reflexion）]
+在三次尝试解决一个编码问题失败后，智能体进行反思：
+
+\begin{enumerate}
+  \item 从情节记忆中检索三个失败情节。
+  \item 生成一个洞见：``我总是忘记处理输入列表为空的边界情况。''
+  \item 将这个洞见存入语义记忆。
+  \item 在下一次尝试时，检索该洞见并显式检查空输入。
+\end{enumerate}
+
+这是 Reflexion~\cite{shinn2023reflexion} 的核心机制：通过自我反思进行语言化强化学习。
+\end{examplebox}
+
+\paragraph{反思存在哪里？}
+\label{where-do-reflections-live}
+
+反思从情节记忆中\emph{读取}，但\emph{写入}语义记忆。得到的洞见是上下文无关的泛化（``始终检查空输入''），而不是特定情节的记录，因此它们属于语义记忆 $\mathcal{M}_\text{semantic}$。不过，在反思过程本身，中间推理（检索到的情节 + 综合提示 + 生成的洞见）占用的是\emph{工作记忆}（上下文窗口）。简言之：
+
+\begin{itemize}
+  \item \textbf{输入}：情节记忆（具体过去事件）
+  \item \textbf{计算}：工作记忆（上下文中的主动推理）
+  \item \textbf{输出}：语义记忆（持久、泛化的洞见）
+\end{itemize}
+
+这对应于生物记忆巩固：情节式经验会在睡眠和反思期间逐渐转化为语义知识。
+
+\section{多轮对话中的记忆}
+\label{sec:memory-multiturn}
+
+\subsection{用户建模和偏好跟踪}
+\label{user-modeling-and-preference-tracking}
+
+持久用户模型 $\mathcal{U}$ 会存储：
+
+\begin{itemize}
+  \item \textbf{显式偏好：} 明说的喜欢/不喜欢，以及沟通风格偏好。
+  \item \textbf{隐式偏好：} 从行为推断出的偏好（例如用户总是要求使用 Python 代码、偏好简洁答案）。
+  \item \textbf{专业水平：} 从词汇和问题复杂度推断出的领域知识水平。
+  \item \textbf{目标和上下文：} 正在进行的项目、当前任务、组织角色。
+\end{itemize}
+
+用户模型会在每次交互后更新：
+\[
+\mathcal{U}_{t+1} = \text{Update}(\mathcal{U}_t,\, (u_t, a_t, \text{feedback}_t)).
+\]
+
+\subsection{会话连续性}
+\label{session-continuity}
+
+没有记忆时，每次对话都会冷启动。有了会话记忆：
+
+\begin{enumerate}
+  \item 在会话开始时，检索用户模型 $\mathcal{U}$ 和近期会话摘要。
+  \item 注入个性化系统 prompt：``你正在帮助 Alice，她是一名资深 ML 工程师，正在做一个分布式训练项目。上次会话中，你帮助调试了一个梯度同步问题。''
+  \item 在会话结束时，总结会话并更新 $\mathcal{U}$。
+\end{enumerate}
+
+\subsection{通过记忆实现个性化}
+\label{personalization-through-memory}
+
+个性化同时提升\emph{效率}（更少澄清问题）和\emph{质量}（回答与用户专业水平匹配）。关键技术包括：
+
+\begin{itemize}
+  \item \textbf{自适应详略程度：} 根据用户历史参与情况调整回答长度。
+  \item \textbf{领域预置：} 从语义记忆中前置相关领域上下文。
+  \item \textbf{主动回忆：} 在用户未提出时，主动带出相关的过去交互（``你上个月问过这个主题；这是我们当时发现的内容''）。
+\end{itemize}
+
+\begin{warningbox}[隐私和记忆]
+持久用户记忆会引发显著隐私问题。智能体必须：(1) 在存储个人信息前取得明确同意，(2) 提供检查和删除已存储记忆的机制，(3) 在多用户部署中强制执行访问控制，(4) 遵守数据保留法规（GDPR、CCPA）。记忆系统应按默认保护隐私的原则设计。
+\end{warningbox}
+
+\section{多智能体系统中的记忆}
+\label{sec:memory-multiagent}
+
+当多个智能体协作完成共享任务时，记忆会成为一种\emph{协调机制}，而不只是个人知识存储。负责规划的智能体在分解任务时必须把子目标传达给执行智能体；批评智能体必须访问与被评估智能体相同的上下文；由多个智能体组成的研究团队必须避免重复工作。没有共享记忆时，智能体必须通过直接消息传达所有内容，这会造成带宽瓶颈，并在对话滑出上下文后丢失信息。共享记忆提供了一个所有智能体都能读写、持久且可查询的底座，从而解决这个问题：它把隐式协调（``但愿另一个智能体还记得''）变成了显式状态（``答案就在黑板上''）。
+
+\subsection{共享记忆池}
+\label{shared-memory-pools}
+
+在多智能体系统中，智能体可以在私有存储 $\mathcal{M}_i$ 之外共享一个公共记忆存储 $\mathcal{M}_\text{shared}$：
+\[
+\text{context}_i(t) = \mathcal{R}(\mathcal{M}_i, q_i) \cup \mathcal{R}(\mathcal{M}_\text{shared}, q_i).
+\]
+共享记忆支持\emph{隐式协调}：智能体 $A$ 写入一个发现；智能体 $B$ 无需显式通信就能检索到它。
+
+\subsection{黑板架构}
+\label{blackboard-architecture}
+
+\emph{黑板}模式~\cite{hayes1985blackboard} 是一种经典的多智能体协调机制：
+
+每个智能体都从黑板读取并向黑板写入。\emph{控制器}监控黑板，并在智能体前置条件满足时激活它们。这解耦了智能体：它们通过共享状态通信，而不是直接发送消息。
+
+\subsection{共享知识中的共识和冲突}
+\label{consensus-and-conflict-in-shared-knowledge}
+
+当多个智能体写入共享记忆时，冲突会出现。解决策略包括：
+
+\begin{itemize}
+  \item \textbf{最后写入胜出：} 简单，但会丢失信息。
+  \item \textbf{版本化记忆：} 维护所有写入的历史；智能体可以查询任意版本。
+  \item \textbf{投票 / 共识：} 要求 $n$ 个智能体中的 $k$ 个同意，事实才能提交。
+  \item \textbf{按置信度加权合并：} $f_\text{merged} = \sum_i w_i f_i$，其中 $w_i$ 是智能体 $i$ 的置信度。
+  \item \textbf{指定权威：} 将记忆区域的所有权分配给特定智能体。
+\end{itemize}
+
+\begin{questionbox}[开放问题：分布式记忆一致性]
+多智能体系统应如何在并发写入、网络分区和对抗性智能体存在的情况下维护记忆一致性？经典分布式系统方案（Paxos、Raft）适用，但成本很高。对许多智能体式任务来说，带有有界陈旧性的近似一致性可能已经足够，但正确权衡仍是一个开放研究问题。
+\end{questionbox}
+
+\section{用强化学习训练记忆系统}
+\label{sec:rl-memory}
+
+\subsection{记忆操作的奖励信号}
+\label{reward-signals-for-memory-operations}
+
+记忆操作（读取、写入、更新、反思）可以被视为 RL 框架中的动作。难点在于设计奖励信号，以激励\emph{有用的}记忆行为：
+
+\begin{itemize}
+  \item \textbf{任务奖励传播。} 如果一次记忆检索带来了正确答案，就把功劳分配给检索动作。信号稀疏，但无歧义。
+  \item \textbf{检索精度奖励。} $r_\text{retrieve} = \text{Relevance}(d_\text{retrieved}, \text{task})$，由学到的相关性模型估计。
+  \item \textbf{记忆效率奖励。} 惩罚不必要的写入：$r_\text{write} = -\lambda \cdot \mathbf{1}[\text{write}]$，鼓励选择性存储。
+  \item \textbf{一致性奖励。} 奖励内部一致（无矛盾）的记忆状态。
+\end{itemize}
+
+步骤 $t$ 的记忆操作 $m_t$ 的组合奖励为：
+\[
+r_t^{\text{mem}} = r_t^{\text{task}} + \alpha \cdot r_t^{\text{retrieve}} + \beta \cdot r_t^{\text{write}} + \gamma \cdot r_t^{\text{consistency}}.
+\]
+
+\subsection{学习该记住什么}
+\label{learning-what-to-remember}
+
+\emph{该记住什么}问题是一个元学习挑战：智能体必须学习一个写入策略 $\pi_\text{write}(e)$，以最大化未来任务表现。这很困难，因为：
+
+\begin{enumerate}
+  \item 记忆的价值只会在未来显现（延迟奖励）。
+  \item 写入时，可能的未来查询空间是未知的。
+  \item 记忆会相互作用：存储 $e$ 的价值取决于 $\mathcal{M}$ 中还有什么。
+\end{enumerate}
+
+方法包括：
+
+\begin{itemize}
+  \item \textbf{事后重标注}~\cite{andrychowicz2017hindsight}。在一个成功回合之后，回溯性地把曾被检索到的记忆标记为 ``important''，并训练写入策略存储相似条目。
+  \item \textbf{Meta-RL}~\cite{duan2016rl2}。在一组任务分布上训练写入策略；策略学会存储能跨任务泛化的信息。
+  \item \textbf{好奇心驱动存储}~\cite{pathak2017curiosity}。存储令人惊讶的观察（高预测误差），因为这些观察很可能有信息量。
+\end{itemize}
+
+\subsection{记忆增强的策略优化}
+\label{memory-augmented-policy-optimization}
+
+联合优化策略及其记忆系统的想法可以追溯到可微记忆网络~\cite{graves2016hybrid}，后来 REALM~\cite{guu2020realm} 将其扩展到检索增强 LLM。记忆增强智能体的完整策略梯度目标为：
+\[
+\mathcal{L}(\theta, \phi) = \mathbb{E}_{\tau \sim \pi_\theta}\!\left[\sum_{t=0}^T \gamma^t r_t\right] - \lambda \cdot \mathcal{L}_\text{mem}(\phi),
+\]
+其中 $\theta$ 是 LLM 参数，$\phi$ 是记忆系统参数（例如检索模型权重），$\mathcal{L}_\text{mem}$ 是记忆复杂度上的正则化项。
+
+\begin{keybox}[关键洞见：记忆作为习得的归纳偏置]
+用 RL 训练记忆操作可以让智能体发展出面向任务的记忆策略。编码智能体会学会存储 API 签名；研究智能体会学会存储引用链；客服智能体会学会存储用户投诉模式。记忆系统成为一种为智能体领域量身定制的\emph{习得归纳偏置}。
+\end{keybox}
+
+\section{记忆方法比较}
+\label{sec:memory-comparison}
+
+\begin{table}[ht!]
+\centering
+\caption{智能体记忆架构在关键维度上的比较。}
+\resizebox{\textwidth}{!}{
+\begin{tabular}{@{}llllll@{}}
+\toprule
+\textbf{架构} & \textbf{容量} & \textbf{检索} & \textbf{更新成本} & \textbf{可训练} & \textbf{最适合} \\
+\midrule
+上下文内（工作记忆） & $O(L)$ tokens & 0 ms & 免费 & 通过微调 & 短任务、主动推理 \\
+Dense RAG~\cite{lewis2020retrieval} & $O(10^7)$ docs & 10--50 ms & $O(1)$ embed & 仅编码器 & 语义搜索、QA \\
+Sparse (BM25)~\cite{robertson2009probabilistic} & $O(10^8)$ docs & 1--5 ms & $O(|d|)$ index & 否 & 关键词搜索、法律/医疗 \\
+Hybrid RAG~\cite{chen2022hybrid} & $O(10^7)$ docs & 15--60 ms & $O(1)$ embed & 仅编码器 & 通用检索 \\
+摘要 & 无限制 & 0 ms (in-ctx) & $O(|e|)$ LLM 调用 & 通过微调 & 长对话、叙事 \\
+Knowledge Graph~\cite{lacroix2020tensor} & $O(10^9)$ triples & 5--100 ms & $O(1)$ insert & embedding 层 & 结构化事实、多跳 \\
+KV Memory Net~\cite{sukhbaatar2015end} & $O(M)$ slots & $O(M)$ attn & 梯度步骤 & 完全可训练 & 端到端可微任务 \\
+MemGPT tiered~\cite{packer2023memgpt} & 无限制 & 0--100 ms & 混合 & 通过 RL & 长周期智能体、助手 \\
+Graph RAG~\cite{edge2024local} & $O(10^7)$ nodes & 20--200 ms & $O(1)$ insert & 仅编码器 & 复杂推理、社群 \\
+\bottomrule
+\end{tabular}
+}
+\end{table}
+
+\section{评估记忆系统}
+\label{sec:memory-evaluation}
+
+评估智能体记忆颇具挑战性，因为记忆操作的质量只能透过下游任务在长周期中的表现\emph{间接}体现。一个能够完美回忆已存事实的记忆系统，仍可能因为检索到不相关上下文或压垮 LLM 的上下文窗口而失败。
+
+\subsection{评估维度}
+\label{evaluation-dimensions}
+
+LongMemEval~\cite{wu2024longmemeval} 指出了长期记忆系统必须展示的五项核心能力：
+
+\begin{enumerate}
+  \item \textbf{信息抽取。} 系统能否从对话轮次中识别并存储显著事实？用事实召回来衡量：真实事实中有多少比例可以从记忆中恢复？
+  \item \textbf{多会话推理。} 系统能否综合分散在多个过去会话中的信息？例如，``根据我们上周和昨天的对话，项目范围发生了什么变化？''
+  \item \textbf{时序推理。} 系统能否正确回答依赖时间的查询？例如，``在重组\emph{之前}，我说过我的优先事项是什么？'' 需要区分时序状态。
+  \item \textbf{知识更新。} 当事实变化时（用户搬家、偏好改变），记忆是否能反映最新状态，同时保留历史？
+  \item \textbf{拒答。} 当系统没有相关记忆时，它是否会正确地说 ``我不知道''，而不是幻觉出一个看似合理但编造的回忆？
+\end{enumerate}
+
+\subsection{基准}
+\label{benchmarks}
+
+\begin{table}[ht!]
+\centering
+\caption{用于评估智能体记忆系统的基准。}
+\begin{tabular}{@{}lp{3.2cm}p{3.1cm}p{5.4cm}@{}}
+\toprule
+\textbf{基准} & \textbf{会议} & \textbf{规模} & \textbf{关注点} \\
+\midrule
+LongMemEval~\cite{wu2024longmemeval} & ICLR 2025 & 500 个问题，可扩展历史 & 五项记忆能力；多会话聊天 \\
+LOCOMO~\cite{maharana2024locomo} & EMNLP 2024 & 多会话对话 & 对话上的单跳、时序、多跳、开放域 QA \\
+InfiniteBench~\cite{zhang2024infinitebench} & ACL 2024 & 100K+ token 上下文 & 长上下文回忆；并非记忆专用，但测试极限 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{指标}
+\label{metrics}
+
+\paragraph{记忆级指标。}
+\label{memory-level-metrics.}
+
+\begin{itemize}
+  \item \textbf{Memory Recall}：$\frac{\text{\# ground-truth facts retrievable from memory}}{\text{\# total ground-truth facts}}$。衡量存储完整性。
+  \item \textbf{Memory Precision}：$\frac{\text{\# relevant items in top-}k\text{ retrieval}}{k}$。衡量检索噪声。
+  \item \textbf{延迟}：从查询到检索上下文所用时间（p50 和 p95）。
+  \item \textbf{Token 效率}：每次查询注入上下文的总 token 数。越低越好，不必要的上下文会降低 LLM 准确率并增加成本。
+\end{itemize}
+
+\paragraph{下游指标。}
+\label{downstream-metrics.}
+
+\begin{itemize}
+  \item \textbf{答案准确率}：以记忆为条件时最终响应的正确性（EM、F1 或 LLM-as-judge）。
+  \item \textbf{忠实性}：响应是否准确反映记忆中的内容，而没有编造？
+  \item \textbf{个性化质量}：用户满意度，通过偏好评分或在记忆增强系统与无记忆系统之间做 A/B 测试来衡量。
+  \item \textbf{矛盾率}：系统生成与先前陈述事实不一致的响应有多频繁。
+\end{itemize}
+
+\paragraph{运行指标。}
+\label{operational-metrics.}
+
+\begin{itemize}
+  \item \textbf{写入选择性}：触发记忆写入的轮次比例。过高 $\to$ 噪声；过低 $\to$ 缺口。
+  \item \textbf{陈旧性}：尽管存在更新，但仍检索到过时事实的频率。
+  \item \textbf{存储增长率}：每交互小时存储的 token 数。无界增长不可持续。
+\end{itemize}
+
+\begin{warningbox}[评估缺口]
+大多数记忆论文在短基准（10--50 个会话）上评估。真实生产智能体会运行数月，并拥有数千个会话。长周期评估仍是开放挑战，在这种评估中，记忆漂移、矛盾累积和存储膨胀会成为主导失败模式。实践者应当对运行指标做长期持续追踪，以补充基准分数。
+\end{warningbox}
+
+\section{实现模式}
+\label{sec:memory-implementation}
+
+\subsection{带 Embedding 的向量存储记忆}
+\label{vector-store-memory-with-embeddings}
+
+最常见的记忆模式会把条目存储为 embedding 向量，并附带元数据（时间戳、重要性分数、标签）。检索结合余弦相似度和时间衰减，使近期且重要的记忆优先浮现。重复检测和 LRU 逐出会让存储保持有界。
+
+\begin{lstlisting}[style=pythonstyle, caption={带有 embedding、重要性评分和混合检索的向量存储记忆。}]
+import numpy as np
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Optional
+import json
+
+@dataclass
+class MemoryEntry:
+    """A single memory entry with metadata."""
+    content: str
+    embedding: np.ndarray
+    timestamp: datetime = field(default_factory=datetime.now)
+    importance: float = 0.5
+    access_count: int = 0
+    last_accessed: Optional[datetime] = None
+    tags: list[str] = field(default_factory=list)
+    source: str = "agent"
+
+class VectorMemoryStore:
+    """
+    Hybrid dense+sparse memory store with temporal decay.
+    Supports importance-weighted retrieval and LRU eviction.
+    """
+
+    def __init__(
+        self,
+        embed_fn,           # callable: str -> np.ndarray
+        max_entries: int = 10_000,
+        decay_rate: float = 0.01,   # per hour
+        recency_weight: float = 0.3,
+    ):
+        self.embed_fn = embed_fn
+        self.max_entries = max_entries
+        self.decay_rate = decay_rate
+        self.recency_weight = recency_weight
+        self.entries: list[MemoryEntry] = []
+
+    # -- Write --------------------------------------------------------------
+
+    def write(
+        self,
+        content: str,
+        importance: float = 0.5,
+        tags: list[str] | None = None,
+        check_duplicates: bool = True,
+    ) -> MemoryEntry:
+        """Commit a new memory, evicting if at capacity."""
+        if check_duplicates and self._is_duplicate(content):
+            return None  # Skip near-duplicate entries
+
+        embedding = self.embed_fn(content)
+        entry = MemoryEntry(
+            content=content,
+            embedding=embedding,
+            importance=importance,
+            tags=tags or [],
+        )
+
+        if len(self.entries) >= self.max_entries:
+            self._evict()
+
+        self.entries.append(entry)
+        return entry
+
+    def _is_duplicate(self, content: str, threshold: float = 0.95) -> bool:
+        """Check if a near-duplicate already exists."""
+        if not self.entries:
+            return False
+        emb = self.embed_fn(content)
+        sims = self._cosine_similarities(emb)
+        return float(np.max(sims)) > threshold
+
+    def _evict(self):
+        """Remove the least important + least recent entry."""
+        now = datetime.now()
+        scores = []
+        for e in self.entries:
+            age_hours = (now - e.timestamp).total_seconds() / 3600
+            recency = np.exp(-self.decay_rate * age_hours)
+            score = e.importance * (1 - self.recency_weight) \
+                  + recency * self.recency_weight
+            scores.append(score)
+        worst_idx = int(np.argmin(scores))
+        self.entries.pop(worst_idx)
+
+    # -- Retrieve -----------------------------------------------------------
+
+    def retrieve(
+        self,
+        query: str,
+        k: int = 5,
+        recency_boost: bool = True,
+    ) -> list[MemoryEntry]:
+        """
+        Hybrid retrieval: dense similarity + temporal recency.
+        Returns top-k entries sorted by combined score.
+        """
+        if not self.entries:
+            return []
+
+        q_emb = self.embed_fn(query)
+        dense_scores = self._cosine_similarities(q_emb)
+
+        now = datetime.now()
+        combined = []
+        for i, (entry, d_score) in enumerate(
+            zip(self.entries, dense_scores)
+        ):
+            if recency_boost:
+                age_h = (now - entry.timestamp).total_seconds() / 3600
+                recency = np.exp(-self.decay_rate * age_h)
+                score = (1 - self.recency_weight) * d_score \
+                      + self.recency_weight * recency
+            else:
+                score = d_score
+            combined.append((score, i))
+
+        combined.sort(reverse=True)
+        top_k = [self.entries[i] for _, i in combined[:k]]
+
+        # Update access metadata
+        for entry in top_k:
+            entry.access_count += 1
+            entry.last_accessed = now
+
+        return top_k
+
+    def _cosine_similarities(self, query_emb: np.ndarray) -> np.ndarray:
+        """Vectorized cosine similarity against all stored embeddings."""
+        matrix = np.stack([e.embedding for e in self.entries])
+        norms = np.linalg.norm(matrix, axis=1, keepdims=True)
+        matrix_norm = matrix / (norms + 1e-8)
+        q_norm = query_emb / (np.linalg.norm(query_emb) + 1e-8)
+        return matrix_norm @ q_norm
+
+    # -- Reflect ------------------------------------------------------------
+
+    def reflect(self, llm_fn, k: int = 10) -> list[str]:
+        """
+        Meta-cognitive reflection: retrieve recent memories,
+        synthesize higher-level insights, and store them back.
+        """
+        if len(self.entries) < 3:
+            return []
+
+        # Retrieve recent high-importance memories
+        recent = sorted(
+            self.entries, key=lambda e: e.timestamp, reverse=True
+        )[:k]
+        context = "\n".join(f"- {e.content}" for e in recent)
+
+        # Ask LLM to generate insights
+        prompt = (
+            "Given these recent memories, extract 2-3 high-level "
+            "insights or patterns:\n" + context
+        )
+        raw_insights = llm_fn(prompt)
+
+        # Store each insight as a high-importance memory
+        insights = []
+        for line in raw_insights.strip().split("\n"):
+            line = line.strip().lstrip("-*").strip()
+            if len(line) > 20:
+                self.write(
+                    f"[INSIGHT] {line}",
+                    importance=0.9,
+                    check_duplicates=True,
+                )
+                insights.append(line)
+        return insights
+
+    def get_stats(self) -> dict:
+        """Return memory statistics for monitoring."""
+        return {
+            "total_entries": len(self.entries),
+            "avg_importance": float(
+                np.mean([e.importance for e in self.entries])
+            ) if self.entries else 0.0,
+            "oldest_entry": min(
+                (e.timestamp for e in self.entries), default=None
+            ),
+        }
+\end{lstlisting}
+
+\subsection{层级记忆管理器}
+\label{hierarchical-memory-manager}
+
+受 MemGPT~\cite{packer2023memgpt} 启发，这一模式把记忆组织成三个层级：\emph{热}（上下文内、即时访问）、\emph{温}（向量存储、快速检索）和\emph{冷}（归档、容量无限）。条目会基于访问频率和重要性被自动提升或降级，类似 CPU 缓存层级。
+
+\begin{lstlisting}[style=pythonstyle, caption={实现热/温/冷层级以及自动提升和降级的层级记忆管理器。}]
+from enum import Enum
+from collections import OrderedDict
+
+class MemoryTier(Enum):
+    HOT  = "hot"    # In-context: immediate access
+    WARM = "warm"   # Vector store: fast retrieval
+    COLD = "cold"   # Archival: slow but unlimited
+
+class HierarchicalMemoryManager:
+    """
+    Three-tier memory manager inspired by MemGPT.
+    Hot tier is an LRU cache; warm is a vector store;
+    cold is append-only archival storage.
+    """
+
+    def __init__(
+        self,
+        vector_store: VectorMemoryStore,
+        hot_capacity: int = 20,     # max entries in hot tier
+        warm_capacity: int = 5_000,
+        llm_summarize_fn=None,      # callable for summarization
+    ):
+        self.vector_store = vector_store
+        self.hot_capacity = hot_capacity
+        self.warm_capacity = warm_capacity
+        self.summarize = llm_summarize_fn
+
+        # Hot tier: ordered dict for LRU semantics
+        self.hot: OrderedDict[str, MemoryEntry] = OrderedDict()
+        # Cold tier: append-only list (would be a DB in production)
+        self.cold: list[MemoryEntry] = []
+
+    # -- Page-in: promote warm -> hot ---------------------------------------
+
+    def page_in(self, query: str, k: int = 3) -> list[MemoryEntry]:
+        """
+        Retrieve from warm store and promote to hot tier.
+        Evicts least-recently-used hot entries if needed.
+        """
+        candidates = self.vector_store.retrieve(query, k=k)
+        promoted = []
+        for entry in candidates:
+            key = entry.content[:64]  # use prefix as key
+            if key not in self.hot:
+                if len(self.hot) >= self.hot_capacity:
+                    self._evict_hot()
+                self.hot[key] = entry
+                self.hot.move_to_end(key)
+            promoted.append(entry)
+        return promoted
+
+    def _evict_hot(self):
+        """Evict LRU entry from hot tier back to warm."""
+        # OrderedDict: first item is LRU
+        key, entry = self.hot.popitem(last=False)
+        # Re-insert into warm store (already there, just update access)
+        # In a real system, we'd update the warm store's metadata
+
+    # -- Write with tier assignment ------------------------------------------
+
+    def write(
+        self,
+        content: str,
+        importance: float = 0.5,
+        tier: MemoryTier = MemoryTier.WARM,
+    ) -> MemoryEntry:
+        """Write to the appropriate tier."""
+        if tier == MemoryTier.HOT:
+            entry = MemoryEntry(
+                content=content,
+                embedding=self.vector_store.embed_fn(content),
+                importance=importance,
+            )
+            key = content[:64]
+            if len(self.hot) >= self.hot_capacity:
+                self._evict_hot()
+            self.hot[key] = entry
+            return entry
+
+        elif tier == MemoryTier.WARM:
+            return self.vector_store.write(content, importance=importance)
+
+        else:  # COLD
+            entry = MemoryEntry(
+                content=content,
+                embedding=np.array([]),  # no embedding for cold
+                importance=importance,
+            )
+            self.cold.append(entry)
+            return entry
+
+    # -- Summarize and compress ---------------------------------------------
+
+    def compress_hot_to_warm(self) -> Optional[str]:
+        """
+        Summarize hot tier contents and write summary to warm.
+        Called when hot tier is full and new important content arrives.
+        """
+        if not self.hot or not self.summarize:
+            return None
+
+        hot_contents = "\n".join(
+            f"- {e.content}" for e in self.hot.values()
+        )
+        summary = self.summarize(
+            f"Summarize these memory entries concisely:\n{hot_contents}"
+        )
+        self.vector_store.write(summary, importance=0.7)
+        return summary
+
+    # -- Unified retrieval --------------------------------------------------
+
+    def retrieve(self, query: str, k: int = 5) -> list[MemoryEntry]:
+        """
+        Retrieve from all tiers, prioritizing hot.
+        Returns up to k entries sorted by relevance.
+        """
+        results = []
+
+        # 1. Check hot tier (exact + semantic)
+        q_emb = self.vector_store.embed_fn(query)
+        for entry in self.hot.values():
+            if entry.embedding.size > 0:
+                sim = float(
+                    np.dot(q_emb, entry.embedding)
+                    / (np.linalg.norm(q_emb) * np.linalg.norm(entry.embedding) + 1e-8)
+                )
+                if sim > 0.7:
+                    results.append((sim + 1.0, entry))  # +1 hot bonus
+
+        # 2. Retrieve from warm store
+        warm_results = self.vector_store.retrieve(query, k=k)
+        for entry in warm_results:
+            results.append((0.5, entry))
+
+        # 3. Deduplicate and sort
+        seen = set()
+        final = []
+        for score, entry in sorted(results, reverse=True):
+            key = entry.content[:64]
+            if key not in seen:
+                seen.add(key)
+                final.append(entry)
+            if len(final) >= k:
+                break
+
+        return final
+
+    def get_hot_context(self) -> str:
+        """Return hot tier as a formatted context string."""
+        if not self.hot:
+            return ""
+        lines = ["[Memory Context]"]
+        for entry in list(self.hot.values())[-10:]:  # last 10
+            lines.append(f"  * {entry.content}")
+        return "\n".join(lines)
+\end{lstlisting}
+
+\subsection{记忆增强智能体循环}
+\label{memory-augmented-agent-loop}
+
+这一模式由 MemGPT~\cite{packer2023memgpt} 引入，并在 CoALA 框架~\cite{sumers2023coala} 中形式化。它通过\emph{读取--行动--反思--写入}循环把记忆系统接入智能体推理循环：在回答前，智能体检索相关记忆；在回答后，它决定要存储什么。LLM 输出中的特殊 token 会触发记忆操作，让模型对自身持久性拥有自导向控制。
+
+\begin{lstlisting}[style=pythonstyle, caption={包含读取-行动-反思-写入循环的完整记忆增强智能体循环。}]
+import re
+from typing import Any
+
+class MemoryAugmentedAgent:
+    """
+    An LLM agent with a full read-act-reflect-write memory cycle.
+    Implements the MemGPT-style self-directed memory management.
+    """
+
+    SYSTEM_PROMPT = """You are a memory-augmented AI assistant.
+You have access to persistent memory across conversations.
+At each turn you may issue memory commands:
+  [MEMORY_SEARCH: <query>]  - retrieve relevant memories
+  [MEMORY_WRITE: <content>] - store important information
+  [MEMORY_REFLECT]          - synthesize insights from memory
+
+Always think step by step. Use memory to avoid repeating mistakes
+and to personalize your responses."""
+
+    def __init__(
+        self,
+        llm_fn,                         # callable: messages -> str
+        memory_manager: HierarchicalMemoryManager,
+        importance_threshold: float = 0.6,
+        max_memory_tokens: int = 1500,
+    ):
+        self.llm = llm_fn
+        self.memory = memory_manager
+        self.importance_threshold = importance_threshold
+        self.max_memory_tokens = max_memory_tokens
+        self.conversation_history: list[dict] = []
+
+    # -- Main agent step ----------------------------------------------------
+
+    def step(self, user_message: str) -> str:
+        """
+        Full agent step:
+        1. Retrieve relevant memories
+        2. Construct augmented prompt
+        3. Generate response (possibly with memory commands)
+        4. Execute memory commands
+        5. Reflect and consolidate
+        6. Return response to user
+        """
+
+        # Step 1: Retrieve relevant memories
+        memories = self.memory.retrieve(user_message, k=5)
+        memory_context = self._format_memories(memories)
+
+        # Step 2: Construct augmented prompt
+        messages = self._build_messages(user_message, memory_context)
+
+        # Step 3: Generate response
+        raw_response = self.llm(messages)
+
+        # Step 4: Execute any memory commands in the response
+        clean_response, memory_ops = self._parse_memory_commands(
+            raw_response
+        )
+        self._execute_memory_ops(memory_ops, user_message, clean_response)
+
+        # Step 5: Auto-write important information
+        self._auto_write(user_message, clean_response)
+
+        # Step 6: Update conversation history
+        self.conversation_history.append(
+            {"role": "user", "content": user_message}
+        )
+        self.conversation_history.append(
+            {"role": "assistant", "content": clean_response}
+        )
+
+        return clean_response
+
+    # -- Memory retrieval and formatting -----------------------------------
+
+    def _format_memories(self, memories: list[MemoryEntry]) -> str:
+        if not memories:
+            return ""
+        lines = ["Relevant memories:"]
+        for i, m in enumerate(memories, 1):
+            age = (datetime.now() - m.timestamp).days
+            lines.append(
+                f"  [{i}] (importance={m.importance:.1f}, "
+                f"{age}d ago) {m.content}"
+            )
+        return "\n".join(lines)
+
+    def _build_messages(
+        self, user_message: str, memory_context: str
+    ) -> list[dict]:
+        system = self.SYSTEM_PROMPT
+        if memory_context:
+            system += f"\n\n{memory_context}"
+        system += f"\n\n{self.memory.get_hot_context()}"
+
+        messages = [{"role": "system", "content": system}]
+        # Include recent conversation history (last 6 turns)
+        messages.extend(self.conversation_history[-6:])
+        messages.append({"role": "user", "content": user_message})
+        return messages
+
+    # -- Memory command parsing ---------------------------------------------
+
+    def _parse_memory_commands(
+        self, response: str
+    ) -> tuple[str, list[dict]]:
+        """Extract and remove memory commands from response."""
+        ops = []
+        patterns = {
+            "search":  r"\[MEMORY_SEARCH:\s*(.+?)\]",
+            "write":   r"\[MEMORY_WRITE:\s*(.+?)\]",
+            "reflect": r"\[MEMORY_REFLECT\]",
+        }
+        clean = response
+        for op_type, pattern in patterns.items():
+            for match in re.finditer(pattern, response, re.DOTALL):
+                content = match.group(1) if op_type != "reflect" else None
+                ops.append({"type": op_type, "content": content})
+                clean = clean.replace(match.group(0), "").strip()
+        return clean, ops
+
+    def _execute_memory_ops(
+        self,
+        ops: list[dict],
+        user_msg: str,
+        response: str,
+    ):
+        """Execute memory commands issued by the LLM."""
+        for op in ops:
+            if op["type"] == "search":
+                results = self.memory.retrieve(op["content"], k=3)
+                # Page results into hot tier for immediate use
+                self.memory.page_in(op["content"], k=3)
+
+            elif op["type"] == "write":
+                self.memory.write(
+                    op["content"],
+                    importance=0.8,  # explicitly written = important
+                    tier=MemoryTier.WARM,
+                )
+
+            elif op["type"] == "reflect":
+                self._reflect()
+
+    # -- Auto-write heuristic -----------------------------------------------
+
+    def _auto_write(self, user_msg: str, response: str):
+        """
+        Automatically store important information without explicit command.
+        Uses a simple heuristic: write if response contains facts,
+        decisions, or user preferences.
+        """
+        importance_keywords = [
+            "remember", "important", "note that", "you prefer",
+            "your name is", "decided to", "the answer is",
+            "key insight", "learned that",
+        ]
+        combined = (user_msg + " " + response).lower()
+        if any(kw in combined for kw in importance_keywords):
+            summary = f"User: {user_msg[:100]} | Agent: {response[:200]}"
+            self.memory.write(
+                summary,
+                importance=self.importance_threshold,
+                tier=MemoryTier.WARM,
+            )
+
+    # -- Reflection --------------------------------------------------------
+
+    def _reflect(self):
+        """
+        Meta-cognitive reflection: synthesize insights from recent memory.
+        Stores high-level insights back into semantic memory.
+        """
+        recent = self.memory.retrieve("recent important events", k=10)
+        if len(recent) < 3:
+            return  # Not enough to reflect on
+
+        recent_text = "\n".join(f"- {m.content}" for m in recent)
+        insight_prompt = [
+            {"role": "system", "content": "You extract high-level insights."},
+            {"role": "user", "content":
+                f"Based on these memories, what are 2-3 key insights?\n"
+                f"{recent_text}\nRespond with bullet points only."},
+        ]
+        insights = self.llm(insight_prompt)
+        # Store each insight as a high-importance semantic memory
+        for line in insights.split("\n"):
+            line = line.strip().lstrip("*-").strip()
+            if len(line) > 20:
+                self.memory.write(
+                    f"[INSIGHT] {line}",
+                    importance=0.9,
+                    tier=MemoryTier.WARM,
+                )
+\end{lstlisting}
+
+\begin{intuitionbox}[读取-行动-反思-写入循环]
+记忆增强智能体循环实现了一个四阶段认知循环：
+
+\begin{enumerate}
+  \item \textbf{读取：} 在行动之前，检索相关记忆来指导响应。
+  \item \textbf{行动：} 在检索到的上下文条件下生成响应。
+  \item \textbf{反思：} 定期从累积记忆中综合出更高层洞见。
+  \item \textbf{写入：} 选择性地把重要新信息提交到持久存储。
+\end{enumerate}
+
+这一循环对应于军事策略中的\emph{观察-定位-决策-行动}（OODA）循环，以及认知心理学中的\emph{编码-存储-检索}模型。关键洞见是，记忆不是被动存储，而是认知中的\emph{主动参与者}。
+\end{intuitionbox}
+
+\section{智能体记忆的近期进展}
+\label{sec:memory-recent}
+
+上述记忆系统奠定了基础模式。若干近期工作进一步推进了边界：
+
+\subsection{CoALA：语言智能体的认知架构}
+\label{coala-cognitive-architectures-for-language-agents}
+
+Sumers 等人~\cite{sumers2023coala} 提出了 \emph{Cognitive Architectures for Language Agents}（CoALA），这是一个统一框架，使用认知科学和符号 AI 的原则组织不断增长的 LLM 智能体类型。CoALA 将语言智能体分解为：
+
+\begin{itemize}
+  \item \textbf{模块化记忆}：工作记忆（上下文窗口）、情节记忆（过去经验）、语义记忆（世界知识）和程序性记忆（动作 schema），对应第~\ref{sec:memory-taxonomy} 节中的分类。
+  \item \textbf{结构化动作空间}：内部动作（推理、检索、记忆写入）和外部动作（工具使用、环境交互）。
+  \item \textbf{决策循环}：泛化的感知--规划--动作循环，并包含显式检索和写入步骤。
+\end{itemize}
+
+CoALA 的贡献与其说是一个新系统，不如说是一种\emph{设计语言}：它提供了一套系统化的方法来分析现有智能体、识别其缺失的能力，因此对实践者来说是一份有用的参考架构。
+
+\subsection{Mem0：生产规模记忆层}
+\label{mem0-production-scale-memory-layer}
+
+Mem0~\cite{chhikara2025mem0} 解决了研究型记忆系统与生产部署之间的差距。关键思想包括：
+
+\begin{itemize}
+  \item \textbf{自动抽取}：Mem0 不依赖 LLM 显式发出记忆写入命令，而是自动从对话轮次中抽取显著事实，并将其巩固到持久存储中。
+  \item \textbf{基于图的记忆}：除了扁平向量存储，Mem0 还在抽取出的实体和事实上维护\emph{关系图}，支持多跳记忆查询（``在项目 Y 的上下文中，用户对主题 X 说过什么？''）。
+  \item \textbf{记忆压缩}：冗余或被取代的事实会被自动合并，让记忆存储保持紧凑且当前。
+\end{itemize}
+
+在 LOCOMO 基准上，相比 OpenAI 的基线记忆方案，Mem0 取得了 26\% 的相对提升，p95 延迟降低 91\%；与把全部内容塞进上下文的方法相比，token 成本下降超过 90\%。
+
+\subsection{Sleep-Time Compute：离线记忆处理}
+\label{sleep-time-compute-offline-memory-processing}
+
+Lin 等人~\cite{lin2025sleeptime} 引入了 \emph{sleep-time compute}，这是一种让智能体在用户交互\emph{之间}处理和巩固记忆，而不是只在查询时处理记忆的范式。它类比生物睡眠：大脑会在睡眠期间巩固记忆并预计算有用关联。
+
+\paragraph{工作方式。}
+\label{how-it-works.}
+
+在空闲期间（``sleep''），智能体会：
+
+\begin{enumerate}
+  \item 根据当前上下文预判可能的未来查询。
+  \item 预计算推理链、摘要和结构化表示。
+  \item 存储这些预计算产物，使测试时模型推理可以检索并复用它们。
+\end{enumerate}
+
+\paragraph{结果。}
+\label{ch17-results.}
+
+在推理基准上，sleep-time compute 把达到同等准确率所需的测试时计算降低了约 $5\times$。当多个相关查询共享同一上下文、成本得以在它们之间摊销时，单次查询的平均成本会下降 $2.5\times$。当用户查询\emph{可预测}，也就是上下文对会提出哪些问题有很强约束时，这种方法最为有效。
+
+\begin{intuitionbox}[作为离线 RL 的记忆巩固]
+Sleep-time compute 可以被视为\emph{离线策略改进}：在空闲时间，智能体使用已经收集的数据（过去交互）改进自己的记忆表示（策略），而不需要新的环境交互。这连接到离线 RL 方法（第~\ref{ch:po-variants} 章），其中智能体从静态轨迹数据集中学习。
+\end{intuitionbox}
+
+\subsection{A-MEM：受 Zettelkasten 启发的智能体记忆}
+\label{a-mem-zettelkasten-inspired-agentic-memory}
+
+A-MEM~\cite{xu2025amem} 引入了一种借鉴 \emph{Zettelkasten} 方法的记忆系统——Zettelkasten 是一种以密集互连的原子笔记为基础的记笔记法——以此为 LLM 智能体提供动态、自组织的记忆。
+
+\paragraph{关键设计原则。}
+\label{key-design-principles.}
+
+\begin{itemize}
+  \item \textbf{结构化笔记。} 每个记忆条目不是原始文本块，而是带有多个结构化属性的\emph{笔记}：上下文描述、关键词、标签，以及指向相关笔记的显式链接。这些元数据支持比单纯 embedding 相似度更丰富的检索。
+  \item \textbf{动态链接。} 添加新记忆时，系统会分析现有记忆，识别语义上有意义的连接，并建立双向链接。结果是一个\emph{知识网络}，而不是扁平列表。
+  \item \textbf{记忆演化。} 关键在于，添加新笔记可以\emph{触发对现有笔记的更新}，随着智能体理解加深，细化它们的上下文表示和属性。这使记忆成为一种会随时间改进的活结构，而不是静态归档。
+  \item \textbf{智能体驱动的组织。} 与固定 schema 的记忆系统不同，A-MEM 让 LLM 自己决定如何组织、链接和更新记忆，使组织结构能够适应任务领域。
+\end{itemize}
+
+\paragraph{结果。}
+\label{results.-1}
+
+在六个基础模型的多会话推理任务上，A-MEM 持续优于扁平向量存储、基于摘要的记忆和图数据库方法，证明记忆\emph{如何}组织与存储\emph{什么}同样重要。
+
+\section{总结}
+\label{sec:memory-summary}
+
+智能体记忆系统是高能力 AI 智能体的基础组件，用来应对有限上下文窗口的根本限制。我们已经概览了：
+
+\begin{itemize}
+  \item 一种\textbf{四分法分类}（工作记忆、情节记忆、语义记忆、程序性记忆），它对应认知科学，并反映了不同工程需求。
+  \item \textbf{五类架构家族}：基于 RAG、基于摘要、基于图、键值网络，以及分层虚拟上下文（MemGPT）。
+  \item \textbf{四种核心操作}：写入（包含重要性评分和矛盾检测）、读取/检索（包含时间衰减和查询扩展）、更新（包含冲突解决和巩固）以及反思（元认知洞见生成）。
+  \item \textbf{多轮和多智能体扩展}：用户建模、会话连续性、共享记忆池和黑板架构。
+  \item \textbf{记忆系统的 RL 训练}：记忆操作的奖励信号、学习该记住什么，以及记忆增强策略优化。
+\end{itemize}
+
+这一领域正在快速发展。关键开放挑战包括：(1) \emph{记忆落地}，确保检索到的记忆被忠实纳入，而不是被忽略或在其上产生幻觉；(2) \emph{可扩展一致性}，在大规模多智能体系统中维护连贯的共享记忆；(3) \emph{隐私保护型记忆}，在不损害用户数据的前提下实现个性化。随着上下文窗口增长，上下文内记忆与外部记忆之间的边界会移动，但对\emph{选择性、结构化、可检索}信息存储的根本需求仍会存在。

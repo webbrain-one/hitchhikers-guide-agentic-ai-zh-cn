@@ -1,0 +1,247 @@
+\documentclass[UTF8,11pt,a4paper,openany,fontset=fandol]{ctexbook}
+
+% Page layout
+\usepackage[margin=0.85in,top=0.75in,bottom=0.75in]{geometry}
+\usepackage{fancyhdr}
+
+% Math
+\usepackage{amsmath, amssymb, amsfonts, amsthm}
+\usepackage{mathtools}
+\usepackage{bm}
+
+% Graphics and figures
+\usepackage{graphicx}
+\usepackage{float}
+\usepackage[font=small,labelfont=bf]{caption}
+\usepackage{tikz}
+\usetikzlibrary{positioning, arrows.meta, calc}
+\graphicspath{{source/}{source/figures/}}
+
+% Tables
+\usepackage{tabularx}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{longtable}
+
+% Code listings
+\usepackage{listings}
+\usepackage{xcolor}
+
+% Compact spacing
+\setlength{\parskip}{0.2ex plus 0.1ex minus 0.1ex}
+\setlength{\parindent}{1.2em}
+\setlength{\abovecaptionskip}{3pt}
+\setlength{\belowcaptionskip}{1pt}
+\setlength{\textfloatsep}{6pt plus 2pt minus 2pt}
+\setlength{\floatsep}{6pt plus 2pt minus 2pt}
+\setlength{\intextsep}{4pt plus 2pt minus 1pt}
+\setlength{\abovedisplayskip}{4pt plus 2pt minus 1pt}
+\setlength{\belowdisplayskip}{4pt plus 2pt minus 1pt}
+\setlength{\topsep}{2pt plus 1pt minus 1pt}
+\setlength{\itemsep}{1pt plus 0.5pt minus 0.5pt}
+\setlength{\parsep}{1pt plus 0.5pt minus 0.5pt}
+
+% 让 TeX 在最后一遍排版时吸收极小的 overfull（只对本会溢出的行生效，按需最小伸展）
+\setlength{\emergencystretch}{2em}
+
+% Bibliography
+\usepackage[numbers,sort&compress]{natbib}
+
+\usepackage[colorlinks=true,linkcolor=blue,citecolor=blue,urlcolor=blue]{hyperref}
+\hypersetup{
+    pdftitle={智能体式 AI 漫游指南：从基础到系统},
+    pdfauthor={Haggai Roitman; Simplified Chinese translation and editing by Andy Bo Wu},
+    pdfsubject={Authorized Simplified Chinese translation of arXiv:2606.24937v1, released under CC BY-SA 4.0},
+    pdfkeywords={Agentic AI, LLM, Simplified Chinese translation}
+}
+
+% Running headers
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[C]{\small\itshape H. Roitman \enspace --- \enspace 智能体式 AI 漫游指南：从基础到系统}
+\fancyfoot[C]{\thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+\fancypagestyle{plain}{\fancyhf{}\fancyfoot[C]{\thepage}\renewcommand{\headrulewidth}{0pt}}
+
+% Custom boxes
+\usepackage[most]{tcolorbox}
+\tcbuselibrary{breakable,skins}
+\tcbsetforeverylayer{boxsep=2pt,top=2pt,bottom=2pt,left=3pt,right=3pt,before skip=3pt plus 1pt,after skip=3pt plus 1pt}
+
+% Misc
+\usepackage{enumitem}
+\usepackage{pifont}
+
+% Color definitions
+\definecolor{codegreen}{rgb}{0,0.6,0}
+\definecolor{codegray}{rgb}{0.5,0.5,0.5}
+\definecolor{codepurple}{rgb}{0.58,0,0.82}
+\definecolor{backcolour}{rgb}{0.95,0.95,0.95}
+\definecolor{framerulecolor}{rgb}{0.75,0.75,0.75}
+
+% Code listing style
+\lstdefinestyle{pythonstyle}{
+    backgroundcolor=\color{backcolour},
+    commentstyle=\color{codegreen},
+    keywordstyle=\color{blue}\bfseries,
+    stringstyle=\color{codepurple},
+    basicstyle=\ttfamily\footnotesize,
+    breakatwhitespace=false,
+    breaklines=true,
+    captionpos=b,
+    keepspaces=true,
+    numbers=none,
+    showspaces=false,
+    showstringspaces=false,
+    showtabs=false,
+    tabsize=2,
+    language=Python,
+    frame=single,
+    framerule=0.4pt,
+    rulecolor=\color{framerulecolor},
+    framexleftmargin=3pt,
+    xleftmargin=6pt,
+    xrightmargin=3pt,
+    framesep=4pt,
+    aboveskip=8pt,
+    belowskip=8pt
+}
+
+\lstset{style=pythonstyle}
+
+\newtcolorbox{keybox}[1][]{
+    colback=blue!5!white,
+    colframe=blue!60!black,
+    fonttitle=\bfseries,
+    title={#1},
+    breakable
+}
+
+\newtcolorbox{intuitionbox}[1][]{
+    colback=green!5!white,
+    colframe=green!50!black,
+    fonttitle=\bfseries,
+    title={#1},
+    breakable
+}
+
+\newtcolorbox{questionbox}[1][]{
+    colback=violet!5!white,
+    colframe=violet!60!black,
+    fonttitle=\bfseries,
+    title={#1},
+    breakable
+}
+
+\newtcolorbox{examplebox}[1][]{
+    colback=orange!5!white,
+    colframe=orange!60!black,
+    fonttitle=\bfseries,
+    title={#1},
+    breakable
+}
+
+\newtcolorbox{warningbox}[1][]{
+    colback=red!5!white,
+    colframe=red!60!black,
+    fonttitle=\bfseries,
+    title={#1},
+    breakable
+}
+
+% Math operators
+\DeclareMathOperator*{\argmax}{arg\,max}
+\DeclareMathOperator*{\argmin}{arg\,min}
+\DeclareMathOperator{\softmax}{softmax}
+\DeclareMathOperator{\KL}{KL}
+\DeclareMathOperator{\Tr}{Tr}
+\DeclareMathOperator{\diag}{diag}
+\DeclareMathOperator{\rank}{rank}
+
+\title{\textbf{智能体式 AI 漫游指南}\\[0.5em]\Large 从基础到系统}
+\author{原著：Haggai Roitman\\简体中文翻译与编辑：Andy Bo Wu}
+\date{2026}
+
+\begin{document}
+
+\frontmatter
+
+\begin{titlepage}
+\centering
+\vfill
+{\Huge\bfseries 智能体式 AI 漫游指南\par}
+\vspace{0.5cm}
+{\Large 从基础到系统\par}
+\vspace{2cm}
+\includegraphics[width=0.55\textwidth]{hitchhiker_logo.jpg}\\[2cm]
+{\Large 原著：Haggai Roitman\par}
+\vspace{0.5cm}
+{\Large 简体中文翻译与编辑：Andy Bo Wu\par}
+\vspace{0.5cm}
+{\large 2026\par}
+\vfill
+{\normalsize 经原作者 Haggai Roitman 授权的简体中文翻译\\[0.3em]基于 arXiv:2606.24937v1（原书 Version 1.2.2）\,·\, 依据 CC BY-SA 4.0 发布\par}
+\vspace{1cm}
+\end{titlepage}
+
+\input{zh/chapters/00-frontmatter/01-dedication}
+
+\tableofcontents
+
+\input{zh/chapters/00-frontmatter/06-translator-note}
+
+\input{zh/chapters/00-frontmatter/02-disclaimer}
+\input{zh/chapters/00-frontmatter/03-about-the-author}
+\input{zh/chapters/00-frontmatter/04-preface}
+\input{zh/chapters/00-frontmatter/05-introduction}
+
+\mainmatter
+
+\part{基础}
+\input{zh/chapters/01-llm-architecture-and-optimization-methods}
+\input{zh/chapters/01-llm-architecture-and-optimization-methods.part-b}
+\input{zh/chapters/01-llm-architecture-and-optimization-methods.part-c}
+\input{zh/chapters/01-llm-architecture-and-optimization-methods.part-d}
+\input{zh/chapters/02-systems-foundations-for-llms}
+\input{zh/chapters/03-introduction-to-reinforcement-learning}
+
+\part{面向 LLM 的 RL 方法}
+\input{zh/chapters/04-rl-foundations-for-language-models}
+\input{zh/chapters/05-ppo-proximal-policy-optimization}
+\input{zh/chapters/06-dpo-direct-preference-optimization}
+\input{zh/chapters/07-grpo-group-relative-policy-optimization}
+\input{zh/chapters/08-preference-optimization-variants}
+\input{zh/chapters/09-reward-model-training}
+\input{zh/chapters/10-sft-best-practices-and-techniques}
+\input{zh/chapters/11-system-architecture-and-infrastructure-at-scale}
+\input{zh/chapters/12-llm-agentic-training}
+
+\part{推理}
+\input{zh/chapters/13-rl-for-large-reasoning-models}
+
+\part{评估}
+\input{zh/chapters/14-llm-evaluation}
+
+\part{智能体式 AI}
+\input{zh/chapters/15-introduction-to-agentic-ai}
+\input{zh/chapters/16-retrieval-augmented-generation-rag}
+\input{zh/chapters/17-agentic-memory-systems}
+\input{zh/chapters/18-agent-harness-context-management-and-orchestration}
+\input{zh/chapters/19-agent-design-patterns}
+\input{zh/chapters/20-agentic-environments-and-benchmarks}
+\input{zh/chapters/21-model-context-protocol-mcp}
+\input{zh/chapters/22-agent-skills}
+\input{zh/chapters/23-agent-to-agent-communication-a2a}
+\input{zh/chapters/24-multi-agent-systems}
+\input{zh/chapters/25-agent-development-frameworks}
+\input{zh/chapters/26-agentic-ui-frameworks}
+
+\part{评测与参考}
+\input{zh/chapters/27-quiz-questions-and-detailed-answers}
+\input{zh/chapters/28-quick-reference}
+\input{zh/chapters/29-conclusion-and-future-directions}
+
+\bibliographystyle{unsrtnat}
+\bibliography{source/book}
+
+\end{document}

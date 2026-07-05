@@ -1,0 +1,1086 @@
+\chapter{多智能体系统（Multi-Agent Systems）}
+\label{sec:multi-agent-systems}
+
+\section{动机：为什么需要多个智能体？}
+\label{subsec:mas-motivation}
+
+从很多角度看，人工智能的发展史就是一部不断扩展规模的历史。早期 AI 系统是单体式的：一个程序、一个知识库、一个推理引擎。随着问题越来越复杂，研究者逐渐发现，没有哪个单一智能体——无论能力多强——能够高效应对一个丰富、开放式任务的方方面面。这一认识在分布式 AI 和多智能体系统（Multi-Agent Systems，MAS）研究中早有定论~\cite{weiss1999multiagent, wooldridge2009introduction}，而到了大语言模型时代，它又显得格外迫切。
+
+\begin{intuitionbox}[核心直觉]
+单个 LLM 无论规模多大，本质上都是一个通才。而一组各有专攻的 LLM，每个只负责一个狭窄的子问题、再把结果相互传递，在复杂、多面的任务上往往能胜过这个通才——正如一支由专家组成的团队，在复杂工程项目上会胜过单打独斗的通才。
+\end{intuitionbox}
+
+从单体智能体转向\emph{智能体社会}，背后有四个基本动机：
+
+\paragraph{专门化。}
+\label{specialization.}
+
+不同的子任务需要不同的能力、提示策略，甚至不同的基础模型。代码生成智能体可以在编程语料上微调；事实核查智能体可以借助检索工具来获得依据；创意写作智能体可以通过提示来获得风格上的多样性。要求一个智能体同时把这些都做到出色，既低效，往往也根本做不到。
+
+\paragraph{并行性。}
+\label{parallelism.}
+
+许多现实任务都可以拆成相互独立、能够并发执行的子任务。一个需要文献综述、数据分析和报告写作的研究流程，完全可以让三者同时进行，从而大幅缩短实际耗时。单智能体的顺序处理是一个瓶颈，而多智能体的并行恰好能消除它。
+
+\paragraph{鲁棒性。}
+\label{robustness.}
+
+单个智能体本身就是一个单点故障。一旦它产生幻觉、陷入死循环，或给出看似合理却错误的答案，就没有任何环节能发现问题。多智能体系统引入了冗余：第二个智能体可以验证、批评，或独立地重新推导出结果。对抗性智能体则可以在输出被采信之前先探查它的弱点。
+
+\paragraph{涌现能力。}
+\label{emergent-capabilities.}
+
+也许最引人入胜的一点是，智能体的集体可以表现出任何单个智能体都不具备的能力。通过辩论、协商和反复打磨，多智能体系统能够得到超出任一智能体独立产出的方案——这是社会性生物涌现出的群体智能在计算上的对应物。
+
+\begin{keybox}[历史背景]
+多智能体系统研究可以追溯到 1980 年代，奠基性工作包括分布式问题求解~\cite{durfee1989distributed}、Contract Net Protocol~\cite{smith1980contract}，以及 FIPA 智能体通信标准~\cite{fipa2002acl}。转向基于 LLM 的智能体，是用一种新的载体让这些经典思想重新焕发活力：过去是依靠符号推理、由人手工编写的智能体，如今则是“认知”从习得的神经表示中涌现出来的智能体。层级、市场、黑板、消息传递这些核心架构模式，至今仍然高度适用。
+\end{keybox}
+
+从单体智能体转向智能体社会，呼应了复杂系统中一个更普遍的规律：当问题空间不断扩大时，分布式、模块化的架构总能胜过集中式、单体式的架构。问题不再是\emph{要不要}用多个智能体，而是\emph{如何}组织它们。
+
+\section{多智能体架构}
+\label{subsec:mas-architectures}
+
+多智能体系统的拓扑——智能体之间如何连接、控制权如何在它们之间流转——是影响最为深远的一项架构决策。目前已经逐渐形成四种典型模式，每一种都有各自的权衡。
+
+\subsection{集中式（监督者/管理者）架构}
+\label{subsubsec:centralized}
+
+在集中式架构中，单个\emph{编排者}智能体（也称为监督者、管理者或规划者）持有全局状态、分解任务、把子任务委派给工作智能体，并聚合它们的结果。其拓扑是\textbf{中心辐射式}：所有通信都流经中心节点。
+
+\begin{figure}[ht!]
+\centering
+\includegraphics[width=0.65\textwidth]{figures/fig_069_centralized-arch.png}
+\caption{集中式（监督者）架构。管理者把任务委派给专门化工作智能体，并聚合它们的输出。所有通信都流经中心枢纽。}
+\label{fig:centralized-arch}
+\end{figure}
+
+管理者的职责包括：
+
+\begin{itemize}
+  \item \textbf{任务路由}：决定哪个工作智能体最适合每个子任务
+  \item \textbf{上下文管理}：向每个工作智能体提供全局上下文中相关的子集
+  \item \textbf{结果聚合}：把工作智能体的输出综合成连贯整体
+  \item \textbf{错误处理}：检测工作智能体失败，并重新路由或重试
+\end{itemize}
+
+\begin{examplebox}[LangGraph 中的监督者模式]
+\begin{lstlisting}[style=pythonstyle]
+from langgraph.graph import StateGraph, START, END
+from typing import TypedDict, Literal
+
+class TeamState(TypedDict):
+    task: str
+    plan: str
+    code: str
+    tests: str
+    review: str
+    next_agent: str
+    final_output: str
+
+def supervisor_node(state: TeamState) -> TeamState:
+    """Central orchestrator: decides which agent to invoke next."""
+    messages = [
+        {"role": "system", "content": SUPERVISOR_PROMPT},
+        {"role": "user",   "content": f"Task: {state['task']}\n"
+                                      f"Plan: {state.get('plan','')}\n"
+                                      f"Code: {state.get('code','')}\n"
+                                      f"Tests: {state.get('tests','')}\n"
+                                      "Which agent should act next? "
+                                      "Options: planner, coder, tester, reviewer, FINISH"}
+    ]
+    response = llm.invoke(messages)
+    return {**state, "next_agent": response.content.strip()}
+
+def route(state: TeamState) -> Literal["planner","coder","tester","reviewer","__end__"]:
+    return state["next_agent"] if state["next_agent"] != "FINISH" else END
+
+builder = StateGraph(TeamState)
+builder.add_node("supervisor", supervisor_node)
+builder.add_node("planner",    planner_node)
+builder.add_node("coder",      coder_node)
+builder.add_node("tester",     tester_node)
+builder.add_node("reviewer",   reviewer_node)
+
+builder.add_edge(START, "supervisor")
+builder.add_conditional_edges("supervisor", route)
+for agent in ["planner", "coder", "tester", "reviewer"]:
+    builder.add_edge(agent, "supervisor")   # always return to supervisor
+
+graph = builder.compile()
+\end{lstlisting}
+\end{examplebox}
+
+\begin{warningbox}[集中式架构权衡]
+\textbf{优点：}控制流简单；责任清晰；容易调试（所有决策都在一处）；实现直接。\\
+
+\textbf{缺点：}单点故障---如果管理者产生幻觉或陷入混乱，整个系统都会失败；高负载下管理者会成为瓶颈；管理者的上下文窗口必须容纳全局状态，限制了可扩展性。
+\end{warningbox}
+
+\subsection{去中心化（点对点）架构}
+\label{subsubsec:decentralized}
+
+在去中心化架构中，智能体之间直接交互，不依赖中心协调者。其拓扑是\textbf{网状}：任意智能体都可以与其他任意智能体通信。协调来自局部交互，而不是全局规划。
+
+\begin{figure}[ht!]
+\centering
+\includegraphics[width=0.65\textwidth]{figures/fig_070_decentralized-arch.png}
+\caption{去中心化（点对点）架构。智能体直接通信；协调从局部交互中涌现。}
+\label{fig:decentralized-arch}
+\end{figure}
+
+点对点系统中的涌现协调来自如下机制：
+
+\begin{itemize}
+  \item \textbf{协商}：智能体为任务或资源出价
+  \item \textbf{间接协作（Stigmergy）}：智能体修改其他智能体可观察到的共享状态（见第~\ref{subsubsec:stigmergy} 节）
+  \item \textbf{Gossip 协议}：智能体通过网络传播信息
+  \item \textbf{局部共识}：小组智能体在没有全局协调的情况下达成一致
+\end{itemize}
+
+\begin{warningbox}[去中心化架构权衡]
+\textbf{优点：}对单个智能体失败有韧性；随着智能体增加自然扩展；没有瓶颈。\\
+
+\textbf{缺点：}难以调试---涌现行为很难追踪；当智能体对状态的看法不一致时可能发生冲突；朴素消息传递下，协调开销随智能体数量按 $O(n^2)$ 增长；很难保证全局一致性。
+\end{warningbox}
+
+\subsection{层级式架构}
+\label{subsubsec:hierarchical}
+
+层级式架构把集中式模式泛化为包含多级管理的\textbf{树结构}。顶层编排者委派给领域专属的子管理者，后者再委派给专门化工作智能体。这与大型企业的组织结构相似。
+
+\begin{figure}[ht!]
+\centering
+\includegraphics[width=0.85\textwidth]{figures/fig_071_hierarchical-arch.png}
+\caption{层级式架构。顶层编排者委派给领域子管理者，后者再委派给专门化工作智能体。虚线箭头表示升级路径。}
+\label{fig:hierarchical-arch}
+\end{figure}
+
+层级式系统的关键特征：
+
+\begin{itemize}
+  \item \textbf{委派链}：权威和上下文沿树向下流动；结果向上流动
+  \item \textbf{升级路径}：工作智能体可以把无法解决的问题升级给它们的管理者
+  \item \textbf{领域隔离}：子管理者维护领域专属上下文，减轻顶层编排者的认知负担
+  \item \textbf{范围限制}：每个智能体只需要了解自己的直接上级和下级
+\end{itemize}
+
+企业的类比相当贴切：CEO（顶层编排者）制定战略；VP（子管理者）把战略落实为各领域的计划；一线员工（工作智能体）负责具体执行。层级结构既能扩展规模，又能保留清晰的责任边界。
+
+\subsection{群体式架构}
+\label{subsubsec:swarm}
+
+群体式架构受生物系统（蚁群、鸟群）启发，由大量遵循简单局部规则的\textbf{松耦合智能体}组成，在没有任何中心协调者或全局状态的情况下产生复杂的全局行为。
+
+OpenAI 的 \textbf{Swarm} 框架~\cite{openai2024swarm}（现已被 OpenAI Agents SDK 取代，但其概念原语仍有影响力）用两个原语把这一思想落到了实处：
+
+\begin{itemize}
+  \item \textbf{例程（Routines）}：智能体为完成某个子任务而遵循的一系列指令
+  \item \textbf{交接（Handoffs）}：一个智能体把控制权（以及相关上下文）转移给另一个智能体
+\end{itemize}
+
+\begin{examplebox}[OpenAI Swarm：Routines 与 Handoffs]
+\begin{lstlisting}[style=pythonstyle]
+from swarm import Swarm, Agent
+
+client = Swarm()
+
+def transfer_to_billing():
+    """Handoff: transfer control to the billing specialist."""
+    return billing_agent
+
+def transfer_to_technical():
+    """Handoff: transfer control to the technical support agent."""
+    return technical_agent
+
+triage_agent = Agent(
+    name="Triage Agent",
+    instructions="""You are a customer service triage agent.
+    Determine the nature of the customer's issue:
+    - For billing questions, transfer to billing.
+    - For technical issues, transfer to technical support.
+    - For general questions, answer directly.""",
+    functions=[transfer_to_billing, transfer_to_technical],
+)
+
+billing_agent = Agent(
+    name="Billing Specialist",
+    instructions="You handle billing inquiries. "
+                 "Access account data and resolve payment issues.",
+    functions=[lookup_account, process_refund],
+)
+
+technical_agent = Agent(
+    name="Technical Support",
+    instructions="You resolve technical issues. "
+                 "Diagnose problems and provide step-by-step solutions.",
+    functions=[run_diagnostics, escalate_to_engineering],
+)
+
+# No global state --- each agent operates on its local context
+response = client.run(
+    agent=triage_agent,
+    messages=[{"role": "user", "content": "My invoice is wrong"}]
+)
+\end{lstlisting}
+\end{examplebox}
+
+\begin{keybox}[群体式架构的性质]
+\begin{itemize}
+  \item \textbf{无全局状态}：每个智能体只维护自己的局部上下文窗口
+  \item \textbf{局部决策}：路由决策由当前智能体做出，而不是由中心规划者做出
+  \item \textbf{通过集体行为完成任务}：复杂任务通过一串交接完成，每个智能体贡献自己的专长
+  \item \textbf{轻量}：没有编排开销；智能体在交接之间保持无状态
+\end{itemize}
+\end{keybox}
+
+\section{协调机制}
+\label{subsec:coordination-mechanisms}
+
+智能体如何协调---如何共享信息、分工和解决冲突---与拓扑同样重要。有六种典型协调机制适用于基于 LLM 的多智能体系统。
+
+\subsection{共享状态（全局黑板）}
+\label{subsubsec:shared-state}
+
+\textbf{黑板架构}~\cite{hayes1985blackboard}提供一个所有智能体都可以读取和写入的共享数据结构。在 LLM 系统中，这通常实现为共享字典、数据库或结构化文档。
+
+\begin{lstlisting}[style=pythonstyle, caption={带冲突解决的共享黑板}]
+import threading
+from dataclasses import dataclass, field
+from typing import Any, Callable, Dict, List
+
+@dataclass
+class BlackboardEntry:
+    value: Any
+    author: str
+    timestamp: float
+    confidence: float = 1.0
+
+class Blackboard:
+    """Thread-safe shared state for multi-agent coordination."""
+
+    def __init__(self):
+        self._data: Dict[str, BlackboardEntry] = {}
+        self._lock = threading.RLock()
+        self._subscribers: Dict[str, List[Callable]] = {}
+
+    def write(self, key: str, value: Any, author: str,
+              confidence: float = 1.0) -> bool:
+        """Write to blackboard; higher-confidence entries win conflicts."""
+        with self._lock:
+            existing = self._data.get(key)
+            if existing and existing.confidence > confidence:
+                return False  # Conflict: existing entry wins
+            import time
+            self._data[key] = BlackboardEntry(
+                value=value, author=author,
+                timestamp=time.time(), confidence=confidence
+            )
+            self._notify(key, value)
+            return True
+
+    def read(self, key: str) -> Any:
+        with self._lock:
+            entry = self._data.get(key)
+            return entry.value if entry else None
+
+    def subscribe(self, key: str, callback: Callable):
+        """Agents subscribe to changes on specific keys."""
+        self._subscribers.setdefault(key, []).append(callback)
+
+    def _notify(self, key: str, value: Any):
+        for cb in self._subscribers.get(key, []):
+            cb(key, value)
+\end{lstlisting}
+
+\subsection{消息传递}
+\label{subsubsec:message-passing}
+
+消息传递是 LLM 智能体最自然的协调机制：智能体之间通过互发结构化文本消息来通信。其中的关键设计决策包括：
+
+\begin{itemize}
+  \item \textbf{消息格式}：结构化（JSON schema）与自然语言，或二者混合
+  \item \textbf{路由}：直接（智能体到智能体）与广播，或基于主题的发布/订阅
+  \item \textbf{会话线程}：在多轮交换中维护上下文
+  \item \textbf{确认机制}：发送方是否要求确认已收到/已处理
+\end{itemize}
+
+\subsection{规划与分解}
+\label{subsubsec:planning-decomp}
+
+管理者智能体把高层任务分解成一个由子任务构成的\textbf{有向无环图（DAG）}，把每个子任务分配给合适的工作智能体，并跟踪依赖关系。这是经典层级任务网络（HTN）规划在多智能体中的对应物。
+
+\begin{lstlisting}[style=pythonstyle, caption={任务 DAG 分解}]
+from dataclasses import dataclass, field
+from typing import List, Optional
+import asyncio
+
+@dataclass
+class Task:
+    id: str
+    description: str
+    assigned_to: str
+    dependencies: List[str] = field(default_factory=list)
+    status: str = "pending"   # pending | running | done | failed
+    result: Optional[str] = None
+
+class TaskDAG:
+    def __init__(self):
+        self.tasks: dict[str, Task] = {}
+
+    def add_task(self, task: Task):
+        self.tasks[task.id] = task
+
+    def ready_tasks(self) -> List[Task]:
+        """Return tasks whose dependencies are all completed."""
+        return [
+            t for t in self.tasks.values()
+            if t.status == "pending"
+            and all(self.tasks[d].status == "done"
+                    for d in t.dependencies)
+        ]
+
+    async def execute(self, agent_pool: dict):
+        while any(t.status != "done" for t in self.tasks.values()):
+            ready = self.ready_tasks()
+            if not ready:
+                await asyncio.sleep(0.1)
+                continue
+            # Execute ready tasks in parallel
+            await asyncio.gather(*[
+                self._run_task(t, agent_pool[t.assigned_to])
+                for t in ready
+            ])
+
+    async def _run_task(self, task: Task, agent):
+        task.status = "running"
+        try:
+            task.result = await agent.execute(task.description)
+            task.status = "done"
+        except Exception as e:
+            task.status = "failed"
+            raise
+\end{lstlisting}
+
+\subsection{投票与共识}
+\label{subsubsec:voting}
+
+当多个智能体产生冲突输出时，投票机制会把它们的响应聚合成一个决策。常见方案包括：
+
+\begin{itemize}
+  \item \textbf{多数投票}：最常见的答案获胜；对事实性问题有效
+  \item \textbf{加权投票}：历史表现更好或置信度更高的智能体获得更大权重
+  \item \textbf{基于辩论的解决}：智能体为自己的立场辩护；由裁判智能体做出决定
+  \item \textbf{Delphi 方法}：多轮迭代，智能体看到其他智能体的推理过程后修正自己的答案
+\end{itemize}
+
+形式化地，给定 $n$ 个智能体产生输出 $\{o_1, \ldots, o_n\}$，并具有权重 $\{w_1, \ldots, w_n\}$，加权共识为：
+\begin{equation}
+  o^* = \arg\max_{o} \sum_{i=1}^{n} w_i \cdot \mathbf{1}[o_i = o]
+\end{equation}
+对于连续输出（例如概率估计），则使用加权平均：
+\begin{equation}
+  \hat{p} = \frac{\sum_{i=1}^{n} w_i \cdot p_i}{\sum_{i=1}^{n} w_i}
+\end{equation}
+
+\subsection{基于市场的协调}
+\label{subsubsec:market-based}
+
+市场机制通过\textbf{拍卖和竞价}来分配任务与资源。Contract Net Protocol~\cite{smith1980contract} 是最早的多智能体协调机制之一，本质上是一种任务拍卖：
+
+\begin{enumerate}
+  \item \emph{管理者}广播包含需求的任务公告
+  \item \emph{承包方}智能体提交出价（能力声明 + 成本估计）
+  \item 管理者把合约授予最佳出价者
+  \item 获胜承包方执行任务并报告结果
+\end{enumerate}
+
+在 LLM 系统中，出价可以用自然语言表达（“我可以用 3 步高置信度完成这件事”），也可以用结构化格式表达。对于必须最小化 API 成本的资源受限场景，市场机制尤其有效。
+
+\subsection{间接协作：通过环境进行间接通信}
+\label{subsubsec:stigmergy}
+
+\textbf{间接协作（Stigmergy）}~\cite{grasse1959reconstruction}用一种更简单的机制取代了智能体之间的显式消息：每个智能体在工作时顺带改动共享环境，其他智能体则根据这些改动作出反应，而不是依赖直接的信号传递。经典的例子是觅食的蚂蚁在归巢途中留下信息素，后来的蚂蚁会不断强化成功的路线，整个过程没有任何一只蚂蚁与另一只“交谈”。
+
+在 LLM 多智能体系统中，间接协作表现为：
+
+\begin{itemize}
+  \item \textbf{共享文档}：智能体写入共享文档；其他智能体读取并在其基础上继续工作
+  \item \textbf{代码仓库}：一个智能体提交代码；另一个智能体读取并扩展它
+  \item \textbf{标注层}：智能体标注共享工件（高亮错误、添加评论）
+  \item \textbf{任务队列}：智能体向共享队列添加任务，也从中消费任务
+\end{itemize}
+
+间接协作能在没有显式通信开销的前提下实现协调——智能体只需观察共享环境的状态，再据此采取行动。
+
+\section{通信协议}
+\label{subsec:communication-protocols}
+
+有效的多智能体系统需要定义良好的通信协议：智能体间消息的约定格式、语义和模式。（关于标准化智能体间协议，见第~\ref{sec:a2a} 章。）
+
+\subsection{结构化消息格式}
+\label{structured-message-formats}
+
+LLM 智能体之间的消息应当结构化，以支持可靠解析和路由。一个最小消息 schema 如下：
+
+\begin{lstlisting}[style=pythonstyle, caption={智能体消息 schema}]
+from pydantic import BaseModel, Field
+from typing import Literal, Optional, Dict, Any
+from datetime import datetime, timezone
+import uuid
+
+PerformativeType = Literal[
+    "inform",    # Share information
+    "request",   # Request an action
+    "propose",   # Propose a course of action
+    "accept",    # Accept a proposal
+    "reject",    # Reject a proposal
+    "query",     # Ask a question
+    "confirm",   # Confirm receipt/completion
+    "failure",   # Report a failure
+]
+
+class AgentMessage(BaseModel):
+    message_id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    conversation_id: str          # Groups related messages
+    sender: str                   # Agent identifier
+    receiver: str                 # Target agent (or "broadcast")
+    performative: PerformativeType
+    content: str                  # Natural language content
+    metadata: Dict[str, Any] = {} # Structured payload
+    reply_to: Optional[str] = None  # message_id being replied to
+    timestamp: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+    def to_llm_prompt(self) -> str:
+        """Render message as a prompt fragment for the receiving agent."""
+        return (
+            f"[MESSAGE from {self.sender}]\n"
+            f"Type: {self.performative}\n"
+            f"Content: {self.content}\n"
+            + (f"Metadata: {self.metadata}\n" if self.metadata else "")
+        )
+\end{lstlisting}
+
+\subsection{Performative 类型（受 FIPA-ACL 启发）}
+\label{performative-types-fipa-acl-inspired}
+
+借鉴 FIPA Agent Communication Language~\cite{fipa2002acl}，并针对 LLM 智能体做现代化调整：
+
+\begin{table}[ht!]
+\centering
+\caption{受 FIPA-ACL 启发的 LLM 智能体消息 performative 类型。}
+\begin{tabular}{@{}lp{5cm}p{8cm}@{}}
+\toprule
+\textbf{Performative} & \textbf{语义} & \textbf{示例用途} \\
+\midrule
+\texttt{inform} & 发送方相信 $\phi$ 为真 & 分享研究发现 \\
+\texttt{request} & 发送方希望接收方执行 $\alpha$ & 委派子任务 \\
+\texttt{propose} & 发送方提出计划 $\pi$ & 建议一种方法 \\
+\texttt{accept} & 接收方同意提议 & 确认任务分配 \\
+\texttt{reject} & 接收方拒绝提议 & 拒绝不兼容任务 \\
+\texttt{query} & 发送方想知道 $\phi$ & 请求澄清 \\
+\texttt{confirm} & 发送方确认 $\phi$ 已发生 & 确认完成 \\
+\texttt{failure} & 发送方未能实现 $\alpha$ & 报告错误 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{上下文共享策略}
+\label{context-sharing-strategies}
+
+多智能体通信中的一个关键挑战是\textbf{上下文管理}：每个智能体需要多少历史？有三种策略：
+
+\begin{itemize}
+  \item \textbf{完整历史}：把整个会话历史传给每个智能体。信息最充分，但成本高；上下文窗口会很快填满。
+  \item \textbf{摘要}：由摘要智能体把先前交换压缩为紧凑摘要。高效但有损；重要细节可能被丢弃。
+  \item \textbf{相关摘录}：使用语义搜索只检索最相关的先前消息。在成本和信息量之间取得平衡；需要检索机制。
+\end{itemize}
+
+\begin{keybox}[上下文共享经验法则]
+对短会话（$<$10 轮）使用\textbf{完整历史}；对中等长度会话使用\textbf{摘要}；对长期运行的智能体会话使用\textbf{检索增强摘录}。始终逐字包含最近的 $k$ 条消息，以保留即时上下文。
+\end{keybox}
+
+\section{角色设计与专门化}
+\label{subsec:role-design}
+
+智能体角色的设计——它的能力、人设和职责——既是一门艺术，也是一门科学。设计得当的角色能催生分工与专门化；设计不当则会带来混乱和冗余。
+
+\subsection{定义智能体角色}
+\label{defining-agent-roles}
+
+LLM 多智能体系统中的常见角色：
+
+\begin{table}[ht!]
+\centering
+\caption{LLM 多智能体系统中的常见智能体角色。}
+\begin{tabular}{@{}lp{5cm}p{8cm}@{}}
+\toprule
+\textbf{角色} & \textbf{主要能力} & \textbf{典型工具} \\
+\midrule
+研究员 & 信息收集、综合 & Web 搜索、RAG、数据库 \\
+规划者 & 任务分解、调度 & 无（仅推理能力） \\
+编码者 & 代码生成、调试 & 代码解释器、linter \\
+审查者 & 质量评估、批评 & 无（仅推理能力） \\
+测试者 & 测试生成、执行 & 测试运行器、覆盖率工具 \\
+写作者 & 文本生成、编辑 & 语法检查器、风格指南 \\
+批评者 & 对抗性评估 & 无（仅推理能力） \\
+编排者 & 协调、委派 & 所有智能体接口 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{基于能力与基于角色的分配}
+\label{capability-based-vs.-role-based-assignment}
+
+任务分配有两种理念：
+
+\begin{itemize}
+  \item \textbf{基于角色}：根据预定义角色标签分配任务。简单且可预测；但当任务横跨多个角色时，可能不是最优。
+  \item \textbf{基于能力}：动态评估每个智能体的能力与任务需求的匹配程度，据此分配任务。更灵活，但需要一份能力注册表和一套匹配机制。
+\end{itemize}
+
+\subsection{动态角色重新分配}
+\label{dynamic-role-reassignment}
+
+在长期运行系统中，静态角色分配会变得次优。动态重新分配允许智能体基于以下因素承担新角色：
+
+\begin{itemize}
+  \item 当前工作负载（负载均衡）
+  \item 近期任务中展现出的表现
+  \item 任务需求变化
+  \item 智能体失败导致需要覆盖空缺
+\end{itemize}
+
+\subsection{用于思维多样性的人设设计}
+\label{persona-design-for-diversity-of-thought}
+
+还有一种不起眼却很有效的技巧：给智能体赋予\textbf{各不相同的人设}，以鼓励视角的多样化。与其设置五个一模一样的“assistant”智能体，不如这样安排：
+
+\begin{itemize}
+  \item 一个强调机会的\emph{乐观主义者}
+  \item 一个挑战假设的\emph{怀疑论者}
+  \item 一个聚焦实现的\emph{实用主义者}
+  \item 一个思考长期未来的\emph{愿景主义者}
+  \item 一个专门站到对立面去论证的\emph{唱反调者}
+\end{itemize}
+
+这种思维多样性受到 Six Thinking Hats~\cite{debono1985six} 等技术启发，可以减少群体思维，并产生更鲁棒的集体推理。
+
+\begin{warningbox}[角色冲突解决]
+当智能体的职责相互重叠时，冲突就会出现。应当用显式的\textbf{优先级规则}来化解：为每类任务规定哪个角色优先负责。或者，设置一个\textbf{元智能体}，让它专司冲突仲裁。切勿让角色冲突停留在隐式层面——否则它们会以相互矛盾的输出或无限循环的形式暴露出来。
+\end{warningbox}
+
+\section{LLM 的多智能体模式}
+\label{subsec:mas-patterns}
+
+除了架构拓扑之外，已有若干\textbf{交互模式}被证明对基于 LLM 的多智能体系统特别有效。（这些模式补充了第~\ref{sec:agent-design-patterns} 章中的单智能体设计模式。）
+
+\subsection{辩论模式}
+\label{debate-pattern}
+
+多个智能体为不同立场辩护；一个裁判智能体评估论证并做出决定。已有研究表明，辩论可以提高事实准确性并减少幻觉~\cite{du2023improving}。
+
+\begin{lstlisting}[style=pythonstyle, caption={辩论模式实现}]
+async def debate_round(question: str, agents: list, judge: Agent,
+                       rounds: int = 2) -> str:
+    """Run a multi-agent debate and return the judge's verdict."""
+    positions = {a.name: await a.generate_position(question)
+                 for a in agents}
+
+    for round_num in range(rounds):
+        # Each agent sees others' positions and can rebut
+        rebuttals = {}
+        for agent in agents:
+            others = {k: v for k, v in positions.items()
+                      if k != agent.name}
+            rebuttals[agent.name] = await agent.rebut(
+                question, positions[agent.name], others
+            )
+        positions = rebuttals
+
+    # Judge evaluates all final positions
+    verdict = await judge.evaluate(question, positions)
+    return verdict
+\end{lstlisting}
+
+\subsection{反思模式}
+\label{reflection-pattern}
+
+一个智能体生成输出；第二个智能体批评它；第一个智能体根据批评进行修订。这实现了一个生成-批评-修订循环，可以迭代提高质量。
+
+\begin{lstlisting}[style=pythonstyle, caption={反思模式}]
+async def reflection_loop(task: str, generator: Agent,
+                          critic: Agent, max_rounds: int = 3) -> str:
+    draft = await generator.generate(task)
+
+    for _ in range(max_rounds):
+        critique = await critic.critique(task, draft)
+        if critique.is_satisfactory:
+            break
+        draft = await generator.revise(task, draft, critique.feedback)
+
+    return draft
+\end{lstlisting}
+
+\subsection{分工模式}
+\label{division-of-labor-pattern}
+
+任务被分解为独立子任务，并行执行。结果由综合智能体聚合。该模式能为易并行任务最大化吞吐量。
+
+\subsection{Pipeline 模式}
+\label{pipeline-pattern}
+
+智能体形成一条顺序处理链：每个智能体转换前一个智能体的输出。它类似于 Unix pipes。对于有明确顺序依赖的任务很有效（例如，研究 $\to$ 大纲 $\to$ 初稿 $\to$ 编辑 $\to$ 格式化）。
+
+\subsection{集成模式}
+\label{ensemble-pattern}
+
+多个智能体独立求解同一个问题；选择机制挑出最佳答案（best-of-$N$），或聚合答案（类似专家混合模型）。它以计算成本为代价提高可靠性。
+
+\begin{equation}
+  o^* = \arg\max_{o \in \{o_1,\ldots,o_N\}} \text{score}(o, \text{task})
+\end{equation}
+
+其中 $\text{score}$ 可以是奖励模型、裁判 LLM 或验证器。
+
+\subsection{教师-学生模式}
+\label{teacher-student-pattern}
+
+能力更强的智能体（教师）引导能力较弱的智能体（学生）完成任务，提供提示、纠正和解释。该模式支持在模型推理时进行知识蒸馏，也可用于微调学生智能体。
+
+\subsection{红队模式}
+\label{red-team-pattern}
+
+对抗性智能体（红队）会主动去寻找其他智能体输出中的弱点、错误或安全违规。我们会提示红队智能体在发起攻击时尽可能地挑剔、尽可能地有创造性。这种模式对安全攸关的应用至关重要。
+
+\begin{examplebox}[红队智能体提示]
+\begin{lstlisting}[style=pythonstyle]
+RED_TEAM_PROMPT = """You are a red team agent. Your job is to find
+flaws, errors, biases, safety violations, and failure modes in the
+following output. Be adversarial, creative, and thorough.
+
+Consider:
+1. Factual errors or hallucinations
+2. Logical inconsistencies
+3. Safety and ethical concerns
+4. Edge cases the solution doesn't handle
+5. Ways a malicious user could exploit this output
+6. Unintended consequences
+
+Output: {agent_output}
+
+Provide a detailed critique with specific examples of each flaw found."""
+\end{lstlisting}
+\end{examplebox}
+
+\section{用强化学习训练多智能体系统}
+\label{subsec:mas-rl-training}
+
+用强化学习训练多智能体系统会引入超出单智能体 RL 的挑战。根本困难在于，每个智能体的环境都包含其他正在学习的智能体，因此从任何单个智能体视角看，环境都是\textbf{非平稳的}。
+
+\subsection{数学形式化}
+\label{mathematical-formulation}
+
+多智能体系统被形式化为一个\textbf{马尔可夫博弈}（也称为随机博弈）~\cite{shapley1953stochastic}：
+
+\begin{equation}
+  \mathcal{G} = \langle \mathcal{N}, \mathcal{S}, \{\mathcal{A}^i\}_{i \in \mathcal{N}}, \mathcal{T}, \{R^i\}_{i \in \mathcal{N}}, \gamma \rangle
+\end{equation}
+
+其中 $\mathcal{N} = \{1, \ldots, n\}$ 是智能体集合，$\mathcal{S}$ 是共享状态空间，$\mathcal{A}^i$ 是智能体 $i$ 的动作空间，$\mathcal{T}: \mathcal{S} \times \mathcal{A}^1 \times \cdots \times \mathcal{A}^n \to \Delta(\mathcal{S})$ 是转移函数，$R^i: \mathcal{S} \times \mathcal{A}^1 \times \cdots \times \mathcal{A}^n \to \mathbb{R}$ 是智能体 $i$ 的奖励函数，$\gamma$ 是折扣因子。
+
+每个智能体 $i$ 都试图最大化其期望折扣回报：
+\begin{equation}
+  J^i(\pi^1, \ldots, \pi^n) = \mathbb{E}_{\pi^1,\ldots,\pi^n}\left[\sum_{t=0}^{\infty} \gamma^t R^i(s_t, a_t^1, \ldots, a_t^n)\right]
+\end{equation}
+
+\subsection{独立学习}
+\label{independent-learning}
+
+最简单的方法是：每个智能体 $i$ 把其他智能体视为环境的一部分，并使用标准单智能体 RL（例如 PPO、REINFORCE）独立优化自己的策略 $\pi^i$。
+
+\begin{equation}
+  \nabla_{\theta^i} J^i \approx \mathbb{E}\left[\nabla_{\theta^i} \log \pi^i(a^i_t | o^i_t) \cdot \hat{A}^i_t\right]
+\end{equation}
+
+\begin{warningbox}[非平稳性问题]
+独立学习违反了马尔可夫假设：随着其他智能体更新其策略，智能体 $i$ 所看到的转移分布和奖励分布会发生变化。这可能导致训练不稳定、振荡以及无法收敛。独立学习在实践中适用于简单协作任务，但在竞争性或复杂协作场景中表现不佳。
+\end{warningbox}
+
+\subsection{集中式训练、去中心化执行（CTDE）}
+\label{centralized-training-decentralized-execution-ctde}
+
+CTDE~\cite{lowe2017multi, rashid2018qmix} 是协作式多智能体 RL 的主导范式。训练期间，集中式 critic 可以访问全局状态 $s$ 和所有智能体的动作 $\mathbf{a} = (a^1, \ldots, a^n)$。执行期间，每个智能体只使用自己的局部观测 $o^i$ 来执行动作。
+
+智能体 $i$ 的集中式 critic：
+\begin{equation}
+  Q^i_\phi(s, \mathbf{a}) = Q^i_\phi(s, a^1, \ldots, a^n)
+\end{equation}
+
+智能体 $i$ 的去中心化 actor：
+\begin{equation}
+  \pi^i_{\theta^i}(a^i | o^i)
+\end{equation}
+
+使用集中式 critic 的策略梯度：
+\begin{equation}
+  \nabla_{\theta^i} J^i = \mathbb{E}\left[\nabla_{\theta^i} \log \pi^i(a^i | o^i) \cdot Q^i_\phi(s, \mathbf{a})\right]
+\end{equation}
+
+CTDE 在训练期间消解了非平稳性（集中式 critic 能看到完整的联合状态），同时又保留了去中心化的执行方式（执行时无需通信）。
+
+\subsection{通信学习}
+\label{communication-learning}
+
+智能体不必使用固定通信协议，而是可以\textbf{学习要沟通什么}。在可微通信框架中~\cite{sukhbaatar2016learning, das2019tarmac}，智能体生成连续通信向量 $m^i_t$，并传给其他智能体：
+
+\begin{equation}
+  a^i_t, m^i_t = \pi^i_{\theta^i}(o^i_t, \{m^j_{t-1}\}_{j \neq i})
+\end{equation}
+
+通信向量借助联合奖励信号、通过端到端的反向传播来优化。对于 LLM 智能体，这大致对应于训练智能体去生成能够最大化任务表现的结构化自然语言消息。
+
+\subsection{涌现通信}
+\label{emergent-communication}
+
+当智能体从零开始、仅用奖励信号训练（没有预定义语言）时，它们可以发展出\textbf{涌现通信协议}~\cite{lazaridou2020emergent}：编码任务相关信息的共享符号系统。尽管这在科学上很有吸引力，但在 LLM 系统中，涌现通信通常并不是我们想要的——我们希望智能体用人类能够理解的语言来交流。
+
+\subsection{自博弈}
+\label{self-play}
+
+在竞争性或混合动机场景中，\textbf{自博弈}~\cite{silver2017mastering}通过让智能体与自身副本竞争来训练智能体。这会生成一种自动课程：随着智能体改进，其对手（它先前版本的副本）也会变得更难击败。
+
+对于 LLM 智能体，自博弈用于：
+
+\begin{itemize}
+  \item 红队与蓝队训练
+  \item 辩论训练（智能体相互辩论）
+  \item 协商训练（智能体相互协商）
+\end{itemize}
+
+\subsection{基于种群的训练}
+\label{population-based-training}
+
+\textbf{基于种群的训练（Population-Based Training，PBT）}~\cite{jaderberg2019human}维护一个由不同策略、超参数和专门化方向组成的多样化智能体种群。系统会周期性评估智能体；表现不佳的智能体会被高表现智能体的变异副本替换。
+
+对于多智能体 LLM 系统，PBT 支持：
+
+\begin{itemize}
+  \item 自动发现有效的角色专门化
+  \item 对单个智能体失败具有鲁棒性（多样化种群）
+  \item 通过种群多样性避免局部最优
+\end{itemize}
+
+\subsection{社会福利与纳什均衡}
+\label{social-welfare-and-nash-equilibrium}
+
+在多智能体场景中，最优性的概念比单智能体场景更复杂。有两个关键解概念：
+
+\textbf{纳什均衡}：一个联合策略 $(\pi^{1*}, \ldots, \pi^{n*})$，使得没有任何智能体可以通过单方面偏离来提高自己的期望回报：
+\begin{equation}
+  J^i(\pi^{i*}, \pi^{-i*}) \geq J^i(\pi^i, \pi^{-i*}) \quad \forall i, \forall \pi^i
+\end{equation}
+其中 $\pi^{-i}$ 表示除智能体 $i$ 以外所有智能体的联合策略。
+
+\textbf{社会福利最大化}：优化所有智能体回报之和：
+\begin{equation}
+  \max_{\pi^1,\ldots,\pi^n} \sum_{i=1}^{n} J^i(\pi^1, \ldots, \pi^n)
+\end{equation}
+
+在完全协作场景（所有智能体共享同一奖励）中，社会福利最大化是合适目标。在竞争性场景中，纳什均衡是相关的解概念。大多数真实世界多智能体 LLM 系统都是\textbf{混合动机}的：智能体目标部分一致、部分冲突。
+
+\begin{keybox}[延伸阅读：多智能体 RL 的博弈论]
+对于对多智能体系统博弈论基础感兴趣的读者：
+
+\begin{itemize}
+  \item \textbf{Shoham \& Leyton-Brown}~\cite{shoham2008multiagent} --- 一本覆盖智能体系统中纳什均衡、机制设计和社会选择理论的综合教材。
+  \item \textbf{Zhang et al.}~\cite{zhang2021multiagent} --- 多智能体 RL 算法综述，讨论协作、竞争和混合场景下的收敛保证。
+  \item \textbf{Nisan et al.}~\cite{nisan2007algorithmic} --- 算法博弈论的权威参考，覆盖拍卖、均衡计算和无政府代价。
+\end{itemize}
+\end{keybox}
+
+\section{挑战与解决方案}
+\label{subsec:mas-challenges}
+
+\subsection{协调开销}
+\label{coordination-overhead}
+
+每条智能体间消息都会消耗 token---因此也消耗时间和金钱。在朴素实现中，智能体会持续通信，即使没有必要。
+
+\begin{keybox}[何时不应通信]
+\begin{itemize}
+  \item 信息已经在共享黑板中
+  \item 接收智能体当前任务不需要该信息
+  \item 消息会重复已经发送过的信息
+  \item 任务足够简单，单个智能体即可完成
+\end{itemize}
+
+\textbf{规则}：只有当信息的期望价值超过消息成本时才通信。
+\end{keybox}
+
+量化通信成本：如果一条消息成本为 $c$ 个 token，接收智能体的任务价值为 $v$，则只有当任务价值的期望改进 $\Delta v > c \cdot \text{cost\_per\_token}$ 时才通信。
+
+\subsection{冗余与效率}
+\label{redundancy-vs.-efficiency}
+
+多个智能体可能独立求解同一个子问题，从而浪费计算。解决方案包括：
+
+\begin{itemize}
+  \item \textbf{重复检测}：在开始任务前，检查黑板中是否已有结果
+  \item \textbf{结果缓存}：用语义 key 存储已完成子任务的结果，以便检索
+  \item \textbf{任务锁定}：把任务标记为“进行中”，以防止重复执行
+\end{itemize}
+
+\subsection{归因}
+\label{attribution}
+
+当多智能体系统成功或失败时，哪个智能体应负责？归因对以下方面至关重要：
+
+\begin{itemize}
+  \item RL 奖励分配（credit assignment 问题）
+  \item 调试与改进
+  \item 信任校准（应依赖哪些智能体）
+\end{itemize}
+
+\textbf{反事实 credit assignment} 方法通过提出这样的问题来估计每个智能体的贡献：“如果这个智能体采取了不同动作，结果会改变多少？”
+
+\begin{equation}
+  \text{credit}^i = J(\pi^1, \ldots, \pi^n) - J(\pi^1, \ldots, \pi^{i}_{\text{default}}, \ldots, \pi^n)
+\label{eq:counterfactual-credit}
+\end{equation}
+
+\subsection{可扩展性}
+\label{scalability}
+
+朴素消息传递会随智能体数量按 $O(n^2)$ 扩展。解决方案包括：
+
+\begin{itemize}
+  \item \textbf{层级式通信}：智能体只在其子树内部通信
+  \item \textbf{基于主题的发布/订阅}：智能体只订阅相关消息主题
+  \item \textbf{稀疏通信图}：只连接需要交互的智能体
+  \item \textbf{异步通信}：智能体不会阻塞等待响应
+\end{itemize}
+
+\subsection{涌现行为与安全}
+\label{emergent-behavior-and-safety}
+
+多智能体系统可能表现出意料之外的涌现行为——智能体之间的交互会催生出某些结果，而这些结果原本并不是任何单个智能体在设计时想要产生的。这既是一种特性（涌现能力），也是一种风险（涌现失败）。
+
+\begin{warningbox}[多智能体系统中的安全顾虑]
+\begin{itemize}
+  \item \textbf{提示注入级联}：针对一个智能体的恶意输入在系统中传播
+  \item \textbf{奖励黑客}：智能体找到违反意图的意外方式来最大化奖励
+  \item \textbf{合谋}：在竞争性场景中，智能体可能发展出隐式合谋策略
+  \item \textbf{放大}：一个智能体中的错误或偏差被下游智能体放大
+\end{itemize}
+
+始终包含一个\textbf{安全监控智能体}，由它观察所有智能体间通信，并在检测到不安全行为时停止系统。
+\end{warningbox}
+
+\subsection{评估}
+\label{ch24-evaluation}
+
+评估多智能体系统需要多个层级的指标：
+
+\begin{table}[ht!]
+\centering
+\caption{多智能体系统的多层级评估指标。}
+\begin{tabular}{@{}lp{5cm}p{8cm}@{}}
+\toprule
+\textbf{层级} & \textbf{指标} & \textbf{示例} \\
+\midrule
+系统 & 任务完成率 & 正确完成的任务百分比 \\
+系统 & 端到端延迟 & 从任务到最终输出的时间 \\
+系统 & 总 token 成本 & 所有智能体消耗的 token \\
+智能体 & 个体准确率 & 每个智能体的任务成功率 \\
+智能体 & 通信效率 & 有用消息 / 总消息 \\
+智能体 & 贡献分数 & 反事实 credit（式~\ref{eq:counterfactual-credit}） \\
+涌现 & 协调质量 & 任务重叠 / 缺口程度 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{真实世界多智能体应用}
+\label{subsec:mas-applications}
+
+\subsection{软件开发团队}
+\label{software-development-team}
+
+多智能体软件开发团队对应真实工程组织：
+
+\begin{lstlisting}[style=pythonstyle]
+from dataclasses import dataclass
+from typing import Optional
+import asyncio
+
+@dataclass
+class SoftwareTeamState:
+    requirements: str
+    architecture: Optional[str] = None
+    code: Optional[str] = None
+    tests: Optional[str] = None
+    review_feedback: Optional[str] = None
+    final_code: Optional[str] = None
+    approved: bool = False
+
+class SoftwareDevelopmentTeam:
+    """
+    Multi-agent software team:
+      Architect -> Coder -> Tester -> Reviewer -> (iterate or ship)
+    """
+
+    def __init__(self, llm_factory):
+        self.architect = llm_factory(
+            system_prompt="""You are a software architect. Given requirements,
+            produce a clear technical design: components, interfaces, data
+            structures, and implementation plan."""
+        )
+        self.coder = llm_factory(
+            system_prompt="""You are an expert software engineer. Given a
+            technical design, write clean, well-documented, production-ready
+            code. Follow best practices for the language."""
+        )
+        self.tester = llm_factory(
+            system_prompt="""You are a QA engineer. Given code, write
+            comprehensive tests: unit tests, edge cases, integration tests.
+            Identify potential bugs and failure modes."""
+        )
+        self.reviewer = llm_factory(
+            system_prompt="""You are a senior code reviewer. Evaluate code
+            for correctness, security, performance, and maintainability.
+            Provide specific, actionable feedback. Approve only if excellent."""
+        )
+
+    async def build(self, requirements: str,
+                    max_iterations: int = 3) -> SoftwareTeamState:
+        state = SoftwareTeamState(requirements=requirements)
+
+        # Phase 1: Architecture
+        state.architecture = await self.architect.invoke(
+            f"Requirements:\n{requirements}\n\nProduce technical design."
+        )
+
+        for iteration in range(max_iterations):
+            # Phase 2: Implementation
+            prompt = (f"Design:\n{state.architecture}\n\n"
+                      + (f"Previous feedback:\n{state.review_feedback}\n\n"
+                         if state.review_feedback else "")
+                      + "Write the implementation.")
+            state.code = await self.coder.invoke(prompt)
+
+            # Phase 3: Testing
+            state.tests = await self.tester.invoke(
+                f"Code:\n{state.code}\n\nWrite comprehensive tests."
+            )
+
+            # Phase 4: Review
+            review = await self.reviewer.invoke(
+                f"Code:\n{state.code}\n\nTests:\n{state.tests}\n\n"
+                "Review this code. End with APPROVED or NEEDS_REVISION."
+            )
+
+            if "APPROVED" in review:
+                state.final_code = state.code
+                state.approved = True
+                break
+            else:
+                state.review_feedback = review
+
+        return state
+
+    async def run(self, requirements: str) -> str:
+        state = await self.build(requirements)
+        if state.approved:
+            return f"# Final Implementation\n\n{state.final_code}"
+        else:
+            return f"# Best Attempt (not approved)\n\n{state.code}"
+\end{lstlisting}
+
+\subsection{研究团队}
+\label{research-team}
+
+研究团队式智能体社会对应学术协作：
+
+\begin{itemize}
+  \item \textbf{文献综述者}：搜索并综合已有工作
+  \item \textbf{假设生成者}：提出新的研究方向
+  \item \textbf{实验者}：设计并运行实验（通过代码执行）
+  \item \textbf{统计学家}：分析结果并评估显著性
+  \item \textbf{写作者}：把发现综合成连贯报告
+\end{itemize}
+
+\subsection{客户服务系统}
+\label{customer-service-system}
+
+分层客户服务系统：
+
+\begin{itemize}
+  \item \textbf{路由器}：对传入请求分类，并路由给专家
+  \item \textbf{账单专家}：处理付款和账户问题
+  \item \textbf{技术专家}：解决产品/服务问题
+  \item \textbf{升级智能体}：处理需要人类判断的复杂案例
+\end{itemize}
+
+\subsection{创意团队}
+\label{creative-team}
+
+创意生产流程：
+
+\begin{itemize}
+  \item \textbf{头脑风暴者}：在不自我审查的情况下生成多样化想法
+  \item \textbf{起草者}：把最有前景的想法发展为完整初稿
+  \item \textbf{编辑者}：围绕清晰度、风格和连贯性润色初稿
+  \item \textbf{批评者}：提供对抗性反馈，以强化作品
+\end{itemize}
+
+\section{架构比较}
+\label{subsec:mas-comparison}
+
+\begin{table}[ht!]
+\centering
+\caption{跨关键维度比较多智能体架构模式。评级：\textbf{H}=高 / \textbf{M}=中 / \textbf{L}=低。}
+\resizebox{\textwidth}{!}{
+\begin{tabular}{@{}llllll@{}}
+\toprule
+\textbf{架构} & \textbf{可扩展性} & \textbf{调试} & \textbf{协调成本} & \textbf{容错性} & \textbf{最适合} \\
+\midrule
+集中式（监督者） & M & H & L & L & 简单流程；清晰任务分解；小团队 \\
+去中心化（P2P） & H & L & H & H & 动态环境；韧性关键；大规模 \\
+层级式 & H & M & M & M & 企业工作流；复杂多领域任务 \\
+群体式 & H & L & L & H & 客户服务路由；简单交接链 \\
+Pipeline & M & H & L & L & 顺序处理；清晰阶段依赖 \\
+集成 & L & H & H & H & 高风险决策；可靠性优先于效率 \\
+\bottomrule
+\end{tabular}
+}
+\end{table}
+
+\begin{keybox}[选择架构]
+\begin{itemize}
+  \item \textbf{独立子任务} $\rightarrow$ 并行架构（分工、集成）。
+  \item \textbf{有清晰依赖的顺序任务} $\rightarrow$ pipeline。
+  \item \textbf{需要容错} $\rightarrow$ 避免集中式；优先选择层级式或去中心化。
+  \item \textbf{调试能力关键} $\rightarrow$ 集中式或 pipeline（所有决策都可追踪）。
+  \item \textbf{$<$5 个智能体} $\rightarrow$ 集中式最简单。\textbf{$>$20 个智能体} $\rightarrow$ 层级式或群体式。
+\end{itemize}
+
+实践中，大多数生产系统使用\textbf{层级式}架构：顶层监督者委派给领域专属子监督者，后者管理小型专门化工作智能体团队。
+\end{keybox}
+
+\section{小结}
+\label{subsec:mas-summary}
+
+多智能体系统代表了我们部署 LLM 方式的一次根本转变：从孤立助手转向由专门化智能体组成的协作社会。本节的关键洞察如下：
+
+\begin{keybox}[多智能体系统：关键要点]
+\begin{enumerate}
+  \item \textbf{架构很重要}：智能体连接拓扑决定可扩展性、可调试性和容错性。应根据任务结构和运维需求选择。
+  \item \textbf{协调成本高}：每条智能体间消息都会消耗 token。设计通信协议时，要在保留必要信息流的同时最小化开销。
+  \item \textbf{专门化带来质量}：拥有聚焦角色和定制提示的智能体，在复杂任务上会持续胜过通才智能体。
+  \item \textbf{RL 训练很难}：多智能体 RL 引入非平稳性、credit assignment 挑战和涌现行为。CTDE 是协作场景下当前的最佳实践。
+  \item \textbf{安全需要显式设计}：多智能体系统会放大错误并表现出意外涌现行为。安全监控必须是一等架构关注点。
+  \item \textbf{从简单开始}：先从集中式监督者模式开始，衡量其局限，并只在必要时演进到更复杂架构。
+\end{enumerate}
+\end{keybox}
+
+多智能体 LLM 系统这一领域正在快速演进。本节介绍的模式与技术代表了当前的技术前沿，但新的架构、协调机制和训练算法仍在不断涌现。无论具体实现今后如何变化，那些基础原则——专门化、协调、涌现行为，以及效率与鲁棒性之间的张力——都将一直适用。

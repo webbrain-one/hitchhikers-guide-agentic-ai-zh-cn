@@ -1,0 +1,453 @@
+\chapter{PPO --- 近端策略优化}
+\label{ppo-proximal-policy-optimization}
+
+\section{动机与历史}
+\label{motivation-and-history}
+
+\textbf{问题}: 原始策略梯度更新对步长没有约束。一个不走运的批量就可能把策略推到会生成垃圾内容的区域 $\rightarrow$ 垃圾内容得到低奖励 $\rightarrow$ 下一次梯度让情况更糟 $\rightarrow$ 不可恢复地崩溃。
+
+\textbf{解决方案演进}:
+
+\begin{enumerate}
+  \item \textbf{TRPO}~\cite{schulman2015trust}（2015）: 约束旧策略和新策略之间的 KL 散度。效果很好，但需要昂贵的二阶优化（Fisher 信息矩阵、共轭梯度）。
+  \item \textbf{PPO}（2017）~\cite{schulman2017proximal}: 用简单的一阶裁剪目标达到类似的稳定性。实现上简单一个数量级，效果几乎一样好，并且很容易扩展到分布式训练。
+\end{enumerate}
+
+\section{裁剪目标}
+\label{the-clipped-objective}
+
+PPO 的核心创新是一个裁剪替代目标，它既能防止破坏性的过大策略更新，又保持实现简单。
+
+\begin{equation}
+\boxed{L^{\text{CLIP}}(\theta) = \mathbb{E}_t\left[\min\left(r_t(\theta)\hat{A}_t,\; \text{clip}(r_t(\theta), 1{-}\epsilon, 1{+}\epsilon)\hat{A}_t\right)\right]}
+\end{equation}
+其中 $r_t(\theta) = \frac{\pi_\theta(a_t|s_t)}{\pi_{\theta_\text{old}}(a_t|s_t)}$ 是概率比率。
+
+\begin{intuitionbox}[裁剪直觉 --- 关键洞见]
+$\min$ 算子会形成一个\textbf{悲观界}：
+
+\begin{itemize}
+  \item \textbf{好动作（$\hat{A} > 0$）}: 我们希望提高它的概率。替代项 $r\hat{A}$ 会随着 $r$ 增大而增大。但 clip 会把收益封顶在 $r = 1 + \epsilon$。\emph{“不要因为一个好样本就变得贪心。”}
+  \item \textbf{坏动作（$\hat{A} < 0$）}: 我们希望降低它的概率。$r\hat{A}$ 会随着 $r$ 减小而改善。但 clip 会把收益封顶在 $r = 1 - \epsilon$。\emph{“不要因为一个坏样本就过度遗忘。”}
+\end{itemize}
+
+净效果是：每个更新步中，策略变化最多为 $\pm$20\%。这可以同时防止灾难性崩溃和过度自信的专门化。
+\end{intuitionbox}
+
+\section{完整 PPO 损失}
+\label{full-ppo-loss}
+
+\begin{equation}
+L = L^{\text{CLIP}} - c_1 \underbrace{(V_\theta(s_t) - V^{\text{target}}_t)^2}_{\text{价值损失}} + c_2 \underbrace{H[\pi_\theta(\cdot|s_t)]}_{\text{熵奖励项}}
+\end{equation}
+
+\begin{itemize}
+  \item \textbf{价值损失}（$c_1 = 0.1$）: 训练 critic 预测回报。为稳定起见，也会做裁剪。
+  \item \textbf{熵奖励项}（$c_2 = 0.01$）: 防止过早收敛到确定性策略。对探索至关重要。
+\end{itemize}
+
+\section{PPO 梯度与更新规则推导}
+\label{derivation-of-the-ppo-gradient-and-update-rule}
+
+本节梳理从 RL 目标到 PPO 更新规则的数学推导过程，说明裁剪替代目标\emph{为什么}有效。
+
+\subsection{第 1 步：RL 目标}
+\label{step-1-the-rl-objective}
+
+目标是在策略下最大化期望累积奖励：
+\begin{equation}
+J(\theta) = \mathbb{E}_{\tau \sim \pi_\theta}\left[\sum_{t=0}^T r_t\right]
+\end{equation}
+
+\subsection{第 2 步：策略梯度定理}
+\label{step-2-policy-gradient-theorem}
+
+$J(\theta)$ 关于策略参数的梯度为：
+\begin{equation}
+\boxed{\nabla_\theta J(\theta) = \mathbb{E}_{\pi_\theta}\left[\sum_{t=0}^T \nabla_\theta \log \pi_\theta(a_t|s_t) \cdot \hat{A}_t\right]}
+\end{equation}
+
+其中 $\hat{A}_t$ 是优势函数（动作 $a_t$ 相比状态 $s_t$ 中平均动作好多少）。这里用优势替代完整回报来降低方差。
+
+\subsection{第 3 步：用于离策略数据的重要性采样}
+\label{step-3-importance-sampling-for-off-policy-data}
+
+PPO 使用 $\pi_{\theta_{\text{old}}}$ 收集数据，但更新的是 $\pi_\theta$。为了修正这种分布不匹配，需要应用重要性采样：
+\begin{equation}
+\nabla_\theta J(\theta) = \mathbb{E}_{\pi_{\theta_{\text{old}}}}\left[\frac{\pi_\theta(a_t|s_t)}{\pi_{\theta_{\text{old}}}(a_t|s_t)} \nabla_\theta \log \pi_\theta(a_t|s_t) \cdot \hat{A}_t\right]
+\end{equation}
+
+定义概率比率 $r_t(\theta) = \frac{\pi_\theta(a_t|s_t)}{\pi_{\theta_{\text{old}}}(a_t|s_t)}$。使用恒等式 $\nabla_\theta \log f = \frac{\nabla_\theta f}{f}$，可得：
+\begin{equation}
+\nabla_\theta J(\theta) = \mathbb{E}_{\pi_{\theta_{\text{old}}}}\left[\nabla_\theta\, r_t(\theta) \cdot \hat{A}_t\right]
+\end{equation}
+
+这意味着我们在最大化\textbf{替代目标}：
+\begin{equation}
+L^{\text{CPI}}(\theta) = \mathbb{E}_t\left[r_t(\theta) \cdot \hat{A}_t\right]
+\end{equation}
+
+\subsection{第 4 步：无约束替代目标的问题}
+\label{step-4-the-problem-with-unconstrained-surrogates}
+
+$L^{\text{CPI}}$ 是一个有效目标，但如果没有约束，单个梯度步就可能把 $r_t(\theta)$ 推到远离 1.0 的位置，导致：
+
+\begin{itemize}
+  \item 重要性权重变得极端 $\rightarrow$ 高方差
+  \item 策略进入未测试区域 $\rightarrow$ 奖励模型给出不可靠分数
+  \item 灾难性崩溃：策略生成垃圾内容，无法恢复
+\end{itemize}
+
+\textbf{TRPO 方案}: 约束 $D_{\text{KL}}(\pi_{\theta_{\text{old}}} \| \pi_\theta) \leq \delta$。这需要二阶方法（昂贵）。
+
+\subsection{第 5 步：PPO 的裁剪替代目标（一阶近似）}
+\label{step-5-ppos-clipped-surrogate-first-order-approximation}
+
+PPO 用一个\textbf{裁剪目标}替代硬 KL 约束，仅使用一阶梯度就能取得类似效果：
+
+\begin{equation}
+\boxed{L^{\text{CLIP}}(\theta) = \mathbb{E}_t\left[\min\!\left(r_t(\theta)\hat{A}_t,\;\text{clip}(r_t(\theta), 1{-}\epsilon, 1{+}\epsilon)\hat{A}_t\right)\right]}
+\end{equation}
+
+\textbf{梯度推导}:
+
+令 $L_t = \min(r_t \hat{A}_t,\; \bar{r}_t \hat{A}_t)$，其中 $\bar{r}_t = \text{clip}(r_t, 1{-}\epsilon, 1{+}\epsilon)$。
+
+\begin{equation}
+\nabla_\theta L_t = \begin{cases}
+\nabla_\theta r_t(\theta) \cdot \hat{A}_t & \text{if } r_t \hat{A}_t < \bar{r}_t \hat{A}_t \text{（未裁剪项更小）} \\
+0 & \text{if } r_t \hat{A}_t \geq \bar{r}_t \hat{A}_t \text{（裁剪项更小，梯度 = 0）}
+\end{cases}
+\end{equation}
+
+展开这些条件：
+
+\begin{itemize}
+  \item \textbf{当 $\hat{A}_t > 0$ 且 $r_t < 1+\epsilon$ 时}: 梯度正常流动 --- 会鼓励策略提高 $\pi_\theta(a_t|s_t)$。
+  \item \textbf{当 $\hat{A}_t > 0$ 且 $r_t \geq 1+\epsilon$ 时}: 梯度为\textbf{零} --- 策略已经提升得足够多，停止继续推动。
+  \item \textbf{当 $\hat{A}_t < 0$ 且 $r_t > 1-\epsilon$ 时}: 梯度正常流动 --- 会鼓励策略降低 $\pi_\theta(a_t|s_t)$。
+  \item \textbf{当 $\hat{A}_t < 0$ 且 $r_t \leq 1-\epsilon$ 时}: 梯度为\textbf{零} --- 策略已经降低得足够多，停止继续推动。
+\end{itemize}
+
+\subsection{第 6 步：完整 PPO 更新规则}
+\label{step-6-the-complete-ppo-update-rule}
+
+将裁剪策略损失、价值损失和熵奖励项合并：
+\begin{equation}
+\boxed{\theta_{k+1} = \theta_k + \alpha \cdot \nabla_\theta \left[L^{\text{CLIP}}(\theta) - c_1 L^{\text{VF}}(\theta) + c_2 H[\pi_\theta]\right]}
+\end{equation}
+
+其中：
+\begin{align}
+L^{\text{VF}}(\theta) &= \left(V_\theta(s_t) - V_t^{\text{target}}\right)^2 & &\text{（价值函数回归损失）} \\
+H[\pi_\theta] &= -\sum_a \pi_\theta(a|s_t)\log\pi_\theta(a|s_t) & &\text{（策略熵）}
+\end{align}
+
+\begin{intuitionbox}[总结：为什么它有效]
+\begin{enumerate}
+  \item \textbf{策略梯度定理}给出改进策略的方向。
+  \item \textbf{重要性采样}让我们能在多个 epoch 中复用来自 $\pi_{\theta_{\text{old}}}$ 的数据。
+  \item \textbf{裁剪}防止重要性权重变得极端，让更新保持安全。
+  \item \textbf{$\min$ 算子}确保我们总是采用裁剪项和未裁剪项中更保守的那个 --- 对改进量给出悲观下界。
+  \item \textbf{结果}: 仅使用一阶梯度，就能以概率 1 实现单调改进。不需要 Hessian、不需要共轭梯度、不需要线搜索。
+\end{enumerate}
+\end{intuitionbox}
+
+\section{Rollout 缓冲区与 rollout}
+\label{rollout-buffer-and-rollouts}
+
+在 PPO 中，数据管理依赖一种专门的短期存储系统，称为 \textbf{rollout 缓冲区}。不同于离策略算法（DQN）会把经验长期存放在回放缓冲区中，PPO 需要一种临时结构来满足其同策略数学约束。
+
+\subsection{什么是 rollout？}
+\label{what-is-a-rollout}
+
+\textbf{rollout}（一次采样序列）是智能体在环境中运行当前策略时生成的一串交互：
+
+\begin{itemize}
+  \item \textbf{过程}: 智能体观测状态，选择动作，接收奖励，并转移到下一状态。这个过程会重复固定步数，或直到回合结束。
+  \item \textbf{在 LLM/RLHF 中}: 一个 rollout 就是从数据集中取一个 prompt，再让语言模型逐 token 生成出完整的 token 序列，直到遇到文本结束标记。每个 token 都是一个“步”。
+\end{itemize}
+
+\subsection{Rollout 缓冲区}
+\label{the-rollout-buffer}
+
+rollout 缓冲区临时保存 rollout 阶段收集到的所有数据。对每个生成的 token/步骤，它都会记录：
+\begin{equation}
+\boxed{\mathcal{B} = \left\{ \left(s_t,\; a_t,\; \log\pi_{\theta_{\text{old}}}(a_t|s_t),\; r_t,\; V(s_t)\right) \right\}_{t=1}^{T}}
+\end{equation}
+
+\begin{itemize}
+  \item $s_t, a_t, r_t$: 状态、已采取动作，以及步骤 $t$ 的奖励。
+  \item $\log\pi_{\theta_{\text{old}}}(a_t|s_t)$: 在实际生成该动作的策略下采取该动作的对数概率（计算比率时需要）。
+  \item $V(s_t)$: 价值函数的基线预测（计算 GAE 优势时需要）。
+\end{itemize}
+
+\subsection{Rollout 缓冲区生命周期}
+\label{the-rollout-buffer-lifecycle}
+
+该缓冲区严格按三个阶段循环运转：
+
+\begin{enumerate}
+  \item \textbf{收集}: 活跃策略与环境交互，用新鲜轨迹填充缓冲区（对于 batch=128、max\_tokens=512 的 70B 模型：每次 rollout 最多可有 65K 个 token 级转移）。
+  \item \textbf{训练}: 跨轨迹计算 GAE 优势。运行 $K$ 个 epoch（通常 3--10）的 mini-batch 梯度下降，使用裁剪目标更新策略权重。
+  \item \textbf{清空}: 整个缓冲区会被\textbf{完全清除}。由于 PPO 是同策略方法，旧策略生成的数据无法安全复用于下一个更新周期 --- 比率 $r_t(\theta)$ 会过时，裁剪保证也会失效。
+\end{enumerate}
+
+\begin{warningbox}[Rollout 缓冲区 vs 回放缓冲区]
+\textbf{回放缓冲区}（DQN、SAC）: 离策略。长期存储数百万个转移。随机采样。数据会在许多次更新中复用。
+
+\textbf{Rollout 缓冲区}（PPO、GRPO）: 同策略。存储一批轨迹。使用少数几个 epoch 后完全丢弃。每个周期都需要新数据。
+
+这就是 PPO 需要持续生成的原因 --- 每次更新后缓冲区都会被清空，需要新的 rollout。这让生成瓶颈（60--70\% 的墙钟时间）格外棘手。
+\end{warningbox}
+
+\begin{intuitionbox}[RLHF 语境中的 vLLM]
+在 RLHF 训练中，vLLM 用于\textbf{生成阶段}（60--70\% 的墙钟时间）。策略模型生成 rollout，随后由奖励模型打分。主要优势包括：
+
+\begin{itemize}
+  \item \textbf{批量生成}: 跨 prompt 并行生成 256+ 个响应。
+  \item \textbf{内存效率}: 容纳更多并发生成 $\rightarrow$ 在生成瓶颈阶段提高 GPU 利用率。
+  \item \textbf{前缀共享}: 当每个 prompt 生成 $N=8$ 个响应（GRPO）时，prompt KV 只计算一次，并在全部 8 个响应之间共享 --- 没有冗余 prefill。
+  \item \textbf{集成}: OpenRLHF 和 TRL 等框架使用 vLLM 作为生成后端，将生成 worker（vLLM）与训练 worker（DeepSpeed/FSDP）分离。
+\end{itemize}
+\end{intuitionbox}
+
+\section{面向 RLHF 的 PPO：完整循环}
+\label{ppo-for-rlhf-the-full-loop}
+
+\begin{figure}[ht!]
+\centering
+\includegraphics[width=0.85\textwidth]{figures/fig_025_fig25.png}
+\end{figure}
+
+\begin{examplebox}[70B 聊天模型的一步具体 PPO]
+\textbf{设置}: 128 个 prompt 的批量，Llama-3-70B 策略，最大 512 个 token。
+
+\textbf{第 1 步 --- 生成}: 采样 128 个响应（temperature=0.7，top-p=0.9）。这一步占用 60\% 的时间。
+
+\textbf{第 2 步 --- 打分}: 奖励模型为每个（prompt, response）对打分。范围：0.2--0.95。
+
+\textbf{第 3 步 --- KL}: 计算逐 token KL：$\text{KL}_t = \log\pi_\theta(y_t|y_{<t}) - \log\pi_\text{ref}(y_t|y_{<t})$。跨 token 的平均 KL 通常为 3--8。
+
+\textbf{第 4 步 --- 最终奖励}: $R = r_\text{RM} - 0.05 \times \text{mean\_KL}$（仅在最后一个 token 处给出）。
+
+\textbf{第 5 步 --- GAE}: 使用价值头预测，为每个 token 位置计算 $\hat{A}_t$。将优势白化（零均值、单位方差）。
+
+\textbf{第 6 步 --- 更新}: 在大小为 16 的 mini-batch 上运行 4 个 epoch 的 SGD。裁剪比率 $\epsilon = 0.2$。梯度范数裁剪为 1.0。
+
+\textbf{结果}: 策略每步提升约 $\sim$0.005 的胜率。10K 步后：相比 SFT 绝对提升 5--10\%。
+\end{examplebox}
+
+\begin{warningbox}[LLM 强化学习中的分词陷阱]
+在计算逐 token KL 惩罚和优势时，要记住分词决定了什么是一个“步”。一个概念上的动作（例如输出 ``2024''）可能会根据 tokenizer 的不同跨 1--4 个 token。这会造成一些微妙问题：
+
+\begin{itemize}
+  \item \textbf{KL 记账}: 对于相同语义内容，如果分词方式不同，逐 token KL 之和也会不同（例如罕见词被拆成更多子词，总 KL 惩罚就更高）。
+  \item \textbf{信用分配}: GAE 按 token 位置分配优势 --- 但语义上的“决策”往往跨多个 token。模型真正“决定”的通常只是一个词的第一个 token；后续子词 token 在很大程度上是确定性的。
+  \item \textbf{奖励放置}: 仅在最终 token 放置奖励意味着所有之前的 token 都必须通过 GAE 向后传播信用 --- 响应越长，信号被稀释得越严重。
+\end{itemize}
+
+\textbf{缓解方法}: 有些系统会按序列长度归一化 KL，使用词级奖励塑形，或在语义边界而不是最终 token 处应用奖励。
+\end{warningbox}
+
+\section{细节机制：logits 与策略更新}
+\label{detailed-mechanics-logits-and-policy-updates}
+
+\begin{figure}[ht!]
+\centering
+\includegraphics[width=0.85\textwidth]{figures/fig_026_fig26.png}
+\caption{PPO 端到端流程：从 prompt 批量开始，经过生成、奖励打分、KL 计算、优势估计，到裁剪策略更新。反馈循环展示了更新后的策略如何用于下一次生成步骤。}
+\end{figure}
+
+PPO 在内存中管理两种不同参数状态。它们共享相同的神经网络拓扑，但在优化期间持有不同的权重值：
+
+\begin{keybox}[核心架构：两个网络]
+\begin{enumerate}
+  \item \textbf{策略网络（$\pi_\theta$）:} 由权重 $\theta$ 参数化的活跃在线网络。在优化期间通过反向传播持续更新。
+  \item \textbf{旧策略网络（$\pi_{\theta_{\text{old}}}$）:} 由权重 $\theta_{\text{old}}$ 参数化的冻结快照。它在单个优化周期中充当静态锚点，防止策略变化过大。
+\end{enumerate}
+\end{keybox}
+
+\subsection{阶段 1：Rollout（数据收集）}
+\label{phase-1-rollout-data-collection}
+
+在数据收集期间，智能体与环境交互 $T$ 步。在每个时间步 $t$：
+
+\begin{enumerate}
+  \item 环境给出当前状态/观测 $s_t$（对 LLM 而言：prompt + 到目前为止已生成的 token）。
+  \item 将状态 $s_t$ 送入当前网络快照（$\theta_{\text{old}}$）。
+  \item 网络输出原始未归一化值 --- \textbf{logits} $z_{\text{old}}$ --- 一个大小为 $|V|$ 的向量（词表大小 32K--128K）。
+  \item 通过 Softmax 计算概率：
+\begin{equation}
+\boxed{P(a \mid s_t) = \text{Softmax}(z_{\text{old}}) = \frac{\exp(z_{\text{old}, a})}{\sum_{j=1}^{|V|} \exp(z_{\text{old}, j})}}
+\end{equation}
+  \item 从 $P(a \mid s_t)$ 中采样动作 $a_t$（下一个 token），并将转移元组 $\langle s_t, a_t, r_t, s_{t+1} \rangle$ 连同 $\log \pi_{\theta_{\text{old}}}(a_t \mid s_t)$ 存入 rollout 缓冲区。
+\end{enumerate}
+
+\begin{intuitionbox}[为什么要存储对数概率？]
+在 rollout 期间将 $\log \pi_{\theta_{\text{old}}}(a_t \mid s_t)$ 存为一个标量，可以避免在优化期间重新运行冻结网络。这为每个 mini-batch 省去一次完整前向传播 --- 对 70B 模型非常重要。
+\end{intuitionbox}
+
+\subsection{阶段 2：优化循环（Mini-batch 更新）}
+\label{phase-2-optimization-loop-mini-batch-updates}
+
+rollout 缓冲区填满后，PPO 会在 mini-batch 上运行 $K$ 个 epoch（通常为 3--10）。在每个梯度步中，会使用已存储状态 $s_t$ 为两个策略生成 logits：
+
+\textbf{旧策略评估}（冻结）：
+\begin{equation}
+z_{\text{old}} = f(s_t; \theta_{\text{old}}) \quad \longrightarrow \quad \log \pi_{\theta_{\text{old}}}(a_t \mid s_t) = \text{LogSoftmax}(z_{\text{old}})[a_t]
+\end{equation}
+
+\emph{实现捷径：复用 rollout 中存储的标量，而不是重新计算。}
+
+\textbf{在线策略评估}（更新中）：
+\begin{equation}
+z_{\text{new}} = f(s_t; \theta) \quad \longrightarrow \quad \log \pi_\theta(a_t \mid s_t) = \text{LogSoftmax}(z_{\text{new}})[a_t]
+\end{equation}
+
+由于 $\theta$ 在每个 mini-batch 梯度步之后都会更新，$z_{\text{new}}$ 在整个优化循环中持续变化，而 $z_{\text{old}}$ 保持完全静态。
+
+\subsection{从 logits 到概率比率}
+\label{from-logits-to-probability-ratio}
+
+PPO 的核心比率衡量的是，同一个动作在新策略下相比旧策略更可能或更不可能的程度：
+\begin{equation}
+\boxed{r_t(\theta) = \frac{\pi_\theta(a_t \mid s_t)}{\pi_{\theta_{\text{old}}}(a_t \mid s_t)}}
+\end{equation}
+
+为避免直接将原始概率相除而引发灾难性的数值下溢/上溢，计算会在\textbf{对数空间}中完成：
+\begin{align}
+\log \pi_\theta(a_t \mid s_t) &= \text{LogSoftmax}(z_{\text{new}})[a_t] \\
+\log \pi_{\theta_{\text{old}}}(a_t \mid s_t) &= \text{LogSoftmax}(z_{\text{old}})[a_t]
+\end{align}
+
+该比率通过对差值取指数得到：
+\begin{equation}
+\boxed{r_t(\theta) = \exp\!\left(\log \pi_\theta(a_t \mid s_t) - \log \pi_{\theta_{\text{old}}}(a_t \mid s_t)\right)}
+\end{equation}
+
+这个比率会注入 PPO 的裁剪目标：
+\begin{equation}
+\boxed{\mathcal{L}^{\text{CLIP}}(\theta) = \hat{\mathbb{E}}_t \left[ \min\!\left(r_t(\theta)\hat{A}_t, \;\text{clip}(r_t(\theta),\, 1{-}\epsilon,\, 1{+}\epsilon)\,\hat{A}_t\right) \right]}
+\end{equation}
+
+\begin{intuitionbox}[裁剪如何工作]
+\begin{itemize}
+  \item 如果 $\hat{A}_t > 0$（好动作）：比率会被裁剪到 $1+\epsilon$ --- 不能过度利用好动作。
+  \item 如果 $\hat{A}_t < 0$（坏动作）：比率会被裁剪到 $1-\epsilon$ --- 不能过度惩罚坏动作。
+  \item $\min(\cdot)$ 确保我们总是采用更保守的估计。
+\end{itemize}
+
+结果是在信任域内实现单调改进 --- 不会灾难性崩溃。
+\end{intuitionbox}
+
+\subsection{PPO 权重生命周期}
+\label{the-ppo-weight-lifecycle}
+
+\begin{table}[ht!]
+\centering
+\caption{$\theta$ 和 $\theta_{\text{old}}$ 在 PPO 训练阶段中的演化。}
+\begin{tabularx}{\textwidth}{@{}lXXX@{}}
+\toprule
+\textbf{阶段} & \textbf{在线 $\theta$} & \textbf{旧 $\theta_{\text{old}}$} & \textbf{比率 $r_t(\theta)$} \\
+\midrule
+1. Rollout 开始 & 活跃副本 & 同一个活跃副本 & 始终为 $1.0$（根据恒等关系） \\
+2. Batch 步 1 & 计算梯度 & 冻结 & $1.0$（初始步） \\
+3. Batch 步 $N$ & 正在修改（$\theta \neq \theta_{\text{old}}$） & 冻结 & 偏离 $1.0$（例如 $1.06$、$0.94$） \\
+4. 裁剪生效 & 受 $\epsilon$ 限制 & 冻结 & 受限在边界（$1 \pm \epsilon$） \\
+5. 优化结束 & 高度优化 & 丢弃 & N/A \\
+6. 下一周期 & $\theta \rightarrow \theta_{\text{old}}$ & 接收新的 $\theta$ & 重置回 $1.0$ \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{连续动作空间扩展}
+\label{continuous-action-spaces-extension}
+
+对于连续动作空间（在 LLM 中并不常见，但对机器人 RL 很重要），网络输出的是分布参数，而不是离散 logits：
+
+\begin{itemize}
+  \item 预测均值向量 $\mu$
+  \item 预测标准差向量 $\sigma$
+\end{itemize}
+
+对数概率通过 Gaussian log-PDF 计算：
+\begin{equation}
+\boxed{\log \pi(a_t \mid s_t) = -\frac{1}{2}\left(\frac{a_t - \mu}{\sigma}\right)^{\!2} - \log(\sigma) - \frac{1}{2}\log(2\pi)}
+\end{equation}
+
+随后以相同方式计算比率 $r_t(\theta) = \exp(\log \pi_\theta - \log \pi_{\theta_{\text{old}}})$，并送入同一个裁剪目标。
+
+\section{TRL 实现}
+\label{ch05-trl-implementation}
+
+HuggingFace TRL 库~\cite{vonwerra2022trl}为面向 LLM 的所有主要 RL 方法提供了生产可用的实现。
+
+\begin{lstlisting}[style=pythonstyle]
+from trl import PPOConfig, PPOTrainer, AutoModelForCausalLMWithValueHead
+from transformers import AutoTokenizer
+from peft import LoraConfig
+
+# Model setup
+model = AutoModelForCausalLMWithValueHead.from_pretrained(
+    "meta-llama/Llama-3.1-8B-Instruct",
+    torch_dtype=torch.bfloat16, device_map="auto",
+    peft_config=LoraConfig(r=64, lora_alpha=16, target_modules=["q_proj","v_proj","k_proj","o_proj"])
+)
+tokenizer = AutoTokenizer.from_pretrained("meta-llama/Llama-3.1-8B-Instruct")
+
+# PPO config with all critical hyperparameters
+ppo_config = PPOConfig(
+    learning_rate=1.5e-6,        # Low LR for stability
+    batch_size=128,              # Prompts per step
+    mini_batch_size=16,          # Gradient accumulation unit
+    ppo_epochs=4,                # Epochs per batch (reuse data)
+    gamma=1.0,                   # No discounting (single turn)
+    lam=0.95,                    # GAE lambda
+    cliprange=0.2,               # PPO epsilon
+    cliprange_value=0.2,         # Value function clipping
+    vf_coef=0.1,                 # Value loss coefficient
+    init_kl_coef=0.05,           # Initial KL penalty
+    target_kl=6.0,               # Adaptive KL target
+    whiten_rewards=True,         # Normalize advantages
+    gradient_accumulation_steps=4,
+    max_grad_norm=1.0,
+)
+
+ppo_trainer = PPOTrainer(config=ppo_config, model=model, tokenizer=tokenizer,
+    dataset=prompt_dataset, data_collator=collator)
+
+# Training loop
+for batch in ppo_trainer.dataloader:
+    # 1. Generate responses
+    query_tensors = batch["input_ids"]
+    response_tensors = ppo_trainer.generate(
+        query_tensors, max_new_tokens=512, temperature=0.7, top_p=0.9, do_sample=True
+    )
+    # 2. Score with reward model
+    texts = [tokenizer.decode(r, skip_special_tokens=True) for r in response_tensors]
+    rewards = [torch.tensor(reward_model.score(q, r)) for q, r in zip(batch["query"], texts)]
+    # 3. PPO update (handles KL, GAE, clipping internally)
+    stats = ppo_trainer.step(query_tensors, response_tensors, rewards)
+    # Monitor: stats["ppo/mean_scores"], stats["ppo/policy/approx_kl"]
+\end{lstlisting}
+
+\section{关键超参数}
+\label{critical-hyperparameters}
+
+\begin{table}[ht!]
+\centering
+\begin{tabularx}{\textwidth}{@{}l p{3.2cm} X@{}}
+\toprule
+\textbf{参数} & \textbf{典型值} & \textbf{设错后的影响} \\
+\midrule
+\texttt{cliprange} & 0.2 & 过低：无法学习。过高：不稳定。 \\
+\texttt{init\_kl\_coef} & 0.01--0.1 & 过低：奖励黑客。过高：卡在 SFT 附近。 \\
+\texttt{target\_kl} & 4--8 & 自适应控制器目标。越低越保守。 \\
+\texttt{ppo\_epochs} & 4 & 过多：过拟合到当前 batch。过少：浪费生成计算。 \\
+\texttt{learning\_rate} & $1{-}5 \times 10^{-6}$ & 过高：灾难性遗忘。 \\
+\texttt{batch\_size} & 64--256 & 越大：梯度越平滑，生成计算越多。 \\
+\texttt{temperature} & 0.7--1.0 & 越低：探索更少。越高：优势噪声更大。 \\
+\bottomrule
+\end{tabularx}
+\end{table}

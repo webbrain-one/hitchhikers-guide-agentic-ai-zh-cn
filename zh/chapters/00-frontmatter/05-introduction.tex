@@ -1,0 +1,94 @@
+\chapter*{引言}
+\addcontentsline{toc}{chapter}{引言}
+\label{introduction}
+
+\section*{总体图景}
+\label{the-big-picture}
+
+本指南将带你从\textbf{第一性原理走向生产系统}。它面向希望理解并构建现代 AI 全栈的实践者，包括研究人员、工程师和应用科学家：从 Transformer 架构及其运行所依赖的硬件，到让模型对齐人类意图并学会推理的训练算法，再到把模型部署为自主系统的智能体式架构。
+
+核心主张很简单：\emph{要构建优秀的 AI 系统，必须理解整条流程，而不只是其中某一层}。调试训练任务的工程师需要理解 GPU 内存层次结构和优化器动态。微调实践者需要知道什么时候 LoRA 已经足够，什么时候全参数训练值得付出成本。智能体开发者需要理解底层模型是如何训练出来的。评估框架的技术负责人需要理解每个框架所做的取舍。本指南提供的正是这幅完整图景。
+
+\section*{通往智能体式 AI 之路：简史}
+\label{the-road-to-agentic-ai-a-brief-history}
+
+今天的智能体式 AI（Agentic AI）系统并非凭空出现。它们建立在几十年来一系列里程碑式系统之上。这些系统各自解决的问题范围更窄，但共同积累了让自主智能体成为可能的技术、硬件和雄心。
+
+\begin{enumerate}
+  \item \textbf{Deep Blue（1997）}~\cite{campbell2002deep} --- IBM 的国际象棋引擎使用蛮力搜索（每秒 2 亿个局面）和手工评估函数，击败了世界冠军 Garry Kasparov。它证明了机器可以在定义清晰的对抗性领域超过人类表现，但无法泛化到其他问题。
+  \item \textbf{IBM Watson --- Jeopardy!（2011）}~\cite{ferrucci2010building} --- Watson 结合信息检索、NLP 和大规模并行计算，在开放域问答节目中击败了人类冠军。它证明了 AI 可以大规模处理非结构化文本，但需要多年面向特定领域的工程投入，并且无法在没有大量人力的情况下学习新领域。
+  \item \textbf{AlexNet 与深度学习革命（2012）}~\cite{krizhevsky2012imagenet} --- Krizhevsky 等人的 CNN 以惊人优势赢得 ImageNet，证明了在 GPU 上训练的深度神经网络可以从原始数据中学习表征。这个结果直接开启了现代深度学习时代，也推动了后来让大语言模型（LLM）成为可能的硬件投入。
+  \item \textbf{AlphaGo（2016）}~\cite{silver2016mastering} --- DeepMind 的系统使用深度强化学习（RL）（策略网络 + 价值网络 + 蒙特卡洛树搜索）击败了围棋世界冠军 Lee Sedol。不同于 Deep Blue 的蛮力搜索，AlphaGo \emph{学会了}下棋，证明了 RL 可以掌握那些仅靠搜索难以处理的领域（$10^{170}$ 种棋盘状态）。后来的 AlphaGo Zero（2017）~\cite{silver2017mastering} 完全从自我对弈中学习，不再需要任何人类棋谱。
+  \item \textbf{GPT-2/GPT-3（2019--2020）}~\cite{brown2020language} --- OpenAI 证明，将仅解码器 Transformer 扩展到数十亿参数，可以产生涌现的少样本学习能力。GPT-3（175B 参数）能够仅凭上下文示例完成从未显式训练过的任务，例如翻译、算术和代码生成。基础模型（foundation model）时代由此开始。
+  \item \textbf{AlphaFold（2020）}~\cite{jumper2021alphafold} --- DeepMind 解决了延续 50 年的蛋白质折叠问题，能够以原子级精度预测 3D 蛋白质结构。AlphaFold 证明，深度学习可以攻克过去被认为还需要数十年的基础科学问题。它也展示了架构创新（对残基对使用注意力）与大规模计算结合后的威力。
+  \item \textbf{ChatGPT 与 RLHF（2022）}~\cite{ouyang2022training} --- InstructGPT/ChatGPT 证明，一个能力足够强的基础模型，在通过基于人类反馈的强化学习（RLHF）完成对齐后，可以成为真正有用的助手。这是一个转折点：AI 从研究工具变成了被数亿用户使用的消费级产品。相关对齐技术（奖励模型、PPO）成为后续所有 LLM 后训练的模板。
+  \item \textbf{GPT-4 与多模态模型（2023）}~\cite{openai2023gpt4} --- 多模态能力（视觉 + 语言）、更长的上下文和更强的推理能力，将 LLM 推向通用认知能力。工具使用（代码解释器、网页浏览）也显露出智能体式能力的雏形。
+  \item \textbf{推理模型（2024）}~\cite{deepseek2025r1} --- OpenAI 的 o1 和 DeepSeek-R1 表明，RL 可以教会模型\emph{推理}：思维链、回溯和自我验证仅由奖励信号就能自发涌现。模型开始解决竞赛级数学和复杂编码任务。
+  \item \textbf{智能体式 AI（2025--至今）} --- 这是汇聚点：具备推理能力的 LLM，配备模型上下文协议（Model Context Protocol，MCP）这样的标准化工具访问、智能体间通信（A2A）、持久记忆和成熟的编排框架。智能体现在可以自主编写代码、开展研究、管理工作流，并与其他智能体协作。这正是本指南的主题。
+\end{enumerate}
+
+\begin{intuitionbox}
+每个里程碑都有一条共同路径：\textbf{架构创新} $+$ \textbf{规模} $+$ \textbf{学习信号} $=$ \textbf{突破}。Deep Blue 使用手工搜索。AlphaGo 从自我对弈中学习。GPT-3 从互联网文本中学习。今天的智能体式系统从人类反馈、可验证奖励和环境交互中学习。学习信号已经从游戏胜负扩展到开放式的人类偏好，架构也随之发展。
+\end{intuitionbox}
+
+本指南从基础模型时代接续这条脉络，并继续推进到对齐、推理能力和自主智能体。
+
+\section*{你应该期待什么}
+\label{what-you-should-expect}
+
+\textbf{第一部分：基础}（第 1--3 章）建立本指南后续内容所依赖的基础知识。我们先介绍 LLM 的内部工作方式，即决定能力的架构决策；接着讲解让训练和模型推理成为可能的硬件与系统；最后从第一性原理介绍强化学习。
+
+\begin{itemize}
+  \item \textbf{第 1 章 --- LLM 架构与优化}: Transformer 内部机制（自注意力、多头注意力、RoPE、GQA）、Flash Attention、优化方法（AdamW、学习率调度、梯度裁剪）、混合精度、LoRA/QLoRA、量化、知识蒸馏和专家混合模型。
+  \item \textbf{第 2 章 --- 系统基础}: GPU 架构（A100/H100/B200）、内存层次结构、NVLink/NVSwitch、分布式训练（FSDP、DeepSpeed ZeRO、张量/流水线并行），以及用于高吞吐模型推理的 vLLM。
+  \item \textbf{第 3 章 --- RL 入门}: MDP、Bellman 方程、TD 学习、Q-learning、策略梯度（REINFORCE）、actor-critic 方法、GAE，也就是支撑第二部分的算法工具箱。
+\end{itemize}
+
+\textbf{第二部分：面向 LLM 的 RL 方法}（第 4--12 章）是训练与对齐的核心。在这里，你将学习如何对齐、改进和微调语言模型，从完整的数学推导到可运行代码都会覆盖。
+
+\begin{itemize}
+  \item \textbf{第 4--8 章}: 每一种主要 RL/偏好算法都会配有数学、直觉解释和 TRL 代码，包括 PPO、DPO、GRPO，以及偏好优化变体（Online DPO、KTO、IPO、ORPO、SimPO、Best-of-N）。
+  \item \textbf{第 9--10 章}: 奖励模型训练（Bradley--Terry、规模定律、奖励黑客）和 SFT 最佳实践（数据质量、课程学习、格式化）。
+  \item \textbf{第 11--12 章}: 大规模系统架构（解耦训练、故障容错、GPU 分配）和 LLM 智能体式训练，也就是如何使用轨迹级 RL 端到端训练智能体。
+\end{itemize}
+
+\textbf{第三部分：推理能力}（第 13 章）覆盖模型能力的前沿，即教会 LLM 解决多步骤问题。
+
+\begin{itemize}
+  \item \textbf{第 13 章 --- 面向大型推理模型的 RL}: DeepSeek-R1、OpenAI o1/o3/o4-mini、QwQ，介绍 RL 如何发现思维链、MCTS、过程奖励模型和测试时计算扩展。
+\end{itemize}
+
+\textbf{第四部分：评估}（第 14 章）提供方法论，用来衡量这些方法是否真的有效。
+
+\begin{itemize}
+  \item \textbf{第 14 章 --- LLM 评估}: 指标（perplexity、pass@k、ELO）、LLM-as-Judge 模式、污染检测、基准套件，以及智能体式评估方法论。
+\end{itemize}
+
+\textbf{第五部分：智能体式 AI}（第 15--26 章）带你从训练好的模型走向已部署的自主系统。这是全书最大的一部分，覆盖智能体在现实世界中运行所需的一切。
+
+\begin{itemize}
+  \item \textbf{第 15 章 --- 智能体式 AI 入门}: 什么使一个系统具有智能体式特征，从聊天机器人到自主智能体的谱系，以及第五部分其余章节所需的基础概念。
+  \item \textbf{第 16 章 --- RAG}: 检索方法、分块、嵌入模型、混合搜索、重排序和生产架构。
+  \item \textbf{第 17 章 --- 记忆系统}: 面向持久智能体知识的工作记忆、情节记忆、语义记忆和程序性记忆。
+  \item \textbf{第 18 章 --- 编排}: ReAct、Plan-and-Execute、LLM Compiler、reflexion 模式、上下文管理和运行框架设计。
+  \item \textbf{第 19 章 --- 设计模式}: 提示链、路由、并行化、评估驱动的编排，以及简单性原则。
+  \item \textbf{第 20 章 --- 环境与基准}: WebArena、SWE-bench、OSWorld、GAIA，也就是评估智能体式能力的环境。
+  \item \textbf{第 21 章 --- 模型上下文协议（MCP）}: 架构、传输层、工具/资源/提示原语、安全和部署。
+  \item \textbf{第 22 章 --- 智能体技能}: 技能库、工具组合和能力抽象。
+  \item \textbf{第 23 章 --- A2A 通信}: Google 的 Agent-to-Agent 协议，包括 Agent Cards、任务生命周期、流式传输和企业模式。
+  \item \textbf{第 24 章 --- 多智能体系统}: 分层、辩论、市场和群体架构，也就是大规模协作。
+  \item \textbf{第 25 章 --- 开发框架}: LangGraph、CrewAI、AutoGen、OpenAI Agents SDK、Google ADK，包含带代码的比较分析。
+  \item \textbf{第 26 章 --- 智能体式 UI}: 流式界面、生成式 UI、画布范式、工具可视化和 human-in-the-loop 模式。
+\end{itemize}
+
+\section*{现代 AI 流程}
+\label{the-modern-ai-pipeline}
+
+从基础模型到已部署智能体的完整流程如下：
+
+\begin{figure}[ht!]
+\centering
+\includegraphics[width=0.85\textwidth]{figures/fig_001_pipeline.png}
+\caption{现代 LLM 开发流程：从预训练基础模型，经由对齐和推理能力，走向自主的智能体式能力。每个阶段都对应本指南的一部分。}
+\label{fig:pipeline}
+\end{figure}

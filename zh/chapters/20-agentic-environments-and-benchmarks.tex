@@ -1,0 +1,782 @@
+\chapter{智能体式环境与评测基准}
+\label{sec:agentic-environments}
+
+\section{动机：为什么智能体需要环境}
+\label{sec:env-motivation}
+
+评估一个对话式语言模型，原则上并不复杂：给出一个提示，收集模型的响应，再对照参考答案或凭人类判断打分。可智能体评估就是另一回事了。智能体必须在某个世界中真正\emph{行动}，观察行动的后果，并在一连串步骤中不断调整自己的行为。单次响应根本反映不出这些，只有结构化的\emph{环境}才做得到。
+
+\textbf{范围说明。}这里所说的\emph{环境}取强化学习中的含义：智能体为训练或评估而与之交互的那个世界，而不是在部署推理服务阶段托管智能体的生产基础设施（运行框架、编排器）。执行沙箱之所以会出现在本章，是因为它们\emph{支撑}着这类环境；至于智能体运行框架本身，已在第~18 章讨论过。
+
+\begin{keybox}[聊天机器人与智能体的评估差距]
+\textbf{聊天机器人评估}衡量单次生成的质量：流畅性、事实性、有用性。\textbf{智能体评估}衡量的是一个\emph{策略}的质量：智能体能否在多样、长时程任务中可靠地达成目标？这种差距不只是数量上的---它需要一套不同的基础设施。
+\end{keybox}
+
+有三股力量推动我们需要专门的智能体式环境：
+
+\paragraph{安全探索。}
+\label{safe-exploration.}
+
+真实系统---生产数据库、线上网站、金融 API---无法承受训练中智能体的探索性行为。沙箱化环境提供一个忠实副本，让智能体可以失败、恢复并学习，同时不会造成不可逆的损害。安全隔离（例如 Docker 容器、网络受限的虚拟机）不是可选项，而是一项核心设计要求。
+
+\paragraph{可复现评估。}
+\label{reproducible-evaluation.}
+
+基准测试要求每个智能体在相同条件下面对相同任务。环境必须能按需确定化、受版本控制且可分发，这样一个实验室报告的结果才能在另一个实验室复现。历史上，缺乏这一属性一直使智能体基准难以比较。
+
+\paragraph{课程学习。}
+\label{curriculum-learning.}
+
+从零开始用困难任务训练智能体，样本效率很低。能够暴露\emph{难度课程}的环境---随着智能体改进逐渐提高任务复杂度---会大幅减少达到目标性能水平所需的环境交互次数。这也类似人类的学习方式：先掌握子技能，再掌握整体任务。
+
+\begin{intuitionbox}[作为 LLM 强化学习 ``Gym'' 的环境]
+正如 OpenAI Gym~\cite{brockman2016openai} 标准化了强化学习算法与模拟控制任务之间的接口，智能体式环境也标准化了基于 LLM 的智能体与其必须解决的各类任务之间的接口。这个类比很紧密：\texttt{reset()} 初始化一个新回合，\texttt{step(action)} 推进世界并返回观察和奖励，\texttt{render()} 则生成当前状态的人类可读视图。
+\end{intuitionbox}
+
+\section{环境设计原则}
+\label{sec:env-design}
+
+设计良好的智能体式环境，会沿四个相互正交的维度展开：\emph{观察空间}、\emph{动作空间}、\emph{奖励信号}和\emph{回合结构}。每一个都必须设计得当；而要同时把四者都做好，正是环境工程的核心难点。
+
+\subsection{观察空间设计}
+\label{observation-space-design}
+
+观察是智能体在每一步\emph{看到}的内容。对于基于 LLM 的智能体，观察几乎总是以文本形式呈现，但来源材料差异很大：
+
+\begin{itemize}
+  \item \textbf{纯文本}：终端输出、文件内容、API 响应、错误消息。它与任何 LLM 的兼容性最高，但会丢失空间结构和视觉结构。
+  \item \textbf{结构化（JSON/XML）}：机器可读的状态表示。它支持精确锚定，但要求智能体解析结构，而不是阅读自然语言。
+  \item \textbf{多模态}：屏幕截图、无障碍树、渲染后的 HTML。GUI 和 Web 任务需要这类观察；它要求模型具备视觉能力，或使用单独的感知模块。
+  \item \textbf{混合形式}：屏幕截图搭配无障碍树（OSWorld 和 VisualWebArena 中使用）同时提供视觉上下文和结构化元素标识符，结合了两种模态的优点。
+\end{itemize}
+
+\begin{warningbox}[观察泄漏]
+一种常见设计错误，是把智能体不应访问的信息放进观察中---例如真实答案、奖励值或未来任务步骤。观察泄漏会抬高基准分数，并产生在真实环境中灾难性失败的智能体，因为真实环境中并不存在这些信息。
+\end{warningbox}
+
+\subsection{动作空间设计}
+\label{ch20-action-space-design}
+
+动作空间定义智能体可以\emph{做什么}。对于 LLM 智能体，动作通常是一段文本字符串，由环境解析并执行。常见动作类型包括：
+
+\begin{itemize}
+  \item \textbf{工具调用}：对外部函数（搜索、计算器、日历）的结构化调用。通常格式化为 JSON 或 XML 函数调用语法。
+  \item \textbf{代码执行}：智能体编写代码，由沙箱运行；stdout/stderr 会作为下一次观察返回。这是表达能力最强的动作类型。
+  \item \textbf{API 交互}：向 Web 服务发起 HTTP 请求、数据库查询、shell 命令。
+  \item \textbf{GUI 动作}：\texttt{click(x,y)}、\texttt{type("text")}、\texttt{scroll(direction)}、\texttt{key("Enter")}。用于计算机使用环境。
+  \item \textbf{自然语言}：面向另一个智能体、人类或子任务规划器的自由形式文本。
+\end{itemize}
+
+\subsection{奖励信号设计}
+\label{reward-signal-design}
+
+奖励设计是环境工程中最难的部分。奖励必须满足：
+
+\begin{enumerate}
+  \item \textbf{对齐}：高奖励应对应真实任务完成，而不是表面代理指标。
+  \item \textbf{可学习}：信号必须足够密集，使智能体能够取得进展；在长时程任务中，纯稀疏奖励如果没有额外塑形，通常很难学习。
+  \item \textbf{防篡改}：智能体不应在没有实际完成任务的情况下获得高奖励（奖励黑客）。
+\end{enumerate}
+
+\begin{table}[ht!]
+\centering
+\caption{智能体式环境中奖励信号类型及其权衡。}
+\begin{tabular}{@{}lp{4.6cm}p{7.3cm}@{}}
+\toprule
+\textbf{奖励类型} & \textbf{优点} & \textbf{缺点} \\
+\midrule
+稀疏（结束时 0/1） & 对齐，难以被钻空子 & 难以学习 \\
+密集（步骤级） & 易于学习 & 容易产生塑形伪影 \\
+内在（好奇心） & 推动探索 & 可能偏离任务 \\
+LLM-as-judge & 灵活，细致 & 成本高，不一致 \\
+基于执行 & 真实答案 & 只适用于可验证任务 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{回合结构}
+\label{episode-structure}
+
+回合可以用几种方式组织：
+
+\begin{itemize}
+  \item \textbf{固定长度}：智能体恰好执行 $T$ 步。实现简单；但会在已经解决的任务上浪费计算。
+  \item \textbf{提前终止}：当智能体发出完成信号或达到终止状态时，回合结束。效率更高，但需要可靠的终止检测器。
+  \item \textbf{开放式}：没有固定时域；智能体一直运行到资源预算（token、API 调用、墙钟时间）耗尽。它最接近真实部署，但也最难评估。
+\end{itemize}
+
+\paragraph{自适应回合长度与提前终止。}
+\label{adaptive-episode-length-and-early-termination.}
+
+近期工作挑战了“回合长度必须在训练开始前固定”的假设：
+
+\begin{itemize}
+  \item \textbf{时域课程。}AELA~\cite{yoo2025aela} 从短回合开始，并随着智能体能力增长逐渐延长时域；能力增长通过策略熵收敛来衡量。较短的早期回合会在每个训练样本中暴露更多样的初始状态。
+  \item \textbf{把截断作为强化学习惩罚。}DLER~\cite{liu2025dler} 表明，最简单的长度控制---硬截断---在与按批次奖励归一化和动态采样结合时，对推理模型效果很好，可避免从被截断 rollout 中丢失奖励信号。
+  \item \textbf{学习式停止。}模型本身可以学习何时停止推理，而不是依赖固定预算。\cite{liu2025answerstop} 提出三种策略：当连续推理步骤收敛到同一答案时停止，提高 end-of-thinking token 的概率，或在隐藏状态激活上训练轻量分类器来预测最优停止点。
+  \item \textbf{部分 rollout 回收。}APRIL~\cite{april2025} 会超额发起 rollout 请求，一旦凑够目标批次数量就立即终止；未跑完的响应会作为后续步骤的 warm-start 前缀回收利用，从而消除少数慢样本拖住整个批次的尾部延迟（straggler）问题（吞吐量提升 20--35\%）。TLT~\cite{hu2025tlt} 针对同一瓶颈，在训练过程中即时训练一个自适应草稿模型，对拖尾样本做 speculative decoding（端到端提速 1.7$\times$，且无损）。
+\end{itemize}
+
+\subsection{难度课程与自适应环境}
+\label{difficulty-curriculum-and-adaptive-environments}
+
+静态基准衡量的是智能体能力的固定快照。自适应环境更进一步：它们在线监控智能体性能，并调整任务难度，使智能体保持在“最近发展区”中---任务足够难，可以从中学习；又足够容易，偶尔能够成功。相关技术包括：
+
+\begin{itemize}
+  \item \textbf{程序化生成}：从参数化分布中采样任务；根据最近成功率调整难度参数。Prioritized Level Replay~\cite{jiang2021plr} 会根据每个生成关卡的估计学习潜力（例如 GAE 幅度）打分，并更频繁地重放高价值关卡。
+  \item \textbf{自博弈 / 对抗式环境设计}：PAIRED~\cite{dennis2020paired} 训练一个对手来提出环境，使主角智能体和反派智能体之间的\emph{遗憾}最大化，从而在没有手工设计难度计划的情况下产生自然的、复杂度递增的课程。
+  \item \textbf{事后重标注}：失败轨迹会被重标注为智能体\emph{确实}达成的目标；即使失败，也能提供学习信号（Hindsight Experience Replay，HER）~\cite{andrychowicz2017hindsight}。
+  \item \textbf{面向 LLM 的难度定向数据选择}：在 RLVR 训练中，并非所有问题都提供同等信号。近期工作优先选择中等难度问题---模型大约在 30--70\% 的情况下能够解出的问题---这类问题产生最高的梯度信息~\cite{wang2025dataefficiency}。ADCL~\cite{liu2025adcl} 会随着模型改进周期性地重新估计难度，避免课程过时。
+\end{itemize}
+
+\section{智能体式环境的类型}
+\label{sec:env-types}
+
+\subsection{代码执行沙箱}
+\label{code-execution-sandboxes}
+
+对 LLM 来说，最基础的智能体式环境是代码执行沙箱：智能体编写代码，沙箱运行代码，并返回输出。这个简单循环支撑着相当多真实世界智能体部署。
+
+\textbf{基于 Docker 的隔离}是最常见的做法。每个回合都从一个已知镜像启动全新容器，在其中执行智能体代码，回合结束时再销毁容器。网络访问、文件系统写入、进程派生等都可以在容器层面加以控制。
+
+\textbf{E2B}（Environments to Benchmarks）提供一套托管的云沙箱 API：智能体通过 HTTP 把代码发过去，E2B 在隔离的 Firecracker microVM 中执行，该 microVM 启动时间不到 200 ms，执行完返回 stdout/stderr。容器生命周期管理这类基础设施层面的复杂性，全部由 E2B 接管，因此很容易集成进智能体训练循环。
+
+\textbf{Modal} 提供类似的托管执行模型，但 GPU 支持更强，因此适合那些需要把运行 ML 工作负载作为任务一部分的智能体。
+
+\begin{warningbox}[沙箱逃逸与安全]
+代码执行沙箱是主要攻击面。能力足够强的智能体（或被提示注入的载荷）可能会尝试通过内核漏洞、网络外传或资源耗尽逃逸沙箱。纵深防御必不可少：将容器隔离与 seccomp 配置文件、只读根文件系统、网络出口过滤以及 CPU/内存 cgroup 结合起来。绝不要以宿主机级别权限运行智能体生成的代码。
+\end{warningbox}
+
+\subsection{Web 环境}
+\label{web-environments}
+
+Web 环境为智能体提供浏览器，并要求它在真实或模拟网站上完成任务。
+
+\textbf{WebArena}~\cite{zhou2024webarena} 提供一个自托管测试平台，包含四个功能性 Web 应用---一个电商商店、一个社交论坛、一个 GitLab 实例和一个 CMS---另加一个地图服务，总计 812 个长时程任务。智能体通过浏览器自动化 API 交互；任务需要多步骤导航、表单填写和信息检索。人类表现约为 78\%；最先进的 LLM 智能体约为 35--45\%。
+
+\textbf{VisualWebArena}~\cite{koh2024visualwebarena} 用需要解释网页图像的视觉锚定任务扩展了 WebArena。观察由屏幕截图和无障碍树组成；智能体必须在两种模态中锚定自己的动作。
+
+\textbf{Mind2Web}~\cite{deng2024mind2web} 是一个大规模数据集，包含来自 137 个真实网站的 2,000 个任务，由人类演示收集而来。不同于 WebArena，Mind2Web 关注对未见网站的泛化，因此是更难的分布外测试。
+
+\begin{examplebox}[WebArena 任务示例]
+\textbf{任务}：``在电商网站上找到低于 \$50 的最便宜红色连衣裙，并将其加入购物车。''
+
+\textbf{智能体轨迹}：
+
+\begin{enumerate}
+  \item 导航到服装类别。
+  \item 应用颜色筛选器：红色。
+  \item 按价格升序排序。
+  \item 识别第一个低于 \$50 的商品。
+  \item 点击 ``Add to Cart''。
+  \item 验证购物车内容。
+\end{enumerate}
+
+环境会将最终购物车状态与真实目标商品对比；如果正确，奖励为 1，否则为 0。
+\end{examplebox}
+
+\subsection{计算机使用环境}
+\label{computer-use-environments}
+
+计算机使用环境让智能体控制完整的桌面操作系统，并通过屏幕截图和/或无障碍 API 进行观察。
+
+\textbf{OSWorld}~\cite{xie2024osworld} 测试三个操作系统（Ubuntu、Windows、macOS）上的桌面自动化，包含 369 个任务，覆盖生产力应用（LibreOffice、VS Code、Chrome、GIMP 等）。智能体观察屏幕截图，并通过 \texttt{pyautogui} 风格的鼠标和键盘命令行动。人类与智能体之间的差距非常明显：标注者在约 72\% 的任务中成功，而最强的 LLM 智能体只能达到 $\sim$18\%，凸显了像素级 GUI 控制的难度。
+
+\textbf{WindowsAgentArena}~\cite{bonatti2024windows} 专注于 Windows 11，包含跨 19 个应用的 154 个任务。它强调企业工作流：Excel 公式、PowerPoint 编辑、Outlook 邮件管理。
+
+\begin{keybox}[屏幕截图瓶颈]
+计算机使用智能体面临一个根本挑战：屏幕截图维度很高（通常为 $1920 \times 1080 \times 3$ 像素），但大部分信息与当前动作无关。高效智能体会学习关注屏幕中的小区域，使用无障碍树按名称而不是像素坐标识别可交互元素，并维护一份紧凑的工作记忆来记录此前访问过的 UI 状态。
+\end{keybox}
+
+\subsection{软件工程环境}
+\label{software-engineering-environments}
+
+软件工程（SWE）环境要求智能体解决真实世界编程任务：修复 bug、实现功能、编写测试。
+
+\textbf{SWE-bench}~\cite{jimenez2024swebench} 来自 12 个广泛使用的 Python 项目（包括 Django、Flask、scikit-learn 等）的 2,294 个真实 pull request。每个实例把 issue 描述与一个保留测试套件配对；只有应用正确补丁后，该测试套件才会通过。智能体必须理解仓库结构、定位相关代码、实现修复，并用测试套件验证。经过人类验证正确性的 \textbf{SWE-bench Verified} 子集（500 个 issue）是标准评估目标。
+
+\textbf{SWE-agent}~\cite{yang2024sweagent} 既是基准环境，也是智能体框架。它引入了 \emph{Agent-Computer Interface}（ACI）：一组面向 LLM 智能体优化的 shell 命令（例如 \texttt{search\_file}、\texttt{open}、\texttt{edit}），与原始 bash 相比可降低动作空间复杂度。
+
+\begin{examplebox}[SWE-bench 工作流]
+\textbf{输入}：一个 GitHub issue 描述，以及该 issue 提交时对应 commit 上的完整仓库。
+
+\textbf{智能体动作}：\texttt{find\_file}、\texttt{view}、\texttt{edit}、\texttt{python -m pytest tests/}。
+
+\textbf{奖励}：如果智能体补丁应用后所有目标测试都通过，则为 1；否则为 0。没有部分得分。
+\end{examplebox}
+
+\subsection{科学研究环境}
+\label{scientific-research-environments}
+
+科学研究环境推动智能体走向自主知识生成：阅读论文、形成假设、设计实验并解释结果。
+
+\textbf{PaperQA2}~\cite{lala2023paperqa} 是一个检索增强智能体，通过搜索 PDF 语料库、抽取相关段落，并合成带引用的答案来回答科学问题。它既是工具，也是用于文献锚定推理的基准。
+
+\textbf{AI Scientist}~\cite{lu2024aiscientist} 是一个端到端研究自动化系统：给定一个研究方向，智能体会生成假设、编写并运行实验、解释结果，并产出论文草稿。环境包括 Python 执行沙箱、文献搜索 API 和 LaTeX 编译器。
+
+\textbf{MLAgentBench}~\cite{huang2024mlagentbench} 在机器学习工程任务上评估智能体：在计算预算内提高给定数据集上的模型准确率。智能体可以读取数据、编写训练脚本、运行实验并迭代。
+
+\subsection{游戏与仿真环境}
+\label{game-and-simulation-environments}
+
+游戏提供丰富、长时程的环境，具有明确的奖励信号且不会产生真实世界后果。
+
+\textbf{NetHack}~\cite{kuttler2020nethack} 是一个程序化生成的 roguelike 游戏，状态空间巨大，需要长期规划、库存管理，并适应意外事件。NetHack Learning Environment（NLE）提供 Gym 兼容接口。
+
+\textbf{Voyager / Minecraft}~\cite{wang2023voyager} 使用 Minecraft 游戏引擎作为开放式环境。Voyager 引入了逐步变难的任务课程（收集木材 $\to$ 制作工具 $\to$ 建造庇护所 $\to$ 探索 Nether），以及一个在回合之间累积可复用代码片段的技能库。
+
+\textbf{GAIA}~\cite{mialon2023gaia} 提出 466 个问题，要求链式使用工具---Web 搜索、代码执行、文件解析---并按所需推理步骤数量分为三个难度等级。该基准鲜明揭示了人类能力（$\sim$92\% 准确率）与当前 LLM 智能体之间的差距（带插件的 GPT-4 在发布时得分约为 $\sim$15\%；后续系统达到 $\sim$30\%）。
+
+\subsection{多智能体环境}
+\label{multi-agent-environments}
+
+多智能体环境涉及两个或更多 LLM 智能体彼此交互，和/或与共享世界交互。
+
+\begin{itemize}
+  \item \textbf{谈判}：带有私有效用函数的智能体必须通过对话达成交易。经典环境包括 DealOrNoDeal~\cite{lewis2017dealornodeal} 和 CaSiNo~\cite{chawla2021casino}。
+  \item \textbf{辩论}：两个智能体围绕相反立场展开论证；一个裁判智能体（或人类）评估论证质量。它用于通过对抗压力诱发真实推理。
+  \item \textbf{协作式任务完成}：具有互补能力（规划器、执行器、批评器）的智能体必须协调完成单独任何一方都无法解决的任务。相关框架包括 AutoGen~\cite{wu2023autogen}、CrewAI~\cite{moura2023crewai} 和 MetaGPT~\cite{hong2023metagpt}。
+  \item \textbf{竞争性游戏}：智能体玩零和游戏（国际象棋、围棋、扑克），对手本身也是 LLM 智能体。这类环境中的自博弈已在狭窄领域产生超人类表现。
+\end{itemize}
+
+\section{OpenEnv：标准化智能体式环境接口}
+\label{sec:openenv}
+
+智能体式环境的爆发式增长也带来了碎片化：每个环境都暴露不同的 API、采用不同的观察格式、需要各自不同的对接代码。\textbf{OpenEnv}~\cite{huggingface2025openenv} 是 Hugging Face 近期推出的开源框架，正是针对这一痛点：它为智能体式执行环境提供一套 Gymnasium 风格~\cite{towers2024gymnasium} 的接口（\texttt{step()}、\texttt{reset()}、\texttt{state()}），以基于 Docker 的隔离方式部署，并经由 WebSocket 通信。OpenEnv 与更广泛的标准化努力相辅相成，例如 AgentGym~\cite{xi2024agentgym} 为跨多种环境的 LLM 智能体提供统一格式的平台，BrowserGym~\cite{drouin2024browsergym} 则为 Web 智能体基准统一了观察空间和动作空间。下面的设计原则，正是从这些项目中逐渐收敛出来的最佳实践。
+
+\begin{figure}[ht!]
+\centering
+\includegraphics[width=0.85\textwidth]{figures/fig_064_openenv-arch.png}
+\caption{带 LLM 智能体的 OpenEnv 架构。智能体通过运行框架循环进行推理，运行框架调用带类型的 \texttt{EnvClient}。客户端通过 WebSocket 与在 Docker 容器内运行的 \texttt{HTTPEnvServer} 通信。一个 RL 训练器（虚线）可以选择性包裹该循环，以收集 rollout 和奖励信号用于策略优化。}
+\label{fig:openenv-arch}
+\end{figure}
+
+\subsection{标准化智能体--环境接口}
+\label{standardized-agentenvironment-interface}
+
+OpenEnv 为智能体式执行环境定义了带类型的接口。其设计沿用了 Gymnasium 的简洁性，但目标是让 LLM 智能体通过 HTTP/WebSocket 与工具交互：
+
+\begin{itemize}
+  \item \texttt{env.reset()} $\to$ \texttt{StepResult}：开始一个新回合；返回初始观察。
+  \item \texttt{env.step(action)} $\to$ \texttt{StepResult(observation, reward, done)}：执行一个动作，并返回由此产生的观察、标量奖励和终止标志。
+  \item \texttt{env.state()} $\to$ 当前环境状态（回合 ID、步数、环境特定字段）。
+  \item \texttt{env.close()}：释放资源（停止容器、关闭连接）。
+\end{itemize}
+
+动作和观察使用 Python dataclass 做强类型表示，并且针对每个环境而定。例如，编码环境会定义 \texttt{CodeAction}，参数包含 \texttt{code}；返回的观察包含 \texttt{stdout}、\texttt{stderr} 和 \texttt{exit\_code}。游戏环境会定义自己的动作/观察类型。这种按环境类型化的方式，为智能体提供结构化、可预测的接口，同时保持三个核心方法（\texttt{reset}、\texttt{step}、\texttt{state}）通用。
+
+\paragraph{架构。}
+\label{ch20-architecture.}
+
+每个环境都是一个继承自 \texttt{Environment} 的 Python 类（实现 \texttt{reset()} 和 \texttt{step()}）。它通过 \texttt{HTTPEnvServer} 在 Docker 容器内提供服务，暴露 FastAPI/WebSocket 端点。客户端使用特定于环境的 \texttt{EnvClient} 子类来处理序列化和连接生命周期。容器可以通过 \texttt{from\_docker\_image()} 在本地启动，也可以通过 base URL 连接到远程部署：
+
+\begin{lstlisting}[style=pythonstyle]
+from coding_env import CodeAction, CodingEnv
+
+# Option 1: Launch a local Docker container
+client = CodingEnv.from_docker_image("coding-env:latest")
+
+# Option 2: Connect to a remote deployment
+# client = CodingEnv(base_url="http://localhost:8000")
+
+# Interact with the environment
+result = client.reset()
+print(result.observation.stdout)
+print(result.observation.stderr)
+print(result.observation.exit_code)
+
+result = client.step(CodeAction(code="print(2 + 2)"))
+print(result.observation.stdout)       # "4\n"
+print(result.observation.exit_code)    # 0
+print(result.reward, result.done)
+
+# Check state
+state = client.state()
+print(state.episode_id, state.step_count)
+
+client.close()
+\end{lstlisting}
+
+\paragraph{作为服务器的环境。}
+\label{environment-as-a-server.}
+
+创建新环境只需要实现 \texttt{Environment} 基类：
+
+\begin{lstlisting}[style=pythonstyle]
+from openenv.core.env_server import Environment, create_app
+from dataclasses import dataclass
+
+@dataclass
+class MyAction:
+    text: str
+
+@dataclass
+class MyObservation:
+    response: str
+    reward: float = 0.0
+    done: bool = False
+
+class MyEnvironment(Environment):
+    def reset(self) -> MyObservation:
+        return MyObservation(response="Ready")
+
+    def step(self, action: MyAction) -> MyObservation:
+        return MyObservation(response=f"Echo: {action.text}",
+                             reward=1.0, done=False)
+
+app = create_app(MyEnvironment(), MyAction, MyObservation)
+# Run: uvicorn module:app --host 0.0.0.0 --port 8000
+\end{lstlisting}
+
+\paragraph{运行框架集成（实验性）。}
+\label{harness-integration-experimental.}
+
+RFC~0054 引入了面向运行框架的一层，使 RL 训练框架能够通过 MCP 风格的工具调用与环境交互。\texttt{build\_harness\_rollout\_func()} 辅助函数会生成 TRL 兼容的 rollout 函数，把 OpenEnv 直接接入 TorchForge~\cite{meta2025torchforge} 等现有训练流程。
+
+\paragraph{治理。}
+\label{governance.}
+
+OpenEnv 采取开放治理，由一个技术委员会主导，成员包括 Meta-PyTorch、NVIDIA、Unsloth、Modal、Prime Intellect、Reflection 和 Hugging Face。这样一来，标准的演进就能汇集来自整个行业的意见，而不会被某一家厂商的私利牵着走。
+
+\subsection{环境注册表与发现}
+\label{environment-registries-and-discovery}
+
+OpenEnv 环境可以部署为 Hugging Face Spaces 或本地 Docker 镜像，因此无需手动安装即可发现和使用。无论部署目标是什么，同一个客户端接口都可以工作：
+
+\begin{lstlisting}[style=pythonstyle]
+from echo_env import EchoAction, EchoEnv
+
+# Connect to a remote HF Space deployment
+client = EchoEnv(base_url="https://openenv-echo-env.hf.space")
+result = client.reset()
+print(result.observation.echoed_message)  # "Echo environment ready!"
+
+result = client.step(EchoAction(message="Hello!"))
+print(result.observation.echoed_message)  # "Hello!"
+print(result.reward)
+client.close()
+\end{lstlisting}
+
+OpenEnv 生态已经覆盖 70+ 个环境（OpenSpiel 游戏、Atari、BrowserGym、编码沙箱、金融 RL、交通仿真等）。RFC~0025 提出一种正式的\emph{工具发现}协议，使智能体能够在运行时查询陌生环境接受哪些动作。
+
+\subsection{组合式环境}
+\label{compositional-environments}
+
+真实智能体部署很少只使用单一工具。OpenEnv 支持功能丰富的环境，让它们通过带类型的动作暴露多种能力。例如，编码环境在一个沙箱会话中支持代码执行、文件 I/O 和 shell 命令：
+
+\begin{lstlisting}[style=pythonstyle]
+from coding_env import CodeAction, CodingEnv
+
+client = CodingEnv.from_docker_image("coding-env:latest")
+result = client.reset()
+
+# Execute code
+result = client.step(CodeAction(code="x = 42\nprint(x)"))
+print(result.observation.stdout)   # "42"
+print(result.observation.exit_code)  # 0
+
+# State persists across steps within an episode
+result = client.step(CodeAction(code="print(x + 1)"))
+print(result.observation.stdout)   # "43"
+
+state = client.state()
+print(state.step_count)  # 2
+
+client.close()
+\end{lstlisting}
+
+对于需要访问多种工具（代码 + Web + 文件）的智能体，OpenEnv 的 RFC~0036 提出了 MCP 集成方案，允许把任何兼容 MCP 的工具服务器封装为 OpenEnv 环境。此外，\texttt{openenv} CLI 还能用一条命令完成新环境的初始化、构建并部署到 Hugging Face Spaces。
+
+\subsection{环境版本化与可复现性}
+\label{environment-versioning-and-reproducibility}
+
+基准完整性要求在评估时冻结环境行为。最佳实践包括：
+
+\begin{itemize}
+  \item \textbf{语义化版本}：\texttt{WebArena-v1.2.0} 保证在一个 minor version 内保持向后兼容。
+  \item \textbf{Docker 镜像固定}：环境运行时被打包为带内容寻址哈希的 Docker 镜像。
+  \item \textbf{基于 seed 的确定性}：所有随机元素（程序化生成、网络响应）都被设定 seed 并记录，从而任意轨迹都能被精确重放。
+  \item \textbf{排行榜快照}：公开排行榜会把环境版本与分数一起记录，避免无声的基准漂移。
+\end{itemize}
+
+\section{构建自定义环境}
+\label{sec:custom-env}
+
+\subsection{面向 LLM 智能体的 Gymnasium 风格 API}
+\label{gymnasium-style-api-for-llm-agents}
+
+Gymnasium API~\cite{towers2024gymnasium}（OpenAI Gym 的后继者）是事实上的 RL 环境标准。要把它适配到 LLM 智能体上，需要做两处改动：（1）观察和动作改用字符串（或包含字符串的 dict），而不再是数值数组；（2）\texttt{step} 方法必须能处理异步的工具执行。
+
+\subsection{奖励函数工程}
+\label{reward-function-engineering}
+
+LLM 智能体环境的奖励函数通常是\emph{基于执行}的：环境会在每个回合后运行验证器；如果任务已解决，则返回 1，否则返回 0。对于没有明确验证器的任务，可选方案包括：
+
+\begin{itemize}
+  \item \textbf{LLM-as-judge}：由一个单独的 LLM 根据任务描述为智能体最终状态打分。
+  \item \textbf{基于评分细则的打分}：结构化评分细则将任务分解为子标准，并分别为每个子标准打分。
+  \item \textbf{人类标注}：人类评估者为随机抽样的轨迹打分；这些分数用于校准自动化代理指标。
+\end{itemize}
+
+\subsection{状态管理与检查点}
+\label{state-management-and-checkpointing}
+
+长时程任务可能需要数小时墙钟时间。环境应支持：
+
+\begin{itemize}
+  \item \textbf{状态序列化}：完整环境状态（文件系统、浏览器 cookie、数据库内容）可以被序列化到磁盘并恢复。
+  \item \textbf{回合中检查点}：智能体可以在任意步骤保存检查点并从中恢复，从而支持树搜索风格的探索。
+  \item \textbf{轨迹日志}：每个观察、动作和奖励都会记录到结构化文件中，用于离线分析和奖励模型训练。
+\end{itemize}
+
+\subsection{用于训练数据收集的并行化}
+\label{parallelization-for-training-data-collection}
+
+通过 RL 训练 LLM 智能体需要数百万次环境交互。并行化策略包括：
+
+\begin{itemize}
+  \item \textbf{进程级并行}：启动 $N$ 个独立环境进程；并行收集轨迹。
+  \item \textbf{异步 rollout worker}：使用异步事件循环（例如 \texttt{asyncio}）让 LLM 模型推理延迟与环境执行重叠。
+  \item \textbf{向量化环境}：把多个环境批处理到一次 \texttt{step} 调用中，摊销 Python 开销。
+  \item \textbf{云原生扩展}：使用作业调度器（Ray、SLURM）在集群中分发环境 worker，并由中央回放缓冲区聚合轨迹。
+\end{itemize}
+
+\section{环境--智能体接口模式}
+\label{sec:interface-patterns}
+
+图~\ref{fig:env-agent-interface} 展示了实践中使用的四种主要接口模式。
+
+\begin{figure}[ht!]
+\centering
+\includegraphics[width=0.85\textwidth]{figures/fig_065_env-agent-interface.png}
+\caption{四种智能体--环境接口模式。（a）基于文本的接口对 LLM 最常见。（b）结构化 JSON 支持精确解析。（c）多模态把屏幕截图与无障碍树结合起来用于 GUI 任务。（d）流式接口支持没有离散轮次边界的实时交互。}
+\label{fig:env-agent-interface}
+\end{figure}
+
+\paragraph{基于文本的观察/动作。}
+\label{text-based-observationaction.}
+
+智能体接收一个字符串观察，并产生一个字符串动作。环境解析该动作（例如从 \texttt{<tool>...</tool>} 块中抽取工具调用），并以字符串形式返回结果。这是兼容性最强的模式：任何 LLM 都可以参与，不需要特殊架构。
+
+\paragraph{结构化 JSON 观察/动作。}
+\label{structured-json-observationaction.}
+
+观察和动作是具有定义 schema 的 JSON 对象。这支持严格验证（在执行前拒绝格式错误的动作）、结构化日志，以及更容易的轨迹程序化分析。代价是智能体必须可靠地产生有效 JSON，这需要微调或 constrained decoding。
+
+\paragraph{多模态（屏幕截图 + 无障碍树）。}
+\label{multimodal-screenshot-accessibility-tree.}
+
+用于计算机使用环境和 Web 环境。观察是一个元组 \texttt{(screenshot: PIL.Image, a11y\_tree: dict)}。屏幕截图提供视觉上下文；无障碍树提供元素标识符，使动作无需指定像素级坐标即可使用。这种混合方法比纯基于屏幕截图的控制更鲁棒。
+
+\paragraph{流式交互与轮次式交互。}
+\label{streaming-vs.-turn-based-interaction.}
+
+当前大多数环境使用轮次式模型：智能体生成完整动作，环境执行动作，并返回下一次观察。流式环境允许智能体在部分观察到达时接收它们（例如长时间运行命令的输出），并在流中途打断或重定向执行。这更接近人类与计算机交互的方式，但需要更复杂的智能体架构。
+
+\section{评估运行框架设计}
+\label{sec:eval-harness}
+
+评估运行框架是一种基础设施，用于在基准套件上运行智能体、收集结果，并生成汇总统计。好的运行框架设计与好的环境设计同样重要。
+
+\subsection{确定性环境与随机环境}
+\label{deterministic-vs.-stochastic-environments}
+
+\begin{itemize}
+  \item \textbf{确定性环境}会对相同动作序列产生相同观察序列。它们易于调试和复现，但可能无法反映真实世界变化。
+  \item \textbf{随机环境}引入随机性（程序化生成、网络延迟、用户模拟）。它们要求每个任务运行多次，以估计平均表现和置信区间。
+\end{itemize}
+
+\begin{questionbox}[多少次运行才够？]
+对于有 $N$ 个任务且奖励为二值的基准，平均成功率的标准误差是 $\sqrt{p(1-p)/N}$。当 $N=500$ 且 $p=0.4$ 时，95\% 置信区间约为 $\pm 4.3\%$。对于随机环境，还要乘以 $\sqrt{k}$，其中 $k$ 是每个任务的独立运行次数。随机基准的一种常见做法是每个任务运行 3--5 次。
+\end{questionbox}
+
+\subsection{保留测试环境}
+\label{held-out-test-environments}
+
+基准完整性要求在\emph{环境}层面执行严格的训练/测试划分，而不只是任务层面。已在 WebArena 任务上训练过的智能体，应在训练期间未使用过的一组保留任务上评估。理想情况下，保留集合应覆盖与训练集不同的网站、任务类型和难度等级。
+
+\subsection{跨环境泛化}
+\label{cross-environment-generalization}
+
+对智能体的终极测试，是它在一个环境中学到的技能能否迁移到另一个环境。跨环境评估协议衡量：
+
+\begin{itemize}
+  \item \textbf{零样本迁移}：在环境 A 上训练，在环境 B 上测试，不进行微调。
+  \item \textbf{少样本适应}：在评估前提供来自环境 B 的 $k$ 个演示。
+  \item \textbf{持续学习}：依次在环境 A、B、C 上训练；在完成 C 上训练后，衡量三个环境上的表现。
+\end{itemize}
+
+\subsection{人类基线收集}
+\label{human-baseline-collection}
+
+每个基准都应包含人类表现作为参考点。人类基线有三个作用：
+
+\begin{enumerate}
+  \item 它们建立任务难度的上界。
+  \item 它们揭示任务是否真的可解（一些基准任务后来被发现存在歧义或不可能完成）。
+  \item 它们为解释智能体分数提供校准点（``智能体达到人类表现的 40\%''）。
+\end{enumerate}
+
+人类基线应从具备领域专业知识的工作者那里收集（例如 SWE-bench 应由软件工程师完成，而不是众包工作者），并应包括任务耗时测量，以支持效率比较。
+
+\section{代码示例：最小自定义 LLM 智能体环境}
+\label{sec:code-example}
+
+\begin{examplebox}[用于 LLM 智能体训练的最小自定义环境]
+下面的 Python 类实现了一个文件编辑环境，其中智能体必须修改一个 Python 文件，使失败测试通过。它遵循为 LLM 智能体适配后的 Gymnasium API。
+\end{examplebox}
+
+\begin{lstlisting}[style=pythonstyle, caption={遵循 Gymnasium API 的最小 LLM 智能体环境。}]
+"""
+minimal_env.py  --  A minimal file-editing environment for LLM agents.
+
+The agent receives a Python file with a bug and a failing test.
+It must edit the file until the test passes.
+Reward: 1.0 if all tests pass, 0.0 otherwise.
+"""
+
+from __future__ import annotations
+import subprocess, shutil, tempfile, textwrap
+from pathlib import Path
+from dataclasses import dataclass, field
+from typing import Any
+
+# ---------------------------------------------------------------------------
+# Data structures
+# ---------------------------------------------------------------------------
+
+@dataclass
+class StepResult:
+    observation: str          # Text fed to the LLM
+    reward: float             # 0.0 or 1.0
+    terminated: bool          # Episode over (task solved or max steps)
+    truncated: bool           # Episode cut short (budget exceeded)
+    info: dict[str, Any] = field(default_factory=dict)
+
+# ---------------------------------------------------------------------------
+# Environment
+# ---------------------------------------------------------------------------
+
+class FileEditEnv:
+    """
+    A Gymnasium-style environment for LLM-based code repair.
+
+    Observation space : str  (file contents + test output)
+    Action space      : str  (one of: view, edit, run_tests, submit)
+    Reward            : 1.0 on passing all tests, 0.0 otherwise
+    """
+
+    MAX_STEPS = 20          # Hard episode limit
+    TIMEOUT   = 30          # Seconds per test run
+
+    def __init__(self, buggy_code: str, test_code: str,
+                 task_description: str):
+        self.buggy_code       = buggy_code
+        self.test_code        = test_code
+        self.task_description = task_description
+        self._workdir: Path | None = None
+        self._step_count = 0
+
+    # ------------------------------------------------------------------
+    # Core API
+    # ------------------------------------------------------------------
+
+    def reset(self, seed: int | None = None) -> tuple[str, dict]:
+        """Initialise a fresh episode; return (observation, info)."""
+        if self._workdir and self._workdir.exists():
+            shutil.rmtree(self._workdir)
+
+        self._workdir    = Path(tempfile.mkdtemp(prefix="fileenv_"))
+        self._step_count = 0
+
+        # Write initial files
+        (self._workdir / "solution.py").write_text(self.buggy_code)
+        (self._workdir / "test_solution.py").write_text(self.test_code)
+
+        obs = self._build_observation(
+            action_taken="[Episode start]",
+            test_output=self._run_tests()
+        )
+        return obs, {"step": 0}
+
+    def step(self, action: str) -> StepResult:
+        """Execute one agent action; return StepResult."""
+        self._step_count += 1
+        action = action.strip()
+
+        # --- Parse and dispatch action ---
+        if action.startswith("view"):
+            result_text = self._action_view()
+        elif action.startswith("edit"):
+            result_text = self._action_edit(action)
+        elif action.startswith("run_tests"):
+            result_text = self._run_tests()
+        elif action.startswith("submit"):
+            result_text = self._run_tests()
+        else:
+            result_text = (
+                f"Unknown action: {action!r}\n"
+                "Valid actions: view | edit <new_content> | "
+                "run_tests | submit"
+            )
+
+        test_output = self._run_tests()
+        passed      = "passed" in test_output and "failed" not in test_output
+        reward      = 1.0 if passed else 0.0
+        terminated  = passed or action.startswith("submit")
+        truncated   = self._step_count >= self.MAX_STEPS
+
+        obs = self._build_observation(action, test_output)
+        return StepResult(obs, reward, terminated, truncated,
+                          {"step": self._step_count,
+                           "passed": passed})
+
+    def render(self) -> str:
+        """Return a human-readable summary of the current state."""
+        if self._workdir is None:
+            return "[Environment not initialised]"
+        code = (self._workdir / "solution.py").read_text()
+        return f"=== solution.py ===\n{code}\n"
+
+    def close(self) -> None:
+        """Release resources."""
+        if self._workdir and self._workdir.exists():
+            shutil.rmtree(self._workdir)
+            self._workdir = None
+
+    # ------------------------------------------------------------------
+    # Private helpers
+    # ------------------------------------------------------------------
+
+    def _action_view(self) -> str:
+        code = (self._workdir / "solution.py").read_text()
+        return f"Current solution.py:\n```python\n{code}\n```"
+
+    def _action_edit(self, action: str) -> str:
+        # Expect: edit\n```python\n<code>\n```
+        try:
+            new_code = action.split("```python")[1].split("```")[0]
+            (self._workdir / "solution.py").write_text(new_code)
+            return "File updated successfully."
+        except IndexError:
+            return "Edit failed: wrap new code in ```python ... ```"
+
+    def _run_tests(self) -> str:
+        result = subprocess.run(
+            ["python", "-m", "pytest", "test_solution.py",
+             "-v", "--tb=short", "--no-header"],
+            cwd=self._workdir,
+            capture_output=True, text=True,
+            timeout=self.TIMEOUT
+        )
+        return result.stdout + result.stderr
+
+    def _build_observation(self, action_taken: str,
+                           test_output: str) -> str:
+        code = (self._workdir / "solution.py").read_text()
+        return textwrap.dedent(f"""
+            TASK: {self.task_description}
+            STEP: {self._step_count}/{self.MAX_STEPS}
+
+            --- Last action ---
+            {action_taken}
+
+            --- Current solution.py ---
+            {code}
+
+            --- Test output ---
+            {test_output}
+
+            --- Available actions ---
+            view                          # show current file
+            edit\n```python\n<code>\n```  # replace file contents
+            run_tests                     # run pytest
+            submit                        # finalise and end episode
+        """).strip()
+
+# ---------------------------------------------------------------------------
+# Example usage
+# ---------------------------------------------------------------------------
+
+if __name__ == "__main__":
+    BUGGY = "def add(a, b):\n    return a - b\n"   # bug: minus not plus
+    TESTS = (
+        "from solution import add\n"
+        "def test_add(): assert add(2, 3) == 5\n"
+    )
+
+    env = FileEditEnv(BUGGY, TESTS, "Fix the add() function.")
+    obs, _ = env.reset(seed=0)
+    print(obs)
+
+    # Simulate one correct edit
+    fix = "edit\n```python\ndef add(a, b):\n    return a + b\n```"
+    result = env.step(fix)
+    print(f"\nReward: {result.reward}  |  Terminated: {result.terminated}")
+    env.close()
+\end{lstlisting}
+
+\begin{keybox}[示例环境中的设计决策]
+\begin{itemize}
+  \item \textbf{纯文本接口}：观察和动作都是普通字符串，兼容任何 LLM。
+  \item \textbf{基于执行的奖励}：奖励来自运行真实测试套件，而不是来自 LLM judge。这使它防篡改且完全对齐。
+  \item \textbf{隔离子进程}：测试在带超时的独立进程中运行，防止无限循环导致训练循环崩溃。
+  \item \textbf{Gymnasium 兼容}：\texttt{reset}/\texttt{step}/ \texttt{render}/\texttt{close} 遵循标准 API，支持直接用于 RL 训练框架。
+\end{itemize}
+\end{keybox}
+
+\section{主要智能体式环境对比}
+\label{sec:env-comparison}
+
+表~\ref{tab:env-comparison} 总结了本节讨论的主要智能体式环境的关键属性。
+
+\begin{table}[ht!]
+\centering
+\caption{面向 LLM 智能体的主要智能体式环境对比。``SoTA'' 指写作时已发表的最佳 LLM 智能体结果。可用时列出人类表现。}
+\label{tab:env-comparison}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lp{2.1cm}p{2.1cm}p{2.1cm}p{2.1cm}p{2.1cm}p{2.1cm}@{}}
+\toprule
+\textbf{环境} & \textbf{观察类型} & \textbf{动作空间} & \textbf{领域} & \textbf{\# 任务} & \textbf{人类} & \textbf{SoTA LLM} \\
+\midrule
+WebArena & 文本 + DOM & Browser API & Web 导航 & 812 & 78\% & $\sim$45\% \\
+VisualWebArena & 屏幕截图 + DOM & Browser API & 视觉 Web & 910 & 88\% & $\sim$35\% \\
+Mind2Web & 屏幕截图 + DOM & Browser API & 真实网站 & 2,000 & --- & $\sim$30\% \\
+OSWorld & 屏幕截图 & 鼠标 + 键盘 & 桌面 OS & 369 & 72\% & $\sim$18\% \\
+WindowsAgentArena & 屏幕截图 & 鼠标 + 键盘 & Windows 应用 & 154 & 75\% & $\sim$20\% \\
+SWE-bench Verified & 文本（repo） & Shell + 编辑器 & 代码修复 & 500 & 100\% & $\sim$50\% \\
+GAIA (Level 1) & 文本 + 文件 & 工具调用 & 通用 QA & 165 & 92\% & $\sim$55\% \\
+GAIA (Level 3) & 文本 + 文件 & 工具调用 & 困难 QA & 42 & 92\% & $\sim$10\% \\
+NetHack (NLE) & 文本 + glyph & 离散动作 & Roguelike 游戏 & --- & $>$10k 分 & $\sim$5k 分 \\
+Voyager (Minecraft) & 文本 + 代码 & 代码执行 & 开放世界游戏 & 课程 & --- & 15+ 科技树 \\
+MLAgentBench & 文本 + 代码 & Shell + 编辑器 & ML 工程 & 13 & --- & $\sim$40\% \\
+\bottomrule
+\end{tabular}
+}
+\end{table}
+
+\begin{intuitionbox}[如何阅读对比表]
+人类表现与 SoTA LLM 表现之间的差距，在\emph{计算机使用}任务中最大（OSWorld：72\% vs.~18\%），在\emph{代码修复}中最小（SWE-bench：100\% vs.~50\%）。这种模式反映了动作空间的成熟度：LLM 已经在海量代码上训练过，但基于屏幕截图的交互数据相对很少。随着计算机使用训练数据积累，这一差距预计会缩小。
+\end{intuitionbox}
+
+\section{小结}
+\label{sec:env-summary}
+
+智能体式环境是训练和评估 LLM 智能体的基础。本章的关键要点如下：
+
+\begin{enumerate}
+  \item \textbf{环境不是可选项。}安全探索、可复现评估和课程学习都需要结构化环境。没有环境，就无法弥合聊天机器人评估与智能体评估之间的差距。
+  \item \textbf{谨慎设计全部四个轴。}观察空间、动作空间、奖励信号和回合结构各自都有失效模式，可能使整个基准失效。
+  \item \textbf{生态丰富但碎片化。}代码沙箱、Web 环境、计算机使用环境、SWE 环境、科学环境、游戏和多智能体场域分别测试不同能力。没有单一环境是充分的。
+  \item \textbf{标准化很重要。}OpenEnv~\cite{huggingface2025openenv} 提供带 Docker 隔离的 Gymnasium 风格 API，并以 Hugging Face Spaces 作为注册表---降低了构建新环境以及跨环境比较智能体的成本。
+  \item \textbf{人类差距真实存在，并且正在缩小。}当前 LLM 智能体在多数基准上达到人类表现的 20--50\%。进展最快的是训练数据充足的领域（代码），最慢的是需要细粒度感知的领域（GUI 控制）。
+\end{enumerate}
+
+\begin{questionbox}[智能体式环境中的开放研究问题]
+\begin{itemize}
+  \item 对于正确性具有主观性或依赖上下文的任务，应该如何设计奖励函数？
+  \item 单一智能体架构能否在不进行任务特定微调的情况下，泛化到基于文本和多模态的环境？
+  \item 用于训练的环境保真度应达到什么水平？在简化仿真器上训练能否迁移到真实部署？
+  \item 随着 LLM 在越来越大的 Web 语料上训练，而这些语料可能包含基准解答，我们如何防止基准污染？
+\end{itemize}
+\end{questionbox}

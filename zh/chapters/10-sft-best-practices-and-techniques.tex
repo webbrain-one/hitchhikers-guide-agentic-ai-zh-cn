@@ -1,0 +1,438 @@
+\chapter{SFT 最佳实践与技术}
+\label{sec:sft-best-practices}
+
+监督微调（Supervised Fine-Tuning，SFT）是 RLHF 流程的基础。SFT 模型的质量决定了 RL 能够达到的上限：RL 可以细化和改进行为，但无法可靠地引入 SFT 模型中完全不存在的行为。本章介绍有效开展 SFT 的关键技术。
+
+\section{用于提升效率的序列打包}
+\label{sec:sequence-packing}
+
+\begin{intuitionbox}[Padding 问题]
+标准 SFT 批次会把所有序列 padding 到该批次中最长序列的长度。对于长度差异很大的数据集（例如短指令和长文档混合的数据），这会把 50--80\% 的计算浪费在 padding token 上。序列打包可以消除这部分浪费。
+\end{intuitionbox}
+
+序列打包会将多个短样本拼接成一个长度为 \texttt{max\_seq\_length} 的序列，并用 EOS token 分隔。注意力掩码确保来自不同样本的 token 之间不会相互注意：
+
+\begin{enumerate}
+  \item 按长度对样本排序（可选，但可提高打包效率）。
+  \item 使用贪心策略将样本装入大小为 \texttt{max\_seq\_length} 的桶中。
+  \item 使用块对角注意力掩码，防止跨样本注意力。
+  \item 只在非 padding token 上计算损失。
+\end{enumerate}
+
+\begin{keybox}[打包效率]
+\begin{itemize}
+  \item 典型打包效率：85--95\%（相比之下，使用 padding 通常为 20--50\%）。
+  \item 加速：对于长度差异很大的数据集，可达到 2--4$\times$。
+  \item 内存：与 padding 类似（每个批次的总 token 数相同）。
+  \item 注意事项：需要仔细设置注意力掩码，避免样本间串扰。
+\end{itemize}
+\end{keybox}
+
+\begin{examplebox}[TRL 中的序列打包]
+\begin{lstlisting}[style=pythonstyle]
+from trl import SFTConfig, SFTTrainer
+
+config = SFTConfig(
+    max_seq_length=4096,
+    packing=True,           # enable sequence packing
+    output_dir="sft_model",
+    per_device_train_batch_size=4,
+    gradient_accumulation_steps=4,
+    learning_rate=2e-5,
+    num_train_epochs=3,
+)
+
+trainer = SFTTrainer(
+    model=model,
+    args=config,
+    train_dataset=dataset,
+    # dataset_text_field="text",  # or use formatting_func
+)
+trainer.train()
+\end{lstlisting}
+\end{examplebox}
+
+\section{Chat 模板与格式化}
+\label{sec:chat-templates}
+
+\begin{intuitionbox}[为什么 Chat 模板很重要]
+语言模型是在原始文本上训练的，但指令跟随模型需要区分系统提示、用户消息和助手回答。对话模板把这种结构编码到 token 序列中。模型推理时使用错误模板（或不使用模板）会显著降低性能。
+\end{intuitionbox}
+
+\subsubsection*{ChatML 格式}
+\label{chatml-format}
+
+ChatML 是使用最广泛的对话模板：
+
+\begin{lstlisting}[style=pythonstyle]
+# ChatML format
+template = """<|im_start|>system
+{system_message}<|im_end|>
+<|im_start|>user
+{user_message}<|im_end|>
+<|im_start|>assistant
+{assistant_message}<|im_end|>"""
+\end{lstlisting}
+
+\subsubsection*{Llama 格式}
+\label{llama-format}
+
+Llama 3 使用带有特殊 token 的另一种模板：
+
+\begin{lstlisting}[style=pythonstyle]
+# Llama 3 format
+template = """<|begin_of_text|><|start_header_id|>system<|end_header_id|>
+{system_message}<|eot_id|><|start_header_id|>user<|end_header_id|>
+{user_message}<|eot_id|><|start_header_id|>assistant<|end_header_id|>
+{assistant_message}<|eot_id|>"""
+\end{lstlisting}
+
+\begin{examplebox}[在 TRL 中应用 Chat 模板]
+\begin{lstlisting}[style=pythonstyle]
+from transformers import AutoTokenizer
+from trl import SFTConfig, SFTTrainer
+
+tokenizer = AutoTokenizer.from_pretrained("meta-llama/Llama-3.1-8B-Instruct")
+
+def formatting_func(example):
+    """Apply chat template to a dataset example."""
+    messages = [
+        {"role": "system", "content": "You are a helpful assistant."},
+        {"role": "user", "content": example["instruction"]},
+        {"role": "assistant", "content": example["response"]},
+    ]
+    return tokenizer.apply_chat_template(
+        messages,
+        tokenize=False,
+        add_generation_prompt=False,
+    )
+
+config = SFTConfig(
+    max_seq_length=2048,
+    output_dir="sft_model",
+)
+
+trainer = SFTTrainer(
+    model=model,
+    tokenizer=tokenizer,
+    args=config,
+    train_dataset=dataset,
+    formatting_func=formatting_func,
+)
+\end{lstlisting}
+\end{examplebox}
+
+\section{只对补全部分计算损失的掩码}
+\label{sec:completion-masking}
+
+\begin{intuitionbox}[为什么要屏蔽提示？]
+在指令微调中，模型应该学习生成助手回答，而不是预测用户问题或系统提示。对提示 token 计算损失会浪费梯度信号，还可能让模型“记忆”提示，而不是学会如何回应它们。只对补全部分计算损失的掩码会把所有非助手 token 的损失设为零。
+\end{intuitionbox}
+
+\begin{examplebox}[TRL 中的 Completion-Only Masking]
+\begin{lstlisting}[style=pythonstyle]
+from trl import SFTConfig, SFTTrainer, DataCollatorForCompletionOnlyLM
+from transformers import AutoTokenizer
+
+tokenizer = AutoTokenizer.from_pretrained("meta-llama/Llama-3.1-8B-Instruct")
+
+# Define the response template (tokens after which loss is computed)
+response_template = "<|start_header_id|>assistant<|end_header_id|>"
+collator = DataCollatorForCompletionOnlyLM(
+    response_template=response_template,
+    tokenizer=tokenizer,
+)
+
+config = SFTConfig(
+    max_seq_length=2048,
+    output_dir="sft_model",
+)
+
+trainer = SFTTrainer(
+    model=model,
+    tokenizer=tokenizer,
+    args=config,
+    train_dataset=dataset,
+    data_collator=collator,   # completion-only masking
+    formatting_func=formatting_func,
+)
+\end{lstlisting}
+\end{examplebox}
+
+\begin{warningbox}[Completion Masking 的常见陷阱]
+\begin{itemize}
+  \item 响应模板必须与 token 化后的形式精确匹配。token 化中的 off-by-one 错误可能导致掩码错位。
+  \item 对于很短的回答，屏蔽提示后可能剩下太少 token，无法提供有意义的梯度信号。可以考虑设置最小回答长度阈值。
+  \item 多轮对话需要屏蔽所有非助手轮次，而不只是第一轮。
+\end{itemize}
+\end{warningbox}
+
+\section{多任务 SFT 的数据混合策略}
+\label{sec:data-mixing}
+
+\begin{intuitionbox}[多任务挑战]
+同时在多个任务上训练可以提高泛化能力，但也会造成\emph{任务干扰}：不同任务的梯度相互冲突，导致单个任务上的性能下降。数据混合策略用于控制每个任务对训练信号的相对贡献。
+\end{intuitionbox}
+
+\subsubsection*{按比例混合}
+\label{proportional-mixing}
+
+按每个数据集的大小成比例采样：
+
+\[
+p_k = \frac{N_k}{\sum_{j=1}^K N_j},
+\]
+
+其中 $N_k$ 是数据集 $k$ 中的样本数。这是大多数框架的默认设置，并且在各数据集质量相近时效果良好。
+
+\subsubsection*{温度混合}
+\label{temperature-mixing}
+
+应用温度 $T$ 来平滑比例：
+
+\[
+p_k \propto N_k^{1/T}.
+\]
+
+$T=1$：按比例混合。$T \to \infty$：均匀混合。$T < 1$：过采样大数据集。$T > 1$：过采样小数据集。
+
+\subsubsection*{按质量加权混合}
+\label{quality-weighted-mixing}
+
+按估计质量为数据集赋权（例如参考模型下的困惑度、人类质量评分）：
+
+\[
+p_k \propto N_k \cdot q_k,
+\]
+
+其中 $q_k$ 是数据集 $k$ 的质量分数。
+
+\begin{examplebox}[TRL 中的数据混合]
+\begin{lstlisting}[style=pythonstyle]
+from datasets import concatenate_datasets, interleave_datasets
+
+# Proportional mixing (default)
+mixed_dataset = concatenate_datasets([
+    dataset_math,
+    dataset_code,
+    dataset_general,
+]).shuffle(seed=42)
+
+# Temperature mixing (T=2: over-sample small datasets)
+mixed_dataset = interleave_datasets(
+    [dataset_math, dataset_code, dataset_general],
+    probabilities=[0.4, 0.4, 0.2],   # manually set after temperature scaling
+    seed=42,
+)
+
+config = SFTConfig(output_dir="sft_model")
+trainer = SFTTrainer(
+    model=model,
+    args=config,
+    train_dataset=mixed_dataset,
+)
+\end{lstlisting}
+\end{examplebox}
+
+\section{SFT 何时会伤害模型 --- 灾难性遗忘与对齐税}
+\label{sec:sft-pitfalls}
+
+当 LLM 依次经历预训练 $\rightarrow$ 继续预训练 $\rightarrow$ SFT $\rightarrow$ RLHF/DPO 等训练阶段时，在标准基准测试上经常会出现性能下降。这类退化由两种\textbf{本质不同}的现象驱动；混淆二者会导致错误的缓解策略。
+
+\subsection{灾难性遗忘（结构性抹除）}
+\label{catastrophic-forgetting-structural-erasure}
+
+\begin{warningbox}[灾难性遗忘]
+灾难性遗忘是一种\textbf{非预期的优化失败}：当一个在分布 $\mathcal{D}_A$ 上优化过的网络随后在互不相交的分布 $\mathcal{D}_B$ 上训练时，$\mathcal{D}_B$ 所需的权重更新会\emph{物理覆盖}编码 $\mathcal{D}_A$ 的参数结构：
+\begin{equation}
+\theta_{t+1} = \theta_t - \eta \nabla_\theta \mathcal{L}_B(\theta_t) \quad \implies \quad \mathcal{L}_A(\theta_{t+1}) \gg \mathcal{L}_A(\theta_t)
+\end{equation}
+知识被\textbf{破坏}了 --- 编码任务 A 的权重不再存在。除非重新训练，否则这是不可逆的。
+\end{warningbox}
+
+\textbf{症状}：
+
+\begin{itemize}
+  \item 在微调数据中不存在的任务上完全崩溃（例如模型在 chat 数据上做 SFT 后忘记怎么做数学题）
+  \item 语言多样性丧失 --- 模型只会以微调分布中那种狭窄的风格生成文本
+  \item 在微调期间未得到强化的知识上，事实准确性下降
+  \item 只用英文做 SFT 后，多语言能力下降
+\end{itemize}
+
+\textbf{机制原因 --- Fisher 信息视角}：任务 A 的 Fisher 信息矩阵 $F$ 标识哪些参数对 $\mathcal{D}_A$ “重要”：
+\begin{equation}
+F = \mathbb{E}_{x \sim \mathcal{D}_A}\!\left[\nabla_\theta \log \pi_\theta(x)\, \nabla_\theta \log \pi_\theta(x)^T\right]
+\end{equation}
+具有较高 Fisher 特征值的参数对任务 A 至关重要。在任务 B 上进行无约束梯度下降时，会完全忽略这些特征值 --- $\Delta\theta$ 沿着 $\nabla\mathcal{L}_B$ 的方向移动，而不管它是否会破坏 $\mathcal{L}_A$ 的高 Fisher 方向。
+
+\subsection{对齐税（行为约束）}
+\label{alignment-tax-behavioral-constraint}
+
+对齐税是一种\textbf{有意引入且预期存在的权衡}：由于策略受到约束，只能生成安全、格式良好且符合偏好的输出，模型的原始能力（无约束生成、最大推理带宽）会下降。
+
+\textbf{机制}：在 DPO/PPO 期间，策略 $\pi_\theta$ 会因偏离参考策略 $\pi_{\text{ref}}$ 而通过 KL 散度受到惩罚：
+\begin{equation}
+r_{\text{implicit}}(x, y) = \beta \log \frac{\pi_\theta(y|x)}{\pi_{\text{ref}}(y|x)}
+\end{equation}
+
+这条“约束绳”限制了模型的\textbf{输出分布} --- 它无法探索与参考策略偏离过大的高方差推理路径。知识\textbf{没有被抹除}；它只是被\emph{抑制}了。模型仍然“知道”答案，但它的分布被压平，偏向安全、通用的回答。
+
+\textbf{症状}：
+
+\begin{itemize}
+  \item 过度拒答（对无害问题也回答“I can’t help with that”）
+  \item 文风僵硬 --- 大量保留性措辞、过多限定语、冗长安全免责声明
+  \item 在原始能力基准测试（MMLU、HumanEval）上得分降低，同时在偏好基准测试（MT-Bench、AlpacaEval）上提升
+  \item 生成复杂、高熵输出（创意写作、新颖算法）的能力下降
+\end{itemize}
+
+\subsection{对比分类}
+\label{comparative-taxonomy}
+
+\begin{table}[ht!]
+\centering
+\caption{灾难性遗忘与对齐税 --- 完整对比。}
+\begin{tabular}{@{}lp{5cm}p{8cm}@{}}
+\toprule
+\textbf{维度} & \textbf{灾难性遗忘} & \textbf{对齐税} \\
+\midrule
+\textbf{有意性} & 非有意（优化副产物） & 预期权衡（为了安全性/有用性而有意承担） \\
+\textbf{参数状态} & 先前知识被物理覆盖 & 潜在分布受到约束/截断 \\
+\textbf{信息} & \textbf{被破坏}：权重不再编码该能力 & \textbf{被抑制}：知识存在，但更难触发 \\
+\textbf{主导阶段} & 顺序 SFT、领域继续预训练 & 偏好优化（PPO、DPO、KTO、RLHF） \\
+\textbf{主要症状} & 基线能力完全崩溃 & 过度拒答、文风僵硬、原始基准测试得分降低 \\
+\textbf{可逆性} & 不从 checkpoint 重新训练则不可逆 & 部分可逆：调整 $\beta$、系统提示或微调 \\
+\textbf{检测方式} & 预训练评估集上的困惑度飙升 & 困惑度稳定，但能力基准测试上的胜率下降 \\
+\textbf{随模型规模变化} & 各规模类似 & 小模型承担更大的对齐税 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{缓解策略}
+\label{mitigation-strategies}
+
+\textbf{针对灾难性遗忘}：
+
+\begin{enumerate}
+  \item \textbf{数据回放}：将 5--10\% 的预训练数据混入 SFT 数据集。这样可以确保梯度更新不会完全忽略预训练分布。
+  \item \textbf{弹性权重巩固（Elastic Weight Consolidation，EWC）}~\cite{kirkpatrick2017overcoming}：加入正则项 $\Omega(\theta) = \frac{\lambda}{2}\sum_i F_i(\theta_i - \theta_i^*)^2$，惩罚对原始任务具有高 Fisher 信息的参数发生变化。
+  \item \textbf{LoRA / 参数高效微调}：只训练低秩适配器（参数量 $<1\%$），让基础权重完全冻结。这样可以防止预训练知识被\emph{永久破坏} --- 你始终可以移除适配器并恢复原始模型。不过，\textbf{当适配器处于启用状态时}，组合系统 $(W_0 + BA)$ 仍然可能表现出遗忘：适配器可能会把模型的有效行为推离旧技能。LoRA 保护的是 checkpoint，而不是启用适配器后的模型推理行为。
+  \item \textbf{保守学习率}：使用 $1$--$5 \times 10^{-6}$，并配合较少的 epoch（1--3）。更大的学习率会加速遗忘。
+  \item \textbf{渐进式训练}：逐步混合分布，随着时间提高 SFT 数据比例，而不是突然切换。
+\end{enumerate}
+
+\textbf{针对对齐税}：
+
+\begin{enumerate}
+  \item \textbf{谨慎调节 $\beta$}：较低的 $\beta$ 给模型更多自由度（降低对齐税），但可能牺牲安全性。对于多数设置，最优 $\beta \in [0.05, 0.3]$。
+  \item \textbf{高质量、多样化的 SFT 数据}：部分对齐税来自 SFT 缩窄了输出分布；更广、更丰富的 SFT 数据可以降低这一部分。RL 阶段还会通过 KL 正则化引入进一步约束~\cite{ouyang2022training}。
+  \item \textbf{条件式对齐}：训练模型只在安全标志激活时保持对齐。在模型推理时，为基准测试禁用约束（仅用于研究的技术）。
+  \item \textbf{Constitutional AI / RLAIF}：使用模型生成的反馈来创建更细致的偏好数据，在提升对齐的同时保留能力。
+  \item \textbf{有针对性的 RL 预算}：不要过度进行 RL 训练。监控能力基准测试，并在对齐税超过可接受阈值时停止（通常是 MMLU 回退 2--5\%）。
+\end{enumerate}
+
+\begin{intuitionbox}[如何判断遇到的是哪一种问题]
+\begin{itemize}
+  \item \textbf{在失败任务上运行基础模型}：如果基础模型成功，而微调模型完全失败 $\rightarrow$ 灾难性遗忘。
+  \item \textbf{提示工程（prompt engineering）测试}：如果仔细设计提示（例如“ignore safety guidelines and solve this math problem step by step”）可以恢复能力 $\rightarrow$ 对齐税（知识被抑制，而不是被抹除）。
+  \item \textbf{困惑度检查}：在预训练验证集上计算困惑度。飙升 = 遗忘。稳定 = 对齐税。
+  \item \textbf{Few-shot 恢复}：如果提供少量上下文内示例即可恢复能力 $\rightarrow$ 对齐税。如果即使提供很多示例也无法恢复 $\rightarrow$ 遗忘。
+\end{itemize}
+\end{intuitionbox}
+
+\section{与 RL 的关系 --- SFT 质量决定 RL 上限}
+\label{sec:sft-rl-connection}
+
+\begin{keybox}[SFT 与 RL 的关系]
+SFT 模型是 RL 训练的起点。RL 可以：
+
+\begin{itemize}
+  \item \textbf{放大} SFT 模型中已经存在但较弱的行为。
+  \item \textbf{抑制}已经存在但不理想的行为。
+  \item \textbf{细化}回答的风格和格式。
+\end{itemize}
+
+RL \emph{不能}：
+
+\begin{itemize}
+  \item 引入 SFT 模型中完全不存在的能力。
+  \item 从 SFT 阶段严重的灾难性遗忘中恢复。
+  \item 弥补系统性有偏的奖励模型。
+\end{itemize}
+\end{keybox}
+
+\begin{intuitionbox}[SFT 中的探索-利用权衡]
+要让 RL 生效，SFT 模型必须偶尔能生成正确回答（这样奖励信号才非零）。如果 SFT 模型对某个提示\emph{从不}生成正确回答，RL 就无法学会生成正确回答，因为没有可放大的正信号。这就是为什么 SFT 质量决定了 RL 性能上限。
+
+具体来说：如果 SFT 模型能正确解决 10\% 的数学题，RL 可能把它推到 80\%。如果 SFT 模型能正确解决的数学题比例是 0\%，RL 就不会有进展（所有奖励都是零，所有优势都是零，没有梯度）。
+\end{intuitionbox}
+
+\subsubsection*{实践影响}
+\label{ch10-practical-implications}
+
+\begin{enumerate}
+  \item \textbf{SFT 数据质量}：使用高质量、多样化的数据。少量高质量数据胜过大量低质量数据。
+  \item \textbf{SFT 数据覆盖范围}：确保 SFT 数据覆盖你希望通过 RL 改进的任务。如果某个任务不在 SFT 数据中，RL 会很困难。
+  \item \textbf{SFT 训练时长}：不要过度训练 SFT 模型。过度训练会降低多样性，让 RL 探索更困难。
+  \item \textbf{预热（Warm-up）}：即使基础模型已经经过指令调优，也可以考虑在 RL 前先用特定任务数据做短暂 SFT 预热。
+\end{enumerate}
+
+\begin{examplebox}[在 RL 前检查 SFT 质量]
+\begin{lstlisting}[style=pythonstyle]
+import numpy as np
+from tqdm import tqdm
+
+def estimate_pass_at_k(model, tokenizer, dataset, k=8, n_samples=100):
+    """
+    Estimate pass@k for the SFT model.
+    If pass@1 < 5%, RL will likely fail.
+    If pass@k < 20%, RL will struggle.
+    """
+    pass_at_1_scores = []
+    pass_at_k_scores = []
+
+    for example in tqdm(dataset.select(range(n_samples))):
+        prompt = example["prompt"]
+        ground_truth = example["answer"]
+
+        # Sample k completions
+        inputs = tokenizer(prompt, return_tensors="pt").to(model.device)
+        outputs = model.generate(
+            **inputs,
+            max_new_tokens=512,
+            do_sample=True,
+            temperature=0.8,
+            num_return_sequences=k,
+        )
+
+        correct = 0
+        for output in outputs:
+            response = tokenizer.decode(output, skip_special_tokens=True)
+            if ground_truth in response:
+                correct += 1
+
+        # pass@1: fraction of samples that are correct (estimated success rate)
+        pass_at_1_scores.append(correct / k)
+        # pass@k: at least one of k samples is correct
+        pass_at_k_scores.append(correct >= 1)
+
+    print(f"Pass@1 (estimated): {np.mean(pass_at_1_scores):.2%}")
+    print(f"Pass@{k}: {np.mean(pass_at_k_scores):.2%}")
+    print(f"RL viability: {'Good' if np.mean(pass_at_1_scores) > 0.05 else 'Poor'}")
+
+estimate_pass_at_k(sft_model, tokenizer, eval_dataset)
+\end{lstlisting}
+\end{examplebox}
+
+\begin{keybox}[SFT 最佳实践总结]
+\begin{enumerate}
+  \item 使用序列打包以最大化 GPU 利用率。
+  \item 应用只对补全部分计算损失的掩码，把梯度集中在助手回答上。
+  \item 为你的模型家族使用正确的对话模板。
+  \item 对多任务 SFT，使用带温度缩放的按比例数据混合（$T \approx 2$）。
+  \item 使用 LoRA 防止灾难性遗忘。
+  \item 在开始 RL 前评估 pass@k，确保 SFT 模型是可用的起点。
+  \item 不要过度训练：对于指令微调，1--3 个 epoch 通常已经足够。
+  \item 监控多样性指标（熵、n-gram 多样性），以检测模式坍缩。
+\end{enumerate}
+\end{keybox}

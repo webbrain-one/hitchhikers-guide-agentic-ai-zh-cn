@@ -1,0 +1,464 @@
+\chapter{偏好优化变体}
+\label{ch:po-variants}
+
+本章介绍一组方法，它们通过不同的目标函数、数据假设或架构上的权衡来扩展或替代 DPO。每种方法都针对标准离线 DPO 的一个具体局限：分布偏移（Online DPO）、对成对数据的需求（KTO）、对噪声标签过拟合（IPO）、参考模型的内存成本（ORPO），或训练复杂度（Best-of-N）。
+
+\section{Online DPO}
+\label{sec:online-dpo}
+
+\subsection{动机}
+\label{ch08-motivation}
+
+标准 DPO 的主要局限在于：偏好数据是由一个\emph{不同的}模型生成的（通常是更旧的 checkpoint，甚至是不同模型家族）。随着训练推进，策略生成的文本会越来越不像训练偏好对中的文本 $\rightarrow$ 损失函数实际上在一个不相关的分布上优化。
+
+\textbf{Online DPO 的方案}~\cite{guo2024direct}: 在每一步都从\emph{当前}策略生成新的偏好对，用奖励模型判断它们，然后应用 DPO 损失。
+
+\subsection{算法}
+\label{ch08-algorithm}
+
+\begin{enumerate}
+  \item 从当前 $\pi_\theta$ 为每个 prompt 生成 $K$ 个响应
+  \item 用奖励模型 $r_\phi$ 为所有响应打分
+  \item 构造成对数据：最高分 = chosen，最低分 = rejected
+  \item 在这些新鲜成对数据上应用 DPO 损失
+  \item 重复上述流程（每一步都重新生成）
+\end{enumerate}
+
+\begin{intuitionbox}[Online DPO = 兼得两者优势]
+\begin{itemize}
+  \item 来自 DPO：简单的监督损失，不需要价值函数，不需要 GAE，优化稳定
+  \item 来自 PPO：同策略数据，可以在固定数据集之外自我改进，没有分布偏移
+  \item 与 GRPO 的关键差异：使用 DPO 损失（基于成对样本），而不是 PPO 损失（基于单样本优势）
+\end{itemize}
+
+\textbf{权衡}: 需要奖励模型（DPO 不需要），但不需要价值头（PPO 需要）。复杂度处在中间地带。
+\end{intuitionbox}
+
+
+\subsection{TRL 实现}
+\label{ch08-trl-implementation}
+
+下面是一个使用 HuggingFace TRL 的最小可运行示例。
+
+\begin{lstlisting}[style=pythonstyle]
+from trl import OnlineDPOConfig, OnlineDPOTrainer
+from transformers import AutoModelForCausalLM, AutoModelForSequenceClassification
+
+model = AutoModelForCausalLM.from_pretrained("meta-llama/Llama-3.1-8B-Instruct",
+    torch_dtype=torch.bfloat16)
+reward_model = AutoModelForSequenceClassification.from_pretrained(
+    "RLHFlow/ArmoRM-Llama3-8B-v0.1", torch_dtype=torch.bfloat16)
+
+online_dpo_config = OnlineDPOConfig(
+    output_dir="./online_dpo_output",
+    learning_rate=5e-7,
+    beta=0.1,                    # DPO beta (same meaning as standard DPO)
+    num_generations=4,           # K responses per prompt
+    per_device_train_batch_size=4,
+    gradient_accumulation_steps=4,
+    max_new_tokens=512,
+    temperature=0.7,
+    bf16=True,
+    num_train_epochs=1,
+    logging_steps=10,
+)
+
+trainer = OnlineDPOTrainer(
+    model=model,
+    reward_model=reward_model,
+    args=online_dpo_config,
+    train_dataset=prompt_dataset,
+    tokenizer=tokenizer,
+)
+trainer.train()
+\end{lstlisting}
+
+\subsection{Online DPO vs Offline DPO vs PPO}
+\label{online-dpo-vs-offline-dpo-vs-ppo}
+
+\begin{table}[ht!]
+\centering
+\footnotesize
+\begin{tabularx}{\textwidth}{@{}l>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}Xl>{\raggedright\arraybackslash}X@{}}
+\toprule
+ & \textbf{数据} & \textbf{模型} & \textbf{损失} & \textbf{最适合} \\
+\midrule
+Offline DPO & 静态偏好对 & 2（策略、参考） & DPO & 快速对齐，算力有限 \\
+Online DPO & 来自 $\pi_\theta$ 的新鲜数据 & 3（策略、参考、奖励模型） & DPO & DPO 进入平台期，需要探索 \\
+PPO & 来自 $\pi_\theta$ 的新鲜数据 & 4（策略、参考、奖励模型、价值头） & PPO clip & 最高质量，复杂推理 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\section{KTO --- Kahneman-Tversky 优化}
+\label{sec:kto}
+
+\subsection{动机}
+\label{motivation-1}
+
+DPO 需要\emph{成对}偏好：对同一个 prompt，你需要同时有一个好响应和一个坏响应。在实践中，大多数反馈是\emph{非成对}的：用户会对单个响应点赞或点踩，但没有匹配的对照响应。
+
+\textbf{KTO 的洞见}~\cite{ethayarajh2024kto}: 使用前景理论（来自行为经济学）。人类对损失的感受强于收益。一次“点踩”应当产生比一次“点赞”更强的梯度。
+
+\subsection{损失函数}
+\label{loss-function}
+
+\begin{equation}
+\boxed{\mathcal{L}_\text{KTO} = \mathbb{E}_{y_w}\left[\lambda_w (1 - v(x, y_w))\right] + \mathbb{E}_{y_l}\left[\lambda_l \cdot v(x, y_l)\right]}
+\end{equation}
+其中 $v(x,y) = \sigma\left(\beta \log\frac{\pi_\theta(y|x)}{\pi_\text{ref}(y|x)} - z_\text{ref}\right)$，$z_\text{ref}$ 是期望 KL 散度（一个滚动基线）。
+
+\begin{intuitionbox}[通过前景理论理解 KTO]
+\textbf{理想响应}（$y_w$）: 模型通过提高这些响应的概率获得“效用”。但收益会递减 --- 一旦它的概率已经相当高，就不要继续强推。
+
+\textbf{不理想响应}（$y_l$）: 损失厌恶意味着，生成坏文本所受的惩罚权重要高于生成好文本所获的奖励。默认值：$\lambda_l = 1.0$、$\lambda_w = 1.0$，但你可以设置 $\lambda_l > \lambda_w$。
+
+\textbf{关键优势}: 每个训练样本都是独立的！不需要寻找匹配的偏好对。可以直接使用点赞/点踩数据。
+\end{intuitionbox}
+
+\begin{examplebox}[KTO 数据格式]
+不同于 DPO 需要：\verb|{"prompt": ..., "chosen": ..., "rejected": ...}|
+
+KTO 只需要：\verb|{"prompt": ..., "completion": ..., "label": true/false}|
+
+这意味着你可以使用：
+
+\begin{itemize}
+  \item 生产流量中的点赞/点踩
+  \item 论坛中的赞成票/反对票
+  \item 二值化后的人类评分（4--5 星 = 好，1--2 星 = 坏）
+  \item 任何逐响应的质量信号
+\end{itemize}
+\end{examplebox}
+
+\subsection{TRL 实现}
+\label{trl-implementation-1}
+
+下面是一个使用 HuggingFace TRL 的最小可运行示例。
+
+\begin{lstlisting}[style=pythonstyle]
+from trl import KTOConfig, KTOTrainer
+
+# Dataset format: {"prompt": str, "completion": str, "label": bool}
+# label=True for desirable, label=False for undesirable
+kto_dataset = [
+    {"prompt": "What's 2+2?", "completion": "The answer is 4.", "label": True},
+    {"prompt": "What's 2+2?", "completion": "It might be 5.", "label": False},
+]
+
+kto_config = KTOConfig(
+    output_dir="./kto_output",
+    beta=0.1,
+    desirable_weight=1.0,        # Weight for good examples
+    undesirable_weight=1.0,      # Weight for bad examples (increase for loss aversion)
+    learning_rate=5e-7,
+    max_length=2048,
+    per_device_train_batch_size=4,
+    gradient_accumulation_steps=4,
+    num_train_epochs=1,
+    bf16=True,
+)
+
+trainer = KTOTrainer(
+    model=model,
+    ref_model=ref_model,  # Or None with LoRA
+    args=kto_config,
+    train_dataset=kto_dataset,
+    tokenizer=tokenizer,
+)
+trainer.train()
+\end{lstlisting}
+
+\subsection{何时选择 KTO}
+\label{when-to-choose-kto}
+
+\begin{itemize}
+  \item 你有二元反馈，但\emph{没有}匹配的偏好对
+  \item 有大规模生产点赞/点踩数据
+  \item 某一类占主导（例如 90\% 好、10\% 坏）--- KTO 更擅长处理类别不平衡
+  \item 使用噪声标签快速迭代（相比 DPO，对噪声更稳健）
+\end{itemize}
+
+\section{IPO --- 恒等偏好优化}
+\label{ipo-identity-preference-optimization}
+
+\subsection{动机}
+\label{motivation-2}
+
+DPO 存在一个退化解：它可以通过让 chosen 与 rejected 之间的 margin 变得\emph{无限大}来实现零损失。在实践中，这意味着 DPO 会过拟合 --- 把 chosen 的概率推到 1，把 rejected 的概率推到 0，从而记住训练数据。
+
+\textbf{IPO 的修正}~\cite{azar2024general}: 不使用会饱和的 log-sigmoid，而是使用一个以\emph{特定} margin 为目标的平方损失。损失在有限间隔处最小，而不是在无穷大处最小。
+
+\subsection{损失函数}
+\label{loss-function-1}
+
+\begin{equation}
+\boxed{\mathcal{L}_\text{IPO} = \mathbb{E}\left[\left(\log\frac{\pi_\theta(y_w|x)}{\pi_\text{ref}(y_w|x)} - \log\frac{\pi_\theta(y_l|x)}{\pi_\text{ref}(y_l|x)} - \frac{1}{2\beta}\right)^2\right]}
+\end{equation}
+
+\begin{intuitionbox}[IPO vs DPO：通过目标 margin 实现正则化]
+DPO：$\sigma(\text{margin}) \to 1$ 时最优。Margin $\to \infty$。没有自然停止点。
+
+IPO：Margin $\to \frac{1}{2\beta}$ 时最优。平方损失会同时惩罚过小和过大的 margin。
+
+结果：IPO 对噪声标签更稳健（标错的偏好对影响有界），并且因为不会记忆训练数据，所以泛化更好。
+\end{intuitionbox}
+
+\subsection{TRL 实现}
+\label{trl-implementation-2}
+
+下面是一个使用 HuggingFace TRL 的最小可运行示例。
+
+\begin{lstlisting}[style=pythonstyle]
+from trl import DPOConfig, DPOTrainer
+
+# IPO is implemented as a DPO loss_type variant in TRL
+ipo_config = DPOConfig(
+    output_dir="./ipo_output",
+    beta=0.1,
+    loss_type="ipo",             # The key difference!
+    learning_rate=5e-7,
+    max_length=2048,
+    per_device_train_batch_size=4,
+    gradient_accumulation_steps=8,
+    bf16=True,
+    num_train_epochs=1,
+)
+
+trainer = DPOTrainer(
+    model=model, ref_model=None, args=ipo_config,
+    train_dataset=pref_dataset, tokenizer=tokenizer, peft_config=lora_config,
+)
+trainer.train()
+\end{lstlisting}
+
+\subsection{何时用 IPO 替代 DPO}
+\label{when-to-choose-ipo-over-dpo}
+
+\begin{itemize}
+  \item 偏好数据有噪声（众包标注、带错误的 AI 判断）
+  \item 观察到 DPO 过拟合（训练损失 $\to$ 0，但评估效果变差）
+  \item 想要更保守、更稳健的对齐
+  \item 需要多个 epoch（DPO 在第 1 个 epoch 后会退化；IPO 更稳定）
+\end{itemize}
+
+\section{ORPO --- 胜算比偏好优化}
+\label{sec:orpo}
+
+\subsection{动机}
+\label{motivation-3}
+
+到目前为止，所有方法都需要一个参考模型 --- 要么作为单独副本存在（内存翻倍），要么通过 LoRA 隐式存在。ORPO~\cite{hong2024orpo} 通过在单个损失中组合 SFT 和偏好对齐，完全移除了参考模型。
+
+\textbf{关键洞见}: 使用生成 chosen 相对于 rejected 的\emph{胜算比}作为偏好信号。SFT 组件会自然防止崩塌（不需要 KL 正则化）。
+
+\subsection{损失函数}
+\label{loss-function-2}
+
+\begin{equation}
+\boxed{\mathcal{L}_\text{ORPO} = \underbrace{\mathcal{L}_\text{SFT}(y_w)}_{\text{chosen 上的标准 NLL}} - \lambda \cdot \underbrace{\log\sigma\left(\log\frac{\text{odds}_\theta(y_w|x)}{\text{odds}_\theta(y_l|x)}\right)}_{\text{通过胜算比进行偏好对齐}}}
+\end{equation}
+其中 $\text{odds}_\theta(y|x) = \frac{P_\theta(y|x)}{1 - P_\theta(y|x)}$。
+
+\begin{intuitionbox}[ORPO：一次完成 SFT + 对齐]
+\textbf{SFT 项}: 训练模型很好地生成 chosen 响应（标准语言建模）。
+
+\textbf{胜算比项}: 进一步推动模型偏好 chosen 而不是 rejected。胜算比是一种自然的对比，不需要参考模型。
+
+\textbf{为什么不需要参考模型？}: SFT 损失已经把模型锚定在合理文本上。它起到的作用，相当于其他方法中的“到参考模型的 KL”。一个模型，一次前向传播，一个损失。内存减少 50\%！
+\end{intuitionbox}
+
+\subsection{TRL 实现}
+\label{trl-implementation-3}
+
+下面是一个使用 HuggingFace TRL 的最小可运行示例。
+
+\begin{lstlisting}[style=pythonstyle]
+from trl import ORPOConfig, ORPOTrainer
+
+orpo_config = ORPOConfig(
+    output_dir="./orpo_output",
+    beta=0.1,                    # Odds ratio weight (lambda)
+    learning_rate=5e-7,
+    max_length=2048,
+    per_device_train_batch_size=2,
+    gradient_accumulation_steps=8,
+    bf16=True,
+    num_train_epochs=1,
+    gradient_checkpointing=True,
+)
+
+trainer = ORPOTrainer(
+    model=model,                 # No ref_model needed!
+    args=orpo_config,
+    train_dataset=pref_dataset,  # Same format as DPO: prompt/chosen/rejected
+    tokenizer=tokenizer,
+    peft_config=lora_config,
+)
+trainer.train()
+\end{lstlisting}
+
+\subsection{何时选择 ORPO}
+\label{when-to-choose-orpo}
+
+\begin{itemize}
+  \item 内存受限：负担不起参考模型副本（70B 可节省 70--140GB）
+  \item 从基础模型开始（尚未 SFT）--- ORPO 会同时完成 SFT
+  \item 想要尽可能简单的流程：一个模型、一个损失、一次训练
+  \item 从一开始就有高质量偏好数据
+\end{itemize}
+
+\begin{warningbox}[ORPO 的局限]
+\begin{itemize}
+  \item 相比 DPO/PPO，研究更少 --- 在 70B+ 规模上经过验证的配方更少
+  \item SFT 组件意味着它需要高质量的 chosen 响应（不只是相对偏好）
+  \item 更难调试：两个损失组件可能冲突
+\end{itemize}
+\end{warningbox}
+
+\begin{keybox}[另见：SimPO]
+\textbf{SimPO}~\cite{meng2024simpo} 是另一种无参考偏好方法，它使用长度归一化的对数概率作为隐式奖励，完全消除参考模型。由于同样采用无参考理念，本书在第~\ref{sec:simpo} 节中将它与其他 DPO 扩展一起介绍。
+\end{keybox}
+
+\section{Best-of-N 采样（拒绝采样）}
+\label{best-of-n-sampling-rejection-sampling}
+
+\subsection{动机}
+\label{motivation-4}
+
+有时最简单的方法会胜出。Best-of-N~\cite{nakano2021webgpt} 在 RL 阶段\emph{完全不需要训练} --- 只需要生成多个候选响应，并选择最好的一个。
+
+\subsection{算法}
+\label{algorithm-1}
+
+\begin{enumerate}
+  \item 对每个 prompt，从策略生成 $N$ 个响应（通常 $N = 4$--$64$）
+  \item 用奖励模型为所有响应打分
+  \item 选择分数最高的响应
+  \item （可选）将选中的响应作为下一轮迭代的 SFT 数据
+\end{enumerate}
+
+\begin{equation}
+\boxed{\text{Best-of-N 响应}: \quad y^* = \arg\max_{y_i \sim \pi_\theta(\cdot|x)} r_\phi(x, y_i)}
+\end{equation}
+
+\begin{intuitionbox}[为什么 Best-of-N 是一种合理的“RL”方法]
+\textbf{在模型推理时}: Best-of-N 可以在不改变模型权重的情况下提高输出质量。当 $N=64$ 时，相比 greedy，胜率提升 10--20\% --- 有时能匹配甚至超过 PPO。
+
+\textbf{作为训练方法}（Rejection Sampling Fine-Tuning / RFT）:
+
+\begin{enumerate}
+  \item 生成许多响应，选出最好的那些
+  \item 在选中的响应上做 SFT
+  \item 重复（迭代式精炼）
+\end{enumerate}
+
+许多生产模型就是这样训练的：比 PPO 更简单，几乎同样有效，而且完全稳定。
+
+\textbf{理论联系}~\cite{gao2023scaling}: Best-of-N 实现了一种隐式 KL 约束策略：$\pi_\text{BoN}(y|x) \propto \pi_\theta(y|x)^{1-1/N} \cdot r(x,y)^{1/N}$。
+\end{intuitionbox}
+
+\subsection{TRL 实现}
+\label{trl-implementation-4}
+
+下面是一个使用 HuggingFace TRL 的最小可运行示例。
+
+\begin{lstlisting}[style=pythonstyle]
+from transformers import pipeline
+import numpy as np
+
+# Inference-time Best-of-N (manual implementation)
+gen_pipeline = pipeline("text-generation", model=model, tokenizer=tokenizer)
+
+def best_of_n(prompt, n=16, temperature=0.8):
+    """Generate N candidates and return the highest-reward one."""
+    candidates = gen_pipeline(
+        prompt, num_return_sequences=n,
+        temperature=temperature, do_sample=True, max_new_tokens=512,
+    )
+    scores = [reward_model.score(prompt, c["generated_text"]) for c in candidates]
+    return candidates[np.argmax(scores)]["generated_text"]
+
+best_response = best_of_n(prompt, n=16)
+
+# Training: Rejection Sampling Fine-Tuning (RFT)
+from trl import SFTConfig, SFTTrainer
+
+# Step 1: Generate and filter
+all_responses = []
+for prompt in prompts:
+    candidates = [generate(prompt, temp=0.9) for _ in range(16)]
+    scores = [reward_model.score(prompt, c) for c in candidates]
+    best_idx = np.argmax(scores)
+    if scores[best_idx] > threshold:  # Quality gate
+        all_responses.append({"prompt": prompt, "completion": candidates[best_idx]})
+
+# Step 2: SFT on best responses
+sft_config = SFTConfig(output_dir="./rft_output", learning_rate=2e-5, num_train_epochs=2, max_seq_length=2048)
+trainer = SFTTrainer(model=model, args=sft_config, train_dataset=all_responses, tokenizer=tokenizer)
+trainer.train()
+# Step 3: Repeat from Step 1 with updated model (iterative RFT)
+\end{lstlisting}
+
+\subsection{Best-of-N 的规模定律}
+\label{scaling-laws-for-best-of-n}
+
+\begin{tabular}{@{}lp{3.5cm}p{3.5cm}p{6cm}@{}}
+\toprule
+$N$ & \textbf{质量提升} & \textbf{成本} & \textbf{备注} \\
+\midrule
+1 & 基线 & $1\times$ & 标准采样 \\
+4 & +5--8\% 胜率 & $4\times$ & 最低可用值。成本/质量比不错 \\
+16 & +10--15\% 胜率 & $16\times$ & 效果强。通常能匹配 PPO 质量 \\
+64 & +15--20\% 胜率 & $64\times$ & 收益开始递减 \\
+256 & +18--22\% 胜率 & $256\times$ & 仅适用于关键应用 \\
+\bottomrule
+\end{tabular}
+
+\begin{keybox}[Best-of-N 作为基线]
+始终把你的 RL 方法与相同计算预算下的 Best-of-N 比较。如果使用 64 GPU-hour 的 PPO 打不过使用 64 GPU-hour 生成预算的 Best-of-N，那你的 PPO 实现有 bug。
+\end{keybox}
+
+\section{总结：如何选择对齐方法}
+\label{sec:method-comparison}
+
+我们已经梳理了偏好优化和基于 RL 的对齐方法全景。本节把关键权衡汇总为一个参考表，帮助实践者根据自己的约束选择合适方法。
+
+\begin{table}[ht!]
+\centering
+\caption{对齐方法的跨方法比较。}
+{\footnotesize
+\begin{tabular}{@{}llllll@{}}
+\toprule
+\textbf{方法} & \textbf{模型} & \textbf{数据} & \textbf{计算} & \textbf{稳定性} & \textbf{最适合} \\
+\midrule
+PPO & 4 & 在线（生成） & 非常高 & 低 & 最高质量，复杂推理 \\
+GRPO & 2（无 critic） & 在线（生成） & 高 & 中 & 数学/代码（可验证奖励） \\
+DPO & 2 & 离线偏好对 & 低 & 高 & 风格/安全，算力有限 \\
+Online DPO & 3 & 在线（生成） & 中 & 中高 & 没有分布偏移的 DPO \\
+KTO & 2 & 非成对二元数据 & 低 & 高 & 生产反馈，点赞/点踩 \\
+IPO & 2 & 离线偏好对 & 低 & 非常高 & 噪声标签，抗过拟合 \\
+ORPO & 1 & 离线偏好对 & 非常低 & 高 & 内存受限，SFT+对齐合并 \\
+Best-of-N & 1+RM & 在线（生成） & 中 & 完全稳定 & 强基线，数据生成 \\
+\bottomrule
+\end{tabular}
+}
+\end{table}
+
+\begin{figure}[ht!]
+\centering
+\includegraphics[width=0.85\textwidth]{figures/fig_029_fig29.png}
+\caption{质量 vs.~计算的大致前沿。位于 SFT 上限线之上的方法，能够超越单靠监督微调达到的水平。图中位置仅作示意，且依赖具体模型。}
+\end{figure}
+
+\begin{keybox}[决策树：该用哪种方法？]
+\begin{enumerate}
+  \item \textbf{你有可验证奖励吗？}（数学/代码）$\rightarrow$ \textbf{GRPO}
+  \item \textbf{你需要复杂任务上的最高质量吗？} $\rightarrow$ \textbf{PPO}
+  \item \textbf{你有成对偏好吗？} $\rightarrow$ \textbf{DPO}（如果有噪声则用 IPO）
+  \item \textbf{只有非成对二元反馈？} $\rightarrow$ \textbf{KTO}
+  \item \textbf{内存受限，并且从基础模型开始？} $\rightarrow$ \textbf{ORPO}
+  \item \textbf{DPO 进入平台期，想要同策略数据？} $\rightarrow$ \textbf{Online DPO}
+  \item \textbf{需要快速建立强基线？} $\rightarrow$ \textbf{Best-of-N / RFT}
+\end{enumerate}
+\end{keybox}

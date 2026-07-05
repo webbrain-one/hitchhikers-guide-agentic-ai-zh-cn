@@ -1,0 +1,866 @@
+\section{LLM 训练的优化理论}
+\label{optimization-theory-for-llm-training}
+
+训练大语言模型，就是寻找一组参数 $\theta$（数十亿个权重），使损失函数 $\mathcal{L}(\theta)$ 最小化。这个损失通常是下一个 token 的负对数似然。这是在极高维空间中的优化问题，而用来在这个空间中寻路的算法，会决定训练是成功、发散，还是停滞。
+
+\subsection{梯度下降：基础方法}
+\label{gradient-descent-the-foundation}
+
+\paragraph{什么是梯度？}
+\label{what-is-a-gradient}
+
+梯度 $\nabla_\theta \mathcal{L}$ 是一个向量，指向损失\emph{上升最快}的方向。每个分量 $\frac{\partial \mathcal{L}}{\partial \theta_i}$ 表示如果稍微增加参数 $\theta_i$，损失会变化多少。要\emph{降低}损失，就沿相反方向移动：
+
+\begin{equation}
+\theta_{t+1} = \theta_t - \eta \nabla_\theta \mathcal{L}(\theta_t)
+\end{equation}
+
+其中 $\eta > 0$ 是\textbf{学习率}，也就是步长。这就是\textbf{梯度下降}~\cite{rumelhart1986learning}。
+
+\begin{figure}[ht!]
+\centering
+\includegraphics[width=0.7\textwidth]{figures/fig_009_fig9.png}
+\caption{梯度下降：从随机初始化 $\theta_0$ 开始，每一步都会沿着降低损失的方向移动参数，步长由学习率 $\eta$ 控制。这个过程会收敛到一个（局部）最小值。}
+\end{figure}
+
+\paragraph{为什么完整梯度下降不现实。}
+\label{why-full-gradient-descent-is-impractical.}
+
+计算精确梯度需要在\emph{整个}训练数据集上评估损失（对 LLM 来说可能是数万亿个 token）。这在计算上不可承受，因为单次梯度步就需要完整遍历所有数据。
+
+\paragraph{随机梯度下降（SGD）。}
+\label{stochastic-gradient-descent-sgd.}
+
+解决方案是：从数据中取一个小的随机子集（\textbf{mini-batch}）来估计梯度~\cite{robbins1951stochastic}：
+\[
+\nabla_\theta \mathcal{L}(\theta) \approx \frac{1}{B}\sum_{i=1}^{B} \nabla_\theta \ell(\theta; x_i)
+\]
+其中 $B$ 是批量大小（LLM 中通常为 1K--4M 个 token）。mini-batch 梯度是对真实梯度的\emph{有噪声但无偏}估计。
+
+\begin{keybox}[为什么 Mini-Batch SGD 有效]
+\begin{itemize}
+  \item \textbf{计算效率}: 每一步成本是 $O(B)$，而不是 $O(N_{\text{total}})$。当 $B = 4096$ 个 token、总 token 数为 15T 时，每一步约便宜 40 亿$\times$。
+  \item \textbf{噪声作为正则化}: 随机噪声有助于逃离尖锐的局部最小值，找到泛化更好的平坦区域。
+  \item \textbf{GPU 利用率}: mini-batch 足够大，可以充分利用 GPU 并行性（矩阵乘法会变成计算受限，而不是内存受限）。
+  \item \textbf{收敛性}: 理论上以 $O(1/\sqrt{T})$ 的速率收敛到局部最小值（慢于精确 GD 的 $O(1/T)$，但每一步便宜数百万倍）。
+\end{itemize}
+\end{keybox}
+
+\paragraph{从 SGD 到自适应方法。}
+\label{from-sgd-to-adaptive-methods.}
+
+带动量的 SGD 对视觉模型（CNN）效果很好，但 LLM 训练需要\textbf{自适应优化器}，也就是为每个参数维护单独学习率的算法。
+
+\subsection{为什么原始 SGD 不适合 LLM}
+\label{why-vanilla-sgd-fails-for-llms}
+
+随机梯度下降按如下方式更新权重：
+\[
+\theta_{t+1} = \theta_t - \eta \nabla_\theta \mathcal{L}(\theta_t)
+\]
+
+\begin{warningbox}[SGD 在 LLM 中的问题]
+\begin{itemize}
+  \item \textbf{不同层的梯度尺度不同:} Transformer 的早期层梯度通常比后期层小得多（梯度消失）。单一学习率 $\eta$ 对某些参数过大，对另一些参数又过小。
+  \item \textbf{稀疏梯度:} 嵌入层只会收到当前 batch 中 token 对应的梯度。大多数嵌入行的梯度为零。带动量的 SGD 会在零梯度行上浪费动量。
+  \item \textbf{鞍点:} 高维损失景观中有很多鞍点。SGD 可能停滞，而自适应方法能更快逃离。
+  \item \textbf{对学习率敏感:} SGD 需要仔细调参；$\eta$ 改变 2$\times$ 就可能导致发散。
+\end{itemize}
+\end{warningbox}
+
+\subsection{Adam -- 自适应矩估计}
+\label{adam-adaptive-moment-estimation}
+
+Adam~\cite{kingma2015adam} 为每个参数维护一阶矩（梯度均值）和二阶矩（梯度未中心化方差）的估计。
+
+\begin{keybox}[Adam 更新方程]
+给定梯度 $g_t = \nabla_\theta \mathcal{L}(\theta_t)$，以及超参数 $\beta_1, \beta_2, \epsilon, \eta$：
+
+\textbf{第 1 步 -- 更新有偏一阶矩估计:}
+\[
+m_t = \beta_1 m_{t-1} + (1 - \beta_1) g_t
+\]
+
+\textbf{第 2 步 -- 更新有偏二阶矩估计:}
+\[
+v_t = \beta_2 v_{t-1} + (1 - \beta_2) g_t^2
+\]
+
+\textbf{第 3 步 -- 偏差校正:}
+\[
+\hat{m}_t = \frac{m_t}{1 - \beta_1^t}, \qquad \hat{v}_t = \frac{v_t}{1 - \beta_2^t}
+\]
+
+\textbf{第 4 步 -- 参数更新:}
+\[
+\theta_{t+1} = \theta_t - \eta \cdot \frac{\hat{m}_t}{\sqrt{\hat{v}_t} + \epsilon}
+\]
+
+\textbf{典型取值:} $\beta_1 = 0.9$，$\beta_2 = 0.95$ 或 $0.999$，$\epsilon = 10^{-8}$，$\eta = 10^{-4}$ 到 $10^{-5}$。
+\end{keybox}
+
+\newpage
+\begin{intuitionbox}[每一项的作用]
+\begin{itemize}
+  \item $m_t$（\textbf{动量}）: 梯度的指数移动平均。它会平滑有噪声的梯度估计。$\beta_1 = 0.9$ 表示当前梯度贡献 10\%，历史贡献 90\%。
+  \item $v_t$（\textbf{自适应 LR}）: 平方梯度的指数移动平均。梯度持续较大的参数会得到更小的有效学习率（$\eta / \sqrt{v_t}$）。梯度较小的参数会得到更大的有效 LR。这是处理不同层梯度尺度差异的关键。
+  \item $\hat{m}_t, \hat{v}_t$（\textbf{偏差校正}）: 在 $t=1$ 时，$m_1 = (1-\beta_1)g_1$ 远小于真实均值。除以 $(1-\beta_1^t)$ 可以校正这种初始化偏差。没有它，早期步长会过小。
+  \item $\epsilon$（\textbf{数值稳定性}）: 防止除以零。它也会作为有效学习率的下限。
+\end{itemize}
+\end{intuitionbox}
+
+\subsection{AdamW -- 解耦权重衰减}
+\label{adamw-decoupled-weight-decay}
+
+AdamW~\cite{loshchilov2019adamw} 修复了权重衰减与自适应优化器交互时一个细微但重要的问题。
+
+\begin{keybox}[为什么在 Adam 中 L2 正则化 $\neq$ 权重衰减]
+使用 L2 正则化时，损失变为 $\mathcal{L} + \frac{\lambda}{2}\|\theta\|^2$，因此梯度是 $g_t + \lambda \theta_t$。在 Adam 中，这个正则化梯度会被自适应因子 $1/\sqrt{\hat{v}_t}$ \emph{缩放}：
+\[
+\theta_{t+1} = \theta_t - \eta \cdot \frac{\hat{m}_t + \lambda \theta_t}{\sqrt{\hat{v}_t} + \epsilon}
+\]
+$v_t$ 较大的参数（梯度方差较大）受到的正则化反而\emph{更弱}。这并不是我们想要的，权重衰减本应是均匀的。
+\end{keybox}
+
+\begin{keybox}[AdamW -- 解耦权重衰减]
+AdamW（Loshchilov \& Hutter，2017）把权重衰减\emph{直接}施加到参数上，放在自适应缩放之外：
+\[
+\theta_{t+1} = \theta_t - \eta \cdot \frac{\hat{m}_t}{\sqrt{\hat{v}_t} + \epsilon}
+  - \eta \lambda \theta_t
+\]
+权重衰减项 $\eta \lambda \theta_t$ 不会除以 $\sqrt{\hat{v}_t}$。因此无论参数的梯度历史如何，都能得到统一的正则化。
+
+\textbf{典型取值:} LLM 训练中 $\lambda = 0.1$。
+\end{keybox}
+
+\begin{warningbox}[LLM 始终使用 AdamW，不要使用普通 Adam]
+Adam 和 AdamW 的差别很细微，但很重要。使用 Adam + L2 时，对梯度方差较小的参数（例如 bias、LayerNorm 参数）有效权重衰减更强，对梯度方差较大的参数（例如注意力权重）更弱。AdamW 给出的是预期中的均匀正则化。多数框架默认使用 AdamW；请再次确认你的优化器类。
+\end{warningbox}
+
+\newpage
+\subsection{学习率 -- 最重要的超参数}
+\label{learning-rate-the-most-important-hyperparameter}
+
+\begin{keybox}[不同训练阶段的典型学习率]
+\begin{tabular}{@{}lp{4cm}p{5.5cm}@{}}
+\toprule
+\textbf{阶段} & \textbf{典型 LR} & \textbf{说明} \\
+\midrule
+预训练（从零开始） & $1\text{e-}4$ 到 $3\text{e-}4$ & 大模型、大 batch \\
+继续预训练 & $1\text{e-}5$ 到 $1\text{e-}4$ & 使用较小 LR 以保留知识 \\
+SFT（监督微调） & $1\text{e-}5$ 到 $2\text{e-}5$ & 标准范围 \\
+LoRA 微调 & $1\text{e-}4$ 到 $3\text{e-}4$ & 适配器权重使用更高 LR \\
+\bottomrule
+\end{tabular}
+
+\smallskip
+\noindent\emph{RL 学习率（PPO、DPO、GRPO）见 §\ref{sec:rl-optimizer-config}。}
+\end{keybox}
+
+\subsection{学习率预热}
+\label{learning-rate-warmup}
+
+\begin{keybox}[为什么需要预热]
+训练开始时，$v_t$（二阶矩估计）初始化为零。偏差校正后：$\hat{v}_t = v_t / (1 - \beta_2^t)$。当 $t=1$ 且 $\beta_2 = 0.999$ 时：$\hat{v}_1 = v_1 / (1 - 0.999) = 1000 v_1$。这意味着有效学习率是 $\eta / \sqrt{1000 v_1}$，远小于预期。
+
+但是，如果第一个梯度异常大（初始化时很常见），二阶矩估计可能被这个离群值主导，导致早期步骤不稳定。预热通过从很小的 LR 开始并逐步增加来缓解这个问题，让 $v_t$ 有时间积累可靠估计。
+\end{keybox}
+
+\begin{itemize}
+  \item \textbf{线性预热:} $\eta_t = \eta_{\max} \times t / T_{\text{warmup}}$
+  \item \textbf{典型预热时长:} 预训练为总步数的 1--5\%；微调为 3--10\%（较短训练需要按比例更多预热）
+  \item \textbf{SFT:} 通常为 50--200 个预热步
+\end{itemize}
+
+\subsection{学习率调度}
+\label{learning-rate-schedules}
+
+\begin{figure}[ht!]
+\centering
+\includegraphics[width=0.85\textwidth]{figures/fig_010_fig10.png}
+\caption{常见学习率调度。所有调度都包含一个线性预热阶段。WSD（Warmup-Stable-Decay）正在成为预训练的新标准。}
+\end{figure}
+
+\paragraph{(a) 常数。}
+\label{a-constant.}
+
+最简单的调度。适合较短的微调任务，尤其是在你希望避免 LR 过度衰减时。风险是：没有退火意味着模型可能无法收敛到最尖锐的最小值。
+
+\paragraph{(b) 余弦衰减。}
+\label{b-cosine-decay.}
+
+\[
+\eta_t = \eta_{\min} + \frac{1}{2}(\eta_{\max} - \eta_{\min})
+  \left(1 + \cos\!\left(\frac{t - T_{\text{warmup}}}{T - T_{\text{warmup}}} \pi\right)\right)
+\]
+预训练和 SFT 的标准选择。平滑衰减可以避免突然的 LR 变化。$\eta_{\min}$ 通常是 $\eta_{\max} / 10$。
+
+\paragraph{(c) 线性衰减。}
+\label{c-linear-decay.}
+
+比余弦更简单，经验结果相近。当你希望任意步骤的 LR 都可预测时更适合。
+
+\paragraph{(d) WSD -- Warmup-Stable-Decay。}
+\label{d-wsd-warmup-stable-decay.}
+
+大规模预训练的新标准~\cite{hu2024minicpm, grattafiori2024llama3}。它包含三个阶段：
+
+\begin{enumerate}
+  \item \textbf{预热:} 线性上升到 $\eta_{\max}$（总步数的 1--5\%）
+  \item \textbf{稳定:} 在训练的大部分时间保持常数 $\eta_{\max}$
+  \item \textbf{衰减:} 在最后 10--20\% 步中快速按余弦或线性衰减到 $\eta_{\min}$
+\end{enumerate}
+
+主要优点是：稳定阶段允许在任意时刻保存 checkpoint 并继续训练。衰减阶段可以应用在任意训练运行的末尾。
+
+\paragraph{(e) 带重启的余弦（SGDR）。}
+\label{e-cosine-with-restarts-sgdr.}
+
+周期性重启会把 LR 重置为 $\eta_{\max}$。这有助于逃离局部最小值。在 LLM 中不太常见，对较小模型更有用。
+
+\subsection{梯度裁剪}
+\label{gradient-clipping}
+
+\begin{keybox}[梯度裁剪]
+如果梯度的全局范数超过阈值，梯度裁剪会重新缩放梯度：
+\[
+g_t \leftarrow g_t \cdot \min\!\left(1,\; \frac{\tau}{\|g_t\|_2}\right)
+\]
+其中 $\tau$ 是 \texttt{max\_grad\_norm}（通常为 1.0）。
+\end{keybox}
+
+\begin{intuitionbox}[梯度裁剪 vs. 降低 LR]
+梯度裁剪和降低学习率都会限制参数更新大小。区别是：裁剪会保留梯度\emph{方向}（只缩放幅度），而较小的 LR 会统一缩放所有更新。对于偶发的大梯度，裁剪更合适，因为它不会拖慢正常训练步骤。
+\end{intuitionbox}
+
+\subsubsection{组合起来：HuggingFace 优化器配置}
+\label{putting-it-together-huggingface-optimizer-configuration}
+
+下面的代码片段展示了本节概念如何在实践中组合使用：带解耦权重衰减的 AdamW（§1.6.6）、带线性预热的余弦学习率调度（§1.6.7）以及梯度裁剪（§1.6.8）。示例使用 HuggingFace \texttt{transformers} 库。
+
+\begin{lstlisting}[style=pythonstyle, caption={组合 AdamW、余弦调度和梯度裁剪的完整优化器配置。}]
+from transformers import TrainingArguments, Trainer
+from transformers import get_cosine_schedule_with_warmup
+import torch
+
+# --- Option 1: Using TrainingArguments (recommended) ---
+training_args = TrainingArguments(
+    output_dir="./checkpoints",
+
+    # AdamW optimizer (decoupled weight decay, S1.6.6)
+    optim="adamw_torch",
+    learning_rate=2e-5,           # peak LR after warmup
+    adam_beta1=0.9,               # first moment decay
+    adam_beta2=0.999,             # second moment decay
+    adam_epsilon=1e-8,            # numerical stability
+    weight_decay=0.01,           # decoupled L2 penalty
+
+    # Learning rate schedule (S1.6.7)
+    lr_scheduler_type="cosine",  # cosine decay to 0
+    warmup_ratio=0.1,            # 10% of steps = linear warmup
+
+    # Gradient clipping (S1.6.8)
+    max_grad_norm=1.0,           # clip by global L2 norm
+
+    # Mixed precision (S1.6.9)
+    bf16=True,                   # use BFloat16 on Ampere+ GPUs
+
+    # Training duration
+    num_train_epochs=3,
+    per_device_train_batch_size=8,
+    gradient_accumulation_steps=4,  # effective batch = 8*4 = 32
+)
+
+trainer = Trainer(
+    model=model,
+    args=training_args,
+    train_dataset=dataset,
+)
+trainer.train()
+
+# --- Option 2: Manual control (for custom training loops) ---
+from torch.optim import AdamW
+
+# Separate weight-decay groups (don't regularize biases/norms)
+no_decay = ["bias", "LayerNorm.weight", "layernorm.weight"]
+param_groups = [
+    {
+        "params": [p for n, p in model.named_parameters()
+                   if not any(nd in n for nd in no_decay)],
+        "weight_decay": 0.01,
+    },
+    {
+        "params": [p for n, p in model.named_parameters()
+                   if any(nd in n for nd in no_decay)],
+        "weight_decay": 0.0,
+    },
+]
+
+optimizer = AdamW(param_groups, lr=2e-5, betas=(0.9, 0.999))
+
+# Cosine schedule with linear warmup
+total_steps = len(train_dataloader) * num_epochs
+warmup_steps = int(0.1 * total_steps)
+scheduler = get_cosine_schedule_with_warmup(
+    optimizer,
+    num_warmup_steps=warmup_steps,
+    num_training_steps=total_steps,
+)
+
+# Training loop with gradient clipping
+for batch in train_dataloader:
+    outputs = model(**batch)
+    loss = outputs.loss
+    loss.backward()
+
+    # Clip gradients before optimizer step
+    torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+
+    optimizer.step()
+    scheduler.step()
+    optimizer.zero_grad()
+\end{lstlisting}
+
+\begin{keybox}[实践建议]
+\begin{itemize}
+  \item \textbf{排除权重衰减}: bias 项和 layer-norm 权重不应被正则化，因为它们参数很少，对它们正则化会损害性能~\cite{loshchilov2019adamw}。
+  \item \textbf{预热比例}: 总步数的 5--10\% 是标准做法；如果高 LR 配合过少预热，早期训练可能不稳定。
+  \item \textbf{梯度累积}: 在有限 GPU 显存上模拟更大 batch；裁剪作用于\emph{累积后}的梯度。
+  \item \textbf{BF16 vs.~FP16}: 在 Ampere+ GPU 上优先使用 \texttt{bf16=True}（更宽动态范围可避免 loss scaling）；在较旧硬件上回退到 \texttt{fp16=True}。
+\end{itemize}
+\end{keybox}
+
+\subsection{混合精度训练}
+\label{mixed-precision-training}
+
+\begin{keybox}[BF16 vs. FP16]
+\begin{tabular}{@{}lp{3.5cm}p{3.5cm}p{4cm}@{}}
+\toprule
+\textbf{格式} & \textbf{指数位} & \textbf{尾数位} & \textbf{动态范围} \\
+\midrule
+FP32 & 8 & 23 & $\sim 10^{-38}$ 到 $10^{38}$ \\
+BF16 & 8 & 7 & 与 FP32 相同（相同指数） \\
+FP16 & 5 & 10 & $\sim 6 \times 10^{-5}$ 到 $65504$ \\
+\bottomrule
+\end{tabular}
+\end{keybox}
+
+\begin{intuitionbox}[BF16 优于 FP16：为什么范围比精度更重要]
+BF16 拥有与 FP32 相同的指数范围，因此可以表示相同范围的数值（只是尾数精度较低）。FP16 的动态范围小得多，超过 65504 的梯度或激活会导致溢出（NaN/Inf）。这就是为什么 FP16 训练需要\emph{loss scaling}（把损失乘以一个大常数，让梯度保持在 FP16 范围内），而 BF16 训练通常不需要。A100 和 H100 原生支持 BF16；除非有明确理由使用 FP16，否则应使用 BF16。
+\end{intuitionbox}
+
+\paragraph{Loss Scaling（仅 FP16）。}
+\label{loss-scaling-fp16-only.}
+
+\begin{enumerate}
+  \item 将损失乘以缩放因子 $S$（例如 $S = 2^{15}$）
+  \item 以 FP16 计算梯度（已被 $S$ 缩放）
+  \item 在优化器步骤之前，将梯度除以 $S$
+  \item 检查是否溢出（NaN/Inf）；如果发现溢出，跳过该步并减小 $S$
+  \item 如果连续 $N$ 步没有溢出，则增大 $S$
+\end{enumerate}
+
+\paragraph{FP32 主权重。}
+\label{fp32-master-weights.}
+
+在混合精度训练中，权重以 FP32 存储（主副本），并在前向/反向传播时转换为 BF16/FP16。优化器步骤在 FP32 中完成。这很重要，原因包括：
+
+\begin{itemize}
+  \item 小梯度更新（$\Delta\theta \ll \theta$）会在 BF16 精度下丢失（7 个尾数位 $\approx$ 0.8\% 相对精度）
+  \item FP32 主权重确保许多步骤中的小更新能准确累积
+  \item 内存成本：2$\times$ 权重存储（FP32 + BF16 副本）
+\end{itemize}
+
+\begin{warningbox}[什么时候 FP32 主权重很关键]
+FP32 主权重在以下情况下最重要：
+
+\begin{itemize}
+  \item 长时间训练运行（许多小梯度步骤会累积）
+  \item 小学习率（更新相对于权重幅度非常小）
+\end{itemize}
+
+对于使用较大 LR 的短 SFT 运行，仅 BF16 训练（无 FP32 主权重）通常也能正常工作，并节省内存。对于 RL 训练，FP32 主权重必不可少，见 §\ref{sec:rl-optimizer-config}。
+\end{warningbox}
+
+\subsubsection{实践中的混合精度：HuggingFace}
+\label{mixed-precision-in-practice-huggingface}
+
+\begin{lstlisting}[style=pythonstyle, caption={使用 HuggingFace 和手动 PyTorch AMP 进行混合精度训练。}]
+# === HuggingFace TrainingArguments (simplest approach) ===
+from transformers import TrainingArguments
+
+# BF16 on Ampere+ GPUs (A100, H100, RTX 30xx/40xx)
+args_bf16 = TrainingArguments(
+    output_dir="./out",
+    bf16=True,               # BF16 forward/backward; FP32 master weights
+    bf16_full_eval=True,     # also use BF16 during evaluation
+    # No loss scaling needed -- BF16 has FP32-equivalent range
+)
+
+# FP16 on older GPUs (V100, T4, RTX 20xx)
+args_fp16 = TrainingArguments(
+    output_dir="./out",
+    fp16=True,               # FP16 forward/backward
+    fp16_full_eval=False,    # keep eval in FP32 for accuracy
+    # Loss scaling is automatic via PyTorch GradScaler
+)
+
+# === Manual PyTorch AMP (for custom training loops) ===
+import torch
+
+# Setup (PyTorch 2.x API)
+use_fp16 = not torch.cuda.is_bf16_supported()
+scaler = torch.amp.GradScaler("cuda", enabled=use_fp16)  # only needed for FP16
+optimizer = torch.optim.AdamW(model.parameters(), lr=2e-5)
+dtype = torch.float16 if use_fp16 else torch.bfloat16
+
+for batch in train_dataloader:
+    optimizer.zero_grad()
+
+    # Autocast: run forward pass in reduced precision
+    with torch.autocast("cuda", dtype=dtype):
+        outputs = model(**batch)
+        loss = outputs.loss
+
+    if use_fp16:
+        # FP16 path: scale loss to prevent gradient underflow
+        scaler.scale(loss).backward()
+        scaler.unscale_(optimizer)          # unscale before clipping
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        scaler.step(optimizer)              # skips step on overflow
+        scaler.update()                     # adjust scale factor
+    else:
+        # BF16 path: no scaling needed
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        optimizer.step()
+
+    scheduler.step()
+\end{lstlisting}
+
+\begin{intuitionbox}[代码中的关键差异：BF16 vs. FP16]
+\begin{itemize}
+  \item \textbf{BF16}: 只需要用 \texttt{autocast(dtype=torch.bfloat16)} 包裹，不需要 scaler。代码更简单，数值上也更稳定。
+  \item \textbf{FP16}: 需要 \texttt{GradScaler} 防止梯度下溢。scaler 会动态调整乘数；如果检测到溢出（NaN），会跳过优化器步骤并降低 scale。
+  \item \textbf{梯度裁剪 + FP16}: 必须在 \texttt{clip\_grad\_norm\_} 之前调用 \texttt{scaler.unscale\_(optimizer)}，否则你裁剪的是缩放后的梯度（阈值错误）。
+  \item \textbf{内存节省}: 激活以 16-bit 存储，因此激活内存会降低；权重内存取决于是否保留 FP32 主副本。
+\end{itemize}
+\end{intuitionbox}
+
+\subsection{不同训练阶段的实用优化器设置}
+\label{practical-optimizer-settings-by-training-phase}
+
+\begin{keybox}[优化器超参数参考表]
+\begin{tabular}{@{}lp{2.2cm}p{2.2cm}p{2.2cm}p{2.2cm}p{2.2cm}@{}}
+\toprule
+\textbf{阶段} & \textbf{优化器} & \textbf{LR} & \textbf{WD} & \textbf{预热} & \textbf{调度} \\
+\midrule
+预训练 & AdamW & $3\text{e-}4$ & 0.1 & 2000 步 & WSD 或 Cosine \\
+SFT & AdamW & $2\text{e-}5$ & 0.01 & 100 步 & Cosine \\
+LoRA SFT & AdamW & $2\text{e-}4$ & 0.01 & 100 步 & Cosine \\
+\bottomrule
+\end{tabular}
+
+\emph{均使用：$\beta_1{=}0.9$、$\beta_2{=}0.95$、$\epsilon{=}10^{-8}$、\texttt{max\_grad\_norm}=1.0、BF16。RL 设置见 §\ref{sec:rl-optimizer-config}。}
+\end{keybox}
+
+\begin{examplebox}[诊断训练不稳定]
+\begin{lstlisting}[style=pythonstyle]
+# Monitor these metrics to diagnose optimizer issues:
+# 1. Gradient norm -- should be < max_grad_norm most of the time
+# 2. Loss scale (FP16) -- should be stable, not constantly decreasing
+# 3. Parameter update norm -- should be << parameter norm
+
+import torch
+
+def log_optimizer_stats(model, optimizer, step):
+    # Gradient norm (before clipping)
+    total_norm = 0.0
+    for p in model.parameters():
+        if p.grad is not None:
+            total_norm += p.grad.data.norm(2).item() ** 2
+    total_norm = total_norm ** 0.5
+
+    # Adam second moment stats (proxy for adaptive LR)
+    v_norms = []
+    for group in optimizer.param_groups:
+        for p in group['params']:
+            state = optimizer.state[p]
+            if 'exp_avg_sq' in state:
+                v_norms.append(state['exp_avg_sq'].mean().item())
+
+    print(f"Step {step}: grad_norm={total_norm:.3f}, "
+          f"mean_v={sum(v_norms)/len(v_norms):.6f}")
+
+# Red flags:
+# grad_norm >> 1.0 repeatedly -> reduce LR or increase warmup
+# grad_norm == 0.0 -> gradient vanishing or wrong loss
+# loss_scale decreasing -> FP16 overflow, switch to BF16
+# v very small -> Adam not warmed up yet, extend warmup
+\end{lstlisting}
+\end{examplebox}
+
+\begin{intuitionbox}[学习率是最重要的超参数]
+实践中，把学习率设对，比任何其他超参数都更重要。LLM 微调的经验规则是：
+
+\begin{itemize}
+  \item 从上表中的值开始
+  \item 如果损失发散（初始下降后开始上升）：LR 过高
+  \item 如果损失下降很慢并过早进入平台期：LR 过低
+  \item 如果损失不稳定（振荡）：LR 过高或预热太短
+\end{itemize}
+
+第二重要的超参数是 batch size（它会影响梯度噪声，并通过线性缩放规则影响有效 LR）。其他超参数都是次要的。
+\end{intuitionbox}
+
+\section{Flash Attention -- 算法与硬件意识}
+\label{flash-attention-algorithm-and-hardware-awareness}
+
+Flash Attention~\cite{dao2022flashattention, dao2023flashattention2} 是 Transformer 之后深度学习中最有影响力的算法创新之一。它不会改变注意力的数学结果，而是计算\emph{完全相同}的输出；但它重构了内存访问模式，让 GPU 有限的高速 SRAM 承担主要工作，把 HBM 占用从 $O(n^2)$ 降到 $O(n)$，并在典型工作负载上带来 2--4$\times$ 的端到端挂钟时间收益。
+
+\subsection{标准注意力的内存问题}
+\label{the-standard-attention-memory-problem}
+
+标准缩放点积注意力为：
+\[
+\text{Attention}(Q, K, V) = \text{softmax}\!\left(\frac{QK^T}{\sqrt{d_k}}\right) V
+\]
+
+\begin{keybox}[标准注意力的内存复杂度]
+对于序列长度 $n$ 和 head 维度 $d$：
+
+\begin{itemize}
+  \item $Q, K, V \in \mathbb{R}^{n \times d}$: $O(nd)$ 内存
+  \item $S = QK^T \in \mathbb{R}^{n \times n}$: \textbf{$O(n^2)$ 内存}，这是瓶颈
+  \item $P = \text{softmax}(S) \in \mathbb{R}^{n \times n}$: 另一个 $O(n^2)$
+  \item $O = PV \in \mathbb{R}^{n \times d}$: $O(nd)$
+\end{itemize}
+
+当 $n=8192$、$d=128$、使用 BF16 时，仅注意力矩阵就是 $8192^2 \times 2 \approx 134$ MB，且这是\emph{每个 head} 的开销。32 个 head 时，单层的注意力分数就需要 4.3 GB。
+\end{keybox}
+
+\begin{intuitionbox}[为什么 $O(n^2)$ 是灾难性的]
+注意力矩阵必须写入 HBM（长序列下它放不进 SRAM），然后为了 softmax 读回，再为了 $PV$ 乘积再次读取。每次 HBM 往返都很慢。当 $n=32768$（32K 上下文）时，注意力矩阵是 $32768^2 \times 2 \approx 2$ GB，且是\emph{每个 head} 的大小，完全不可行。
+\end{intuitionbox}
+
+\subsection{Flash Attention 的关键洞见 -- 分块与在线 Softmax}
+\label{the-flash-attention-key-insight-tiling-and-online-softmax}
+
+核心洞见是：\textbf{我们从不需要一次把完整的 $n \times n$ 矩阵放入内存}。如果使用\emph{在线 softmax} 技巧，我们可以逐块计算输出 $O$。
+
+\paragraph{在线 Softmax。}
+\label{online-softmax.}
+
+回顾一下，为了数值稳定，softmax 需要一个全局最大值：
+\[
+\text{softmax}(x_i) = \frac{e^{x_i - m}}{\sum_j e^{x_j - m}}, \quad m = \max_j x_j
+\]
+技巧是：在处理新 block 时，我们可以\emph{更新}运行中的最大值和归一化因子，而不必物化完整行。
+
+\begin{keybox}[在线 Softmax 更新规则]
+给定运行状态 $(m_{\text{old}}, \ell_{\text{old}}, O_{\text{old}})$ 和一块新的分数 $s_{\text{new}}$：
+
+\begin{enumerate}
+  \item $m_{\text{new}} = \max(m_{\text{old}},\; \max(s_{\text{new}}))$
+  \item $\ell_{\text{new}} = e^{m_{\text{old}} - m_{\text{new}}} \cdot \ell_{\text{old}}
+        + \sum\_j e^{s\_{\text{new},j} - m\_{\text{new}}}$
+  \item $O_{\text{new}} = \frac{1}{\ell_{\text{new}}} \left(
+        e^{m\_{\text{old}} - m\_{\text{new}}} \cdot \ell\_{\text{old}} \cdot O\_{\text{old}}
+        + e^{s\_{\text{new}} - m\_{\text{new}}} \cdot V\_{\text{new}} \right)$
+\end{enumerate}
+
+这在数学上等价于一次性在所有 block 上计算 softmax。
+\end{keybox}
+
+\subsection{Flash Attention 算法}
+\label{the-flash-attention-algorithm}
+
+\begin{examplebox}[Flash Attention 前向传播 -- Block Tiling]
+\textbf{设置:} SRAM 大小为 $M$。块大小为 $B_r = \lceil M / (4d) \rceil$、$B_c = \min(\lceil M / (4d) \rceil, d)$。
+
+\begin{enumerate}
+  \item 将 $Q$ 划分为 $T_r = \lceil n / B_r \rceil$ 个 block：$Q_1, \ldots, Q_{T_r}$
+  \item 将 $K, V$ 划分为 $T_c = \lceil n / B_c \rceil$ 个 block：$K_1, \ldots, K_{T_c}$
+  \item 初始化输出 $O \in \mathbb{R}^{n \times d}$、运行最大值 $m \in \mathbb{R}^n$、运行和 $\ell \in \mathbb{R}^n$（全部位于 HBM）
+  \item \textbf{外层循环}遍历 $j = 1, \ldots, T_c$：
+
+\begin{enumerate}
+  \item 从 HBM 加载 $K_j, V_j$ 到 SRAM
+  \item \textbf{内层循环}遍历 $i = 1, \ldots, T_r$：
+
+\begin{enumerate}
+  \item 从 HBM 加载 $Q_i, O_i, m_i, \ell_i$ 到 SRAM
+  \item 计算 $S_{ij} = Q_i K_j^T / \sqrt{d}$（保留在 SRAM 中）
+  \item 应用在线 softmax 更新，得到新的 $m_i, \ell_i, O_i$
+  \item 将 $O_i, m_i, \ell_i$ 写回 HBM
+\end{enumerate}
+\end{enumerate}
+  \item 返回 $O$
+\end{enumerate}
+
+\textbf{关键:} $S_{ij}$（注意力 tile）在 SRAM 中计算并丢弃。它\emph{从不会写入 HBM}。
+\end{examplebox}
+
+\begin{keybox}[Flash Attention 复杂度]
+\begin{tabular}{@{}lp{5cm}p{6.5cm}@{}}
+\toprule
+ & \textbf{标准注意力} & \textbf{Flash Attention} \\
+\midrule
+内存（HBM） & $O(n^2)$ & $O(n)$ \\
+HBM 读/写 & $O(n^2 d)$ & $O(n^2 d / M)$ \\
+FLOPs & $O(n^2 d)$ & $O(n^2 d)$（相同） \\
+加速比 & 1$\times$ & 2--4$\times$ \\
+\bottomrule
+\end{tabular}
+
+在前向传播中，总 FLOPs 仍为 $O(n^2 d)$，与标准注意力完全相同。Flash Attention 的速度提升完全来自大幅减少缓慢的 HBM 流量，而不是减少算术计算。（反向传播实际上因为重计算会执行\emph{更多} FLOPs，但挂钟时间仍然更低，因为节省的内存带宽占主导。）
+\end{keybox}
+
+\subsection{Flash Attention 2 -- 更好的并行性}
+\label{flash-attention-2-better-parallelism}
+
+Flash Attention 2~\cite{dao2023flashattention2} 做了三项关键改进：
+
+\begin{enumerate}
+  \item \textbf{减少非 matmul FLOPs:} 原始 FA 在内层循环中有不必要的重缩放操作。FA2 重构循环以尽量减少这些操作。在 A100 上，Tensor Core 矩阵乘法的速度约为标量操作的 16$\times$，因此内层循环中哪怕只有一小部分非 matmul 工作，也会成为延迟瓶颈。
+  \item \textbf{在序列维度上更好地并行:} FA1 只在 batch 和 head 上并行。FA2 还会在 query 序列维度上并行，从而在长序列、小 batch 时更好地利用 GPU。
+  \item \textbf{因果遮蔽优化:} 对于自回归（因果）注意力，大约一半 block 会被完全遮蔽。FA2 会完全跳过这些 block，使因果注意力相比双向注意力获得约 $\sim$2$\times$ 加速。
+\end{enumerate}
+
+\subsection{Flash Attention 3 -- Hopper 架构}
+\label{flash-attention-3-hopper-architecture}
+
+Flash Attention 3~\cite{shah2024flashattention3} 专门为 H100 设计，并利用了三项 Hopper 专有特性：
+
+\begin{itemize}
+  \item \textbf{TMA（Tensor Memory Accelerator）:} H100 有专用硬件单元，可在 HBM 和 SRAM 之间执行异步批量数据移动。FA3 使用 TMA 将数据加载与计算重叠，从而隐藏内存延迟。
+  \item \textbf{Warp-specialization:} FA3 将不同 warp 分配给不同角色（producer warp 通过 TMA 加载数据；consumer warp 执行 MMA）。这是一种软件流水线技术，可以让内存系统和 Tensor Cores 同时保持忙碌。
+  \item \textbf{FP8 支持:} H100 支持 FP8（E4M3/E5M2）Tensor Core 操作，吞吐量是 BF16 的 2$\times$。FA3 支持带逐 block 量化的 FP8 注意力，以保持准确性。
+\end{itemize}
+
+FA3 对 FP16 注意力最高可达到 \textbf{H100 理论峰值的 75\%}，而 FA2 约为 $\sim$35\%。
+
+\subsection{Flash Attention 4 -- Blackwell 架构}
+\label{flash-attention-4-blackwell-architecture}
+
+Flash Attention 4~\cite{zadouri2026flashattention4} 面向 NVIDIA Blackwell GPU（B200/GB200）。这些 GPU 将 Tensor Core 吞吐量提升到 2.25 PFLOP/s（BF16），但非 matmul 单元（指数运算、共享内存带宽）的扩展速度较慢。这种\emph{非对称硬件扩展}意味着瓶颈发生了转移：在 Blackwell 上，注意力的限制不再是 matmul，而是 softmax 指数运算及其周围的共享内存流量。
+
+FA4 用四项关键技术解决这个问题：
+
+\begin{itemize}
+  \item \textbf{全异步 MMA 流水线:} Blackwell 的 MMA 指令完全异步（不同于 Hopper 的 wgmma，后者仍会阻塞等待完成）。FA4 重新设计流水线，在更大的 tile size 上重叠 MMA、TMA 加载和 softmax 重缩放，让所有硬件单元保持饱和。
+  \item \textbf{软件模拟指数函数:} 不调用作为吞吐瓶颈的硬件 \texttt{ex2} 单元，而是用在更快 Tensor Cores 上执行的多项式近似来模拟 $e^x$。这相当于用额外的 matmul 指令换掉指数单元停顿。
+  \item \textbf{条件式 softmax 重缩放:} 标准 FlashAttention 会在每个 tile 上重缩放运行中的 $\max$。FA4 在新 tile 最大值未超过运行最大值时跳过重缩放（实践中很常见），同时节省寄存器 shuffle 和同步屏障。
+  \item \textbf{Tensor Memory + 2-CTA MMA 模式（反向传播）:} 反向传播使用 Blackwell 的\emph{Tensor Memory}（每个 SM 一个比共享内存更大的暂存区）和 2-CTA 协作模式，把两个线程块簇上的 $dQ$ 累积融合起来，使共享内存往返减半。
+\end{itemize}
+
+\begin{keybox}[FA4 实现：CuTe-DSL]
+FA4 是第一个用 \textbf{CuTe-DSL} 编写的 FlashAttention 版本。CuTe-DSL 是一种嵌入 Python 的 GPU kernel 领域专用语言（CUTLASS 4.x 的一部分）。CuTe-DSL 的编译速度比 C++ CUTLASS 模板快 20--30$\times$，同时仍能完全控制寄存器分配和流水线调度。这显著缩短了 kernel 开发的迭代时间。
+\end{keybox}
+
+\paragraph{结果。}
+\label{ch01-results.}
+
+在 B200 上使用 BF16、head-dim 128（因果、seq-len 8K）时：
+
+\begin{itemize}
+  \item \textbf{1613 TFLOP/s}，即 Blackwell 峰值利用率的 71\%
+  \item 比 cuDNN~9.13（NVIDIA 专有融合 kernel）快 \textbf{1.3$\times$}
+  \item 在相同硬件上比 Triton 快 \textbf{2.7$\times$}
+\end{itemize}
+
+\begin{intuitionbox}[硬件--软件共同演进]
+FlashAttention 系列体现了一个关键原则：每代 GPU 都会改变瓶颈位置，因此需要新的算法思路，而不只是重新编译。A80 $\to$ 受内存带宽限制（FA1/FA2：分块 + 重计算）。H100 $\to$ 受数据移动限制（FA3：TMA + warp-specialization）。B200 $\to$ 受非 matmul 计算限制（FA4：软件模拟 exp + 条件式重缩放）。理解\emph{硬件瓶颈在哪里}，是编写高效 kernel 的前提。
+\end{intuitionbox}
+
+\section{预训练：最佳实践}
+\label{sec:pretraining}
+
+预训练是 LLM 开发中最昂贵的阶段，会消耗数百万 GPU 小时，并且需要仔细编排数据、算力和超参数。本节提炼 Llama-3~\cite{grattafiori2024llama3}、Chinchilla~\cite{hoffmann2022chinchilla} 和 GPT-4~\cite{openai2023gpt4} 的关键经验。
+
+\subsection{训练目标}
+\label{training-objective}
+
+所有现代 decoder-only LLM 都使用\textbf{因果语言建模}（CLM）：
+\[
+\mathcal{L}_\text{CLM} = -\frac{1}{T}\sum_{t=1}^T \log P_\theta(x_t \mid x_{<t})
+\]
+这个简单目标在足够数据和规模下，无需显式监督就能产生涌现能力（上下文内学习、推理能力、指令跟随）~\cite{brown2020language}。
+
+\subsection{数据流程}
+\label{data-pipeline}
+
+\begin{keybox}[预训练数据配方]
+\begin{itemize}
+  \item \textbf{规模}: 前沿模型使用 1--15 万亿个 token（Llama-3：15T token）
+  \item \textbf{来源}: 网页抓取（80\%）、代码（10\%）、书籍/论文（5\%）、精选数据（5\%）
+  \item \textbf{去重}: MinHash + 精确子串去重可降低记忆化~\cite{lee2022deduplicating}
+  \item \textbf{质量过滤}: 基于困惑度的分类器、启发式过滤器（长度、语言 ID、毒性）
+  \item \textbf{数据混合}: 跨领域进行温度加权采样；提高代码和数学数据权重以增强推理能力
+\end{itemize}
+\end{keybox}
+
+\subsection{缩放定律}
+\label{scaling-laws}
+
+Hoffmann 等人~\cite{hoffmann2022chinchilla} 表明，计算最优训练需要平衡模型大小 $N$ 和数据大小 $D$：$N_\text{opt} \propto C^{0.50}$，$D_\text{opt} \propto C^{0.50}$。70B 模型的计算最优训练 token 数约为 $\sim$1.4T。实践中，模型通常会被\emph{过度训练}（使用超过 Chinchilla 最优值的 token），因为模型推理成本随模型大小而不是训练 token 数扩展，所以较小但过度训练的模型部署成本更低。
+
+\subsection{关键超参数}
+\label{key-hyperparameters}
+
+\begin{table}[ht!]
+\centering
+\caption{已发布模型的预训练超参数。}
+\begin{tabular}{@{}lp{2.5cm}p{2.8cm}p{2.8cm}p{2.8cm}@{}}
+\toprule
+\textbf{设置} & \textbf{Llama-3 405B} & \textbf{Llama-3 8B} & \textbf{Qwen-2.5 72B} & \textbf{Mistral 7B} \\
+\midrule
+Token 数 & 15T & 15T & 18T & 8T \\
+批量大小（tokens） & 16M & 4M & 4M & 4M \\
+峰值 LR & $8\text{e-}5$ & $3\text{e-}4$ & $3\text{e-}4$ & $3\text{e-}4$ \\
+调度 & WSD & WSD & Cosine & Cosine \\
+权重衰减 & 0.1 & 0.1 & 0.1 & 0.1 \\
+上下文长度 & 8192 & 8192 & 4096$\to$32K & 8192 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{常见失败模式}
+\label{ch01-common-failure-modes}
+
+\begin{warningbox}[预训练陷阱]
+\begin{itemize}
+  \item \textbf{损失尖峰}: 坏数据 batch 或数值不稳定会导致损失突然升高。Llama-3 报告称会回滚到 checkpoint 并跳过有问题的 batch。
+  \item \textbf{记忆化}: 模型逐字吐出训练数据。修复方式：激进去重；监控抽取攻击。
+  \item \textbf{上下文长度}: 在短序列上训练后直接部署到长上下文会失败。应在长文档上继续预训练，并使用 RoPE scaling。
+\end{itemize}
+\end{warningbox}
+
+\section{监督微调（SFT）}
+\label{sec:sft}
+
+SFT 通过在精心整理的 prompt--response 对上训练，把预训练语言模型转化为遵循指令的助手。它是原始语言建模和 RLHF 之间的桥梁。
+
+\subsection{SFT 目标}
+\label{sft-objective}
+
+损失与 CLM 相同，但只在\textbf{response tokens} 上计算：
+\[
+\mathcal{L}_\text{SFT} = -\frac{1}{|y|}\sum_{t=1}^{|y|} \log P_\theta(y_t \mid x_\text{prompt}, y_{<t})
+\]
+Prompt tokens 只提供上下文，不接收梯度（labels 设置为 $-100$）。
+
+\subsection{数据质量：LIMA 原则}
+\label{data-quality-the-lima-principle}
+
+Zhou 等人~\cite{zhou2023lima} 证明，仅用 1,000 个精心整理的样例，效果就足以匹敌用 50K+ 噪声样例训练出的模型。关键要求包括：
+
+\begin{itemize}
+  \item \textbf{多样性}: 覆盖 QA、摘要、代码、数学、创意写作、多轮对话
+  \item \textbf{正确性}: 每个回答都必须事实准确且格式良好
+  \item \textbf{长度平衡}: 混合短回答（1 句话）和长回答（多段）
+  \item \textbf{去污染}: 移除与评测基准重叠的数据
+\end{itemize}
+
+\subsection{训练配置}
+\label{training-configuration}
+
+\begin{lstlisting}[style=pythonstyle]
+from trl import SFTTrainer, SFTConfig
+
+sft_config = SFTConfig(
+    output_dir="./sft_output",
+    max_seq_length=4096,
+    packing=True,              # Pack short examples into full sequences
+    learning_rate=2e-5,
+    lr_scheduler_type="cosine",
+    warmup_ratio=0.1,
+    weight_decay=0.01,
+    max_grad_norm=1.0,
+    num_train_epochs=3,
+    per_device_train_batch_size=4,
+    gradient_accumulation_steps=8,
+    bf16=True,
+    gradient_checkpointing=True,
+)
+trainer = SFTTrainer(model=model, args=sft_config,
+                     train_dataset=dataset, processing_class=tokenizer)
+trainer.train()
+\end{lstlisting}
+
+\subsection{高效训练方案}
+\label{efficient-training-solutions}
+
+标准的 HuggingFace 训练在性能上还有很大的优化空间。一些库能为 SFT 这类工作负载提供即插即用的效率提升：
+
+\paragraph{Liger Kernel~\cite{hsu2024liger}。}
+\label{liger-kernel-.}
+
+这是 LinkedIn 开源的一组 \textbf{Triton 融合 kernel}，可在训练期间替换标准 PyTorch 算子。关键融合包括：
+
+\begin{itemize}
+  \item \textbf{Fused Cross-Entropy}: 将最终线性投影、softmax 和损失计算合并到单个 kernel 中，避免物化完整的 $(\text{batch} \times \text{seq} \times \text{vocab})$ logit 张量。
+  \item \textbf{Fused RMSNorm / SwiGLU / RoPE}: 消除常见 LLM 构件的中间内存分配。
+  \item \textbf{Chunked operations}: 以 tile 处理大张量，使峰值内存保持有界。
+\end{itemize}
+
+\textbf{结果}: 只需一行代码集成（\texttt{apply\_liger\_kernel\_to\_llama()}），即可将吞吐量提高 20\%，内存最多减少 60\%。兼容 FSDP、DeepSpeed 和 LoRA。
+
+\paragraph{Unsloth~\cite{unsloth2024}。}
+\label{unsloth-.}
+
+这是一个专门的微调库，结合了\textbf{自定义 CUDA/Triton kernel} 和激进的内存优化：
+
+\begin{itemize}
+  \item 手动通过 LoRA 层反向传播（避免 autograd 开销）。
+  \item 带融合反量化的 4-bit QLoRA，可在单张 48~GB GPU 上训练 70B 模型。
+  \item 针对每种架构（Llama、Mistral、Qwen、Gemma）的智能 RoPE 和注意力 kernel 融合。
+\end{itemize}
+
+\textbf{结果}: 比原生 HuggingFace + PEFT 快 2--5$\times$，VRAM 减少 60--70\%。对单 GPU 和消费级硬件工作流尤其有影响。
+
+\paragraph{torchtune~\cite{torchtune2024}。}
+\label{torchtune-.}
+
+这是 Meta 原生 PyTorch 微调库（开发在 2025 年逐步收缩），围绕\textbf{可组合性}而不是单体抽象设计：
+
+\begin{itemize}
+  \item 纯 PyTorch，没有 trainer class；recipe 是可读的单文件脚本。
+  \item 原生集成 \texttt{torch.compile}、FSDP2 和 activation checkpointing。
+  \item 一等支持 QLoRA、全量微调和知识蒸馏。
+  \item 内置面向后训练压缩的量化感知训练（QAT）。
+\end{itemize}
+
+\textbf{结果}: 速度与自定义方案相当，但具备完整可调试性，没有框架锁定。
+
+\begin{keybox}[选择效率栈]
+\begin{itemize}
+  \item \textbf{$\leq$1 GPU 上快速做 LoRA/QLoRA}: Unsloth（最快完成训练，设置最少）
+  \item \textbf{多 GPU 全量微调}: TRL/DeepSpeed + Liger Kernel（大规模下吞吐量最佳）
+  \item \textbf{研究 / 自定义训练循环}: torchtune（透明、易改、原生 PyTorch）
+\end{itemize}
+
+它们是\emph{互补的}：Liger kernels 可以同时用于 TRL 和 torchtune 工作流。
+\end{keybox}
+
+\subsection{最佳实践}
+\label{best-practices}
+
+\begin{table}[ht!]
+\centering
+\caption{SFT 训练指南。}
+\begin{tabular}{@{}lp{11cm}@{}}
+\toprule
+\textbf{实践} & \textbf{细节} \\
+\midrule
+Packing & 将多个短样例拼接为一个序列（用 EOS 分隔）。避免 padding 浪费。 \\
+NEFTune~\cite{jain2024neftune} & 向嵌入加入均匀噪声（$\alpha=5$）。零成本让 MT-Bench 提升 5--15\%。 \\
+Chat template & 始终使用模型原生模板。模板不匹配会降低质量。 \\
+Epochs & 大数据集使用 2--3；小型（$<$10K）精选集最多可用 5。过度训练会导致格式记忆化。 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{intuitionbox}[仅有 SFT 还不够]
+SFT 会教会模型格式和基本指令跟随，但无法可靠教会：\emph{偏好}（哪个回答更好，需要 RLHF/DPO）、\emph{拒答}（什么时候不回答，需要安全训练）、\emph{校准}（说出 ``I don’t know''，需要带真实性奖励的 RL），或\emph{复杂推理}（多步链条，需要带可验证奖励的 RL）。完整流程是：Pretrain $\to$ SFT $\to$ RLHF/DPO。
+\end{intuitionbox}

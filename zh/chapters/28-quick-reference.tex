@@ -1,0 +1,417 @@
+\chapter{快速参考}
+\label{quick-reference}
+
+本章汇总关键方程、架构规格、API 参考和失效模式诊断，方便在开发和调试时快速查阅。
+
+\section{核心 RL 与对齐方程}
+\label{core-rl-alignment-equations}
+
+\begin{align}
+\text{PPO Clip:}&\quad L = \mathbb{E}[\min(r_t\hat{A}_t, \text{clip}(r_t,1{\pm}\epsilon)\hat{A}_t)], \quad r_t = \pi_\theta(a_t|s_t)/\pi_{\text{old}}(a_t|s_t) \\
+\text{DPO:}&\quad L = -\mathbb{E}[\log\sigma(\beta\log\tfrac{\pi_\theta(y_w|x)}{\pi_\text{ref}(y_w|x)} - \beta\log\tfrac{\pi_\theta(y_l|x)}{\pi_\text{ref}(y_l|x)})] \\
+\text{GRPO:}&\quad \hat{A}_i = (r_i - \mu_G)/\sigma_G, \quad \text{then PPO clip update (no critic)} \\
+\text{KTO:}&\quad L = \lambda_w(1 - v(y_w)) + \lambda_l \cdot v(y_l), \quad v = \sigma(\beta\log(\pi_\theta/\pi_\text{ref}) - z) \\
+\text{IPO:}&\quad L = \mathbb{E}[(\log(\pi_\theta(y_w)/\pi_\text{ref}(y_w)) - \log(\pi_\theta(y_l)/\pi_\text{ref}(y_l)) - 1/(2\beta))^2] \\
+\text{ORPO:}&\quad L = L_\text{SFT}(y_w) - \lambda\log\sigma(\log(\text{odds}(y_w)/\text{odds}(y_l))) \\
+\text{GAE:}&\quad \hat{A}_t = \textstyle\sum_{l=0}^{T-t}(\gamma\lambda)^l\delta_{t+l}, \quad \delta_t = r_t + \gamma V(s_{t+1}) - V(s_t) \\
+\text{KL Penalty:}&\quad R_\text{total} = r_\phi(x,y) - \beta D_\text{KL}[\pi_\theta(y|x)\|\pi_\text{ref}(y|x)] \\
+\text{RM (Bradley-Terry):}&\quad L = -\mathbb{E}[\log\sigma(r_\phi(x,y_w)-r_\phi(x,y_l))] \\
+\text{Best-of-N:}&\quad y^* = \arg\max_{y_i \sim \pi_\theta(\cdot|x),\, i=1..N} r_\phi(x, y_i)
+\end{align}
+
+\section{Transformer 与架构公式}
+\label{transformer-architecture-formulas}
+
+{\small
+\begin{align}
+\text{Self-Attention:}&\quad \text{Attn}(Q,K,V) = \text{softmax}(QK^\top / \sqrt{d_k}) \cdot V \\
+\text{Multi-Head:}&\quad \text{MHA}(X) = \text{Concat}(\text{head}_1, \ldots, \text{head}_h)W^O,\quad \text{head}_i = \text{Attn}(XW_i^Q, XW_i^K, XW_i^V) \\
+\text{RoPE:}&\quad f(x_m, m) = x_m e^{im\theta_j}, \quad \theta_j = 10000^{-2j/d} \\
+\text{LoRA:}&\quad W' = W_0 + (\alpha/r) \cdot BA, \quad B \in \mathbb{R}^{d \times r},\; A \in \mathbb{R}^{r \times k} \\
+\text{KD (soft targets):}&\quad L_\text{KD} = (1{-}\alpha)L_\text{CE}(y, \hat{y}) + \alpha\, T^2 \cdot \text{KL}(p_T^\text{teacher} \| p_T^\text{student}) \\
+\text{FFN (SwiGLU):}&\quad \text{FFN}(x) = (\text{Swish}(xW_1) \odot xW_3) W_2
+\end{align}
+}
+
+\section{解码方法}
+\label{decoding-methods}
+
+\noindent{\small
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{2.8cm}>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}X@{}}
+\toprule
+\textbf{方法} & \textbf{公式 / 规则} & \textbf{关键参数} \\
+\midrule
+贪心 & $y_t = \arg\max_v P(v|y_{<t})$ & --- \\
+Beam search & 按联合概率保留 top-$B$ 个部分序列 & $B=4$--$8$ \\
+Temperature & $P'(v) = \text{softmax}(\text{logit}_v / T)$ & $T \in [0.1, 1.5]$ \\
+Top-$k$ & 除 top-$k$ logits 外全部置零，然后重新归一化 & $k=40$--$100$ \\
+Top-$p$（nucleus） & 保留满足 $\sum_{v \in V'} P(v) \geq p$ 的最小集合 $V'$ & $p=0.9$--$0.95$ \\
+Min-$p$ & 保留满足 $P(v) \geq p_\text{min} \cdot P(v_\text{max})$ 的 token & $p_\text{min}=0.05$--$0.1$ \\
+重复惩罚 & 若 $v$ 之前出现过，则 $\text{logit}_v \leftarrow \text{logit}_v / \theta$ & $\theta=1.1$--$1.3$ \\
+\bottomrule
+\end{tabularx}
+}
+
+\section{系统与并行}
+\label{systems-parallelism}
+
+\noindent{\small
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{3.2cm}>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}X@{}}
+\toprule
+\textbf{公式} & \textbf{值（70B，BF16）} & \textbf{说明} \\
+\midrule
+模型内存 & $2P$ bytes & $140$ GB（仅权重） \\
+Adam 优化器 & $2P \times 4$ bytes (m + v) & $280$ GB \\
+完整训练占用 & $\sim 8P$ bytes & $560$ GB（权重 + opt + grad） \\
+FSDP 每 GPU 内存 & $8P / N_\text{GPUs}$ & 8 块 GPU 时 $70$ GB \\
+生成算术强度 & $2P / 2P = 1$ FLOP/byte & 严重受内存带宽限制 \\
+Token 速率（生成） & HBM\_BW $/ (2P)$ & $\sim$14 tok/s（A100，batch=1） \\
+TP AllReduce / layer & $2 \times 2 \cdot \frac{T-1}{T} \cdot bsd$ bytes & $\sim$188 MB（70B，TP=8） \\
+PP 气泡比例 & $(P-1)/(P+M-1)$ & $P$=stage 数，$M$=micro-batch 数 \\
+MFU & observed\_toks $\times$ 6$P$ / peak\_FLOPS & 目标：$>40\%$ \\
+\bottomrule
+\end{tabularx}
+}
+
+\section{GPU 硬件规格}
+\label{gpu-hardware-specs}
+
+\noindent{\footnotesize
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{2.0cm}>{\raggedright\arraybackslash}p{1.9cm}>{\raggedright\arraybackslash}p{2.4cm}>{\raggedright\arraybackslash}p{1.8cm}>{\raggedright\arraybackslash}p{1.8cm}>{\raggedright\arraybackslash}X@{}}
+\toprule
+\textbf{GPU} & \textbf{内存} & \textbf{带宽（HBM）} & \textbf{BF16 TFLOPS} & \textbf{NVLink} & \textbf{备注} \\
+\midrule
+A100-80GB & 80 GB HBM2e & 2.0 TB/s & 312 & 600 GB/s & 主力卡，广泛可用 \\
+H100-80GB & 80 GB HBM3 & 3.35 TB/s & 989 & 900 GB/s & 当前一代，支持 FP8 \\
+H200-141GB & 141 GB HBM3e & 4.8 TB/s & 989 & 900 GB/s & 大上下文 / 更少 GPU \\
+B200 & 192 GB HBM3e & 8.0 TB/s & 2250 & 1800 GB/s & 下一代（2025） \\
+\bottomrule
+\end{tabularx}
+}
+
+\section{超参数范围}
+\label{hyperparameter-ranges}
+
+\noindent{\small
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{2.7cm}>{\raggedright\arraybackslash}p{2.6cm}>{\raggedright\arraybackslash}p{2.2cm}>{\raggedright\arraybackslash}X@{}}
+\toprule
+\textbf{参数} & \textbf{典型范围} & \textbf{默认值} & \textbf{备注} \\
+\midrule
+$\beta$ (DPO/KTO) & 0.05--0.5 & 0.1 & 越高 = 越保守 \\
+$\epsilon$ (PPO clip) & 0.1--0.3 & 0.2 & 越高 = 更新越激进 \\
+$\gamma$ (GAE discount) & 0.99--1.0 & 1.0 & 回合式任务使用 1.0 \\
+$\lambda$ (GAE) & 0.9--0.99 & 0.95 & 越低 = 偏差越大、方差越小 \\
+KL coeff ($\beta_\text{KL}$) & 0.01--0.2 & 0.05 & 自动适配到目标 KL $\approx$ 5--8 \\
+LR (RLHF) & 1e-7 -- 5e-6 & 5e-7 & 远低于预训练 \\
+LR (SFT) & 1e-5 -- 5e-5 & 2e-5 & 标准微调范围 \\
+LoRA rank $r$ & 8--128 & 16--64 & $r$ 越高 = 容量越大、内存越多 \\
+LoRA alpha $\alpha$ & $r$ -- $2r$ & $2r$ & 缩放因子；$\alpha/r$ 是有效尺度 \\
+Temperature (gen) & 0.6--1.0 & 0.7 & 越低 = 候选多样性越低 \\
+Num generations $K$ & 4--64 & 4--16 & 用于 GRPO/Online DPO/Best-of-N \\
+Grad clip norm & 0.5--2.0 & 1.0 & 防止梯度爆炸 \\
+\bottomrule
+\end{tabularx}
+}
+
+\section{TRL API 快速参考}
+\label{trl-api-quick-reference}
+
+\noindent{\small
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{2.8cm}>{\raggedright\arraybackslash}p{2.6cm}>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}X@{}}
+\toprule
+\textbf{Trainer} & \textbf{方法} & \textbf{关键配置} & \textbf{数据格式} \\
+\midrule
+\texttt{SFTTrainer} & 监督微调 & \texttt{packing, max\_seq\_length} & prompt + completion \\
+\texttt{RewardTrainer} & 奖励模型 & \shortstack[l]{\texttt{center\_rewards}\\\texttt{\_coefficient}} & prompt + chosen + rejected \\
+\texttt{PPOTrainer} & PPO & \texttt{init\_kl\_coef, target\_kl, cliprange} & prompts（在线生成） \\
+\texttt{DPOTrainer} & DPO/IPO & \shortstack[l]{\texttt{beta,}\\\texttt{loss\_type="sigmoid"}\\\texttt{/"ipo"}} & prompt + chosen + rejected \\
+\texttt{GRPOTrainer} & GRPO & \texttt{num\_generations, beta, use\_vllm} & prompts + reward\_fn \\
+\shortstack[l]{\texttt{OnlineDPO}\\\texttt{Trainer}} & Online DPO & \texttt{num\_generations, reward\_model\_path} & prompts（在线生成） \\
+\texttt{KTOTrainer} & KTO & \shortstack[l]{\texttt{desirable\_weight,}\\\texttt{undesirable\_weight}} & prompt + completion + label \\
+\texttt{ORPOTrainer} & ORPO & \texttt{beta} & prompt + chosen + rejected \\
+\texttt{Best-of-N (manual)} & Best-of-N & \texttt{n\_samples} & prompts（模型推理） \\
+\bottomrule
+\end{tabularx}
+}
+
+\section{RAG 流程公式}
+\label{rag-pipeline-formulas}
+
+\begin{align}
+\text{Cosine similarity:}&\quad \text{sim}(q, d) = \frac{q \cdot d}{\|q\| \cdot \|d\|} \\
+\text{Retrieval:}&\quad \mathcal{D}_k = \text{top-}k_{d \in \mathcal{C}} \; \text{sim}(\text{embed}(q),\; \text{embed}(d)) \\
+\text{RAG generation:}&\quad P(y|q) = P_\text{LLM}(y \;|\; q, \mathcal{D}_k) \\
+\text{Chunking overlap:}&\quad \text{stride} = \text{chunk\_size} - \text{overlap} \\
+\text{Reranker (cross-enc):}&\quad \text{score}(q, d) = \text{MLP}(\text{BERT}([q; d]))
+\end{align}
+
+\section{智能体式设计模式}
+\label{agentic-design-patterns}
+
+\noindent{\small
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{3.2cm}>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}X@{}}
+\toprule
+\textbf{模式} & \textbf{结构} & \textbf{最适合} \\
+\midrule
+ReAct & Think $\to$ Act $\to$ Observe $\to$ loop & 通用工具使用智能体 \\
+Plan-and-Execute & Plan $\to$ Execute steps $\to$ Revise & 长时程、结构化任务 \\
+Supervisor & Router $\to$ specialist agents & 多领域、子任务边界清晰 \\
+Swarm（handoffs） & 智能体转交控制权 + 上下文 & 客服、升级处理流程 \\
+Hierarchical & 委派型智能体树 & 复杂分解 \\
+Human-in-the-loop & Agent $\to$ Approval gate $\to$ Continue & 高风险、不可逆动作 \\
+\bottomrule
+\end{tabularx}
+}
+
+\section{智能体通信协议}
+\label{agent-communication-protocols}
+
+\noindent{\small
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{2.7cm}>{\raggedright\arraybackslash}p{2.5cm}>{\raggedright\arraybackslash}p{2.8cm}>{\raggedright\arraybackslash}X@{}}
+\toprule
+\textbf{协议} & \textbf{范围} & \textbf{传输} & \textbf{关键概念} \\
+\midrule
+MCP & 工具集成 & stdio / HTTP+SSE & 服务器暴露工具；客户端发现并调用 \\
+A2A & 智能体间通信 & HTTP + JSON-RPC & 带生命周期的任务（submitted$\to$working$\to$done） \\
+OpenAI Function Calling & 工具使用 & API payload & \texttt{tools[]} 数组中的 JSON schema \\
+\bottomrule
+\end{tabularx}
+}
+
+\section{上下文窗口预算}
+\label{context-window-budget}
+
+\begin{equation}
+C \geq \underbrace{S}_{\text{system}} + \underbrace{M}_{\text{memory/RAG}} + \underbrace{T}_{\text{tool defs}} + \underbrace{H}_{\text{history}} + \underbrace{R}_{\text{reserved output}}
+\end{equation}
+
+128K 上下文的\textbf{经验法则}：
+
+\begin{itemize}
+  \item System prompt：1--4K tokens（固定）
+  \item Tool definitions：2--8K（随工具数量扩展）
+  \item RAG context：4--16K（top-$k$ chunks）
+  \item History：无界增长 $\rightarrow$ 摘要/截断
+  \item Reserved output：2--8K
+\end{itemize}
+
+\section{常见失效模式与修复}
+\label{common-failure-modes-fixes}
+
+\noindent\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lll@{}}
+\toprule
+\textbf{症状} & \textbf{可能原因} & \textbf{修复} \\
+\midrule
+奖励上升，质量下降 & 奖励黑客 & RM 集成、长度惩罚、增大 $\beta$ \\
+KL 爆炸（$>$15） & LR 过高或模式坍缩 & 降低 LR，回滚 checkpoint \\
+熵坍缩 & 过早收敛 & 增加熵系数，提高 temperature \\
+训练损失 NaN & 梯度爆炸 & 降低 LR，提高 grad clip，检查数据 \\
+5K 步后仍无改进 & prompt 分布不佳 & Goldilocks 过滤器（20--80\% 通过率） \\
+基准回退 & 对齐税 & 减少 RL 预算，使用 LoRA，混入 SFT 数据 \\
+长度单调增加 & RM 中的长度利用 & 长度惩罚，用长度控制重新训练 RM \\
+生成期间 OOM & KV cache 溢出 & 减小 batch，增加 TP，使用 PagedAttention \\
+智能体无限循环 & 缺少最大迭代保护 & 设置 \texttt{max\_iterations}，添加循环检测 \\
+工具调用解析失败 & 输出格式不一致 & few-shot 示例，constrained decoding \\
+RAG 返回无关文档 & embedding / chunking 较差 & reranker、hybrid search、更小 chunk \\
+多智能体死锁 & 循环依赖 & 强制 DAG，每个智能体设置 timeout \\
+\bottomrule
+\end{tabular}}
+
+\section{方法选择决策树}
+\label{method-selection-decision-tree}
+
+\begin{enumerate}
+  \item \textbf{是否有成对偏好（chosen + rejected）？}
+
+\begin{itemize}
+  \item 标签噪声大 $\rightarrow$ \textbf{IPO}
+  \item 内存受限，尚未做 SFT $\rightarrow$ \textbf{ORPO}
+  \item 数据干净，算力有限 $\rightarrow$ \textbf{DPO}
+  \item DPO 进入平台期，希望探索 $\rightarrow$ \textbf{Online DPO}
+\end{itemize}
+  \item \textbf{是否只有二元反馈（thumbs up/down）？} $\rightarrow$ \textbf{KTO}
+  \item \textbf{是否有可验证奖励（math/code）？} $\rightarrow$ \textbf{GRPO}
+  \item \textbf{是否需要最高质量且不计成本？} $\rightarrow$ \textbf{PPO}
+  \item \textbf{是否希望不训练就改进？} $\rightarrow$ \textbf{Best-of-N}
+\end{enumerate}
+
+\section{评估指标}
+\label{evaluation-metrics}
+
+\noindent{\small
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{3.2cm}>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}X@{}}
+\toprule
+\textbf{指标} & \textbf{范围} & \textbf{衡量内容} \\
+\midrule
+Perplexity & $[1, \infty)$ & 模型惊讶度；越低 = 语言建模越好 \\
+Win Rate（vs.~baseline） & $[0, 1]$ & 裁判/人类偏好的输出比例 \\
+BLEU & $[0, 1]$ & 与参考答案的 $n$-gram 重叠（偏重精确率） \\
+ROUGE-L & $[0, 1]$ & 与参考答案的最长公共子序列 \\
+Pass@$k$ & $[0, 1]$ & $k$ 个代码样本中 $\geq$1 个通过测试的概率 \\
+MMLU / GPQA & $[0, 1]$ & 知识/推理基准上的多选题准确率 \\
+HumanEval & $[0, 1]$ & 生成代码的功能正确性 \\
+Faithfulness（RAG） & $[0, 1]$ & 由检索上下文支持的声明比例 \\
+Context Relevancy & $[0, 1]$ & 检索内容与查询相关的比例 \\
+Answer Relevancy & $[0, 1]$ & 答案回应问题的程度 \\
+\bottomrule
+\end{tabularx}
+}
+
+\section{推理过程与测试时扩展}
+\label{reasoning-test-time-scaling}
+
+\noindent{\small
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{3.2cm}>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}X@{}}
+\toprule
+\textbf{方法} & \textbf{计算成本} & \textbf{机制} \\
+\midrule
+Chain-of-Thought (CoT) & 1.5--3$\times$ tokens & prompt 中写入 ``Think step by step'' \\
+Self-Consistency & $N \times$ generation & 采样 $N$ 条 CoT 路径，对最终答案多数投票 \\
+Tree-of-Thought (ToT) & $B \times D \times$ generation & 在推理树上 BFS/DFS；评估分支 \\
+Best-of-$N$ & $N \times$ generation & 采样 $N$ 个，用 RM 打分，选择最高者 \\
+Beam search（on reasoning） & $B \times$ generation & 维护 top-$B$ 个部分推理链 \\
+Budget forcing & 可变 & 为更难问题动态分配更多 token \\
+Verification（ORM/PRM） & $N \times$ gen + scoring & 生成 $N$ 个解，按结果/过程 RM 排序 \\
+\bottomrule
+\end{tabularx}
+}
+
+\section{记忆系统类型}
+\label{memory-system-types}
+
+\noindent{\small
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{3.2cm}>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}X@{}}
+\toprule
+\textbf{类型} & \textbf{存储} & \textbf{用例} \\
+\midrule
+工作记忆 & 上下文窗口 & 当前对话、即时工具结果 \\
+情节记忆 & 向量存储 & 过往交互、用户偏好、会话历史 \\
+语义记忆 & 知识图谱 / embeddings & 事实、概念、领域知识 \\
+程序性记忆 & 技能库 / 代码 & 操作步骤、已学习的工作流 \\
+\bottomrule
+\end{tabularx}
+}
+
+\section{MCP 快速参考}
+\label{mcp-quick-reference}
+
+\noindent{\small
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{2.6cm}>{\raggedright\arraybackslash}p{2.5cm}>{\raggedright\arraybackslash}p{2.5cm}>{\raggedright\arraybackslash}X@{}}
+\toprule
+\textbf{原语} & \textbf{方向} & \textbf{有副作用？} & \textbf{用途} \\
+\midrule
+Tools & Client $\to$ Server & 是 & 执行动作（create、modify、delete） \\
+Resources & Client $\to$ Server & 否（只读） & 读取数据（files、DB records、configs） \\
+Prompts & Client $\to$ Server & 否 & 常见任务的可复用模板 \\
+Sampling & Server $\to$ Client & 否 & 服务器请求客户端执行 LLM 生成 \\
+\bottomrule
+\end{tabularx}
+}
+
+\textbf{传输}：\texttt{stdio}（本地子进程）或 \texttt{HTTP+SSE}（远程，可流式传输）。\\
+
+\textbf{发现}：客户端在连接初始化时调用 \texttt{tools/list}、\texttt{resources/list}、\texttt{prompts/list}。\\
+
+\textbf{工具注解}：\texttt{readOnlyHint}、\texttt{destructiveHint}、\texttt{idempotentHint}、\texttt{openWorldHint}。
+
+\section{A2A 协议快速参考}
+\label{a2a-protocol-quick-reference}
+
+\noindent{\small
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{3.0cm}>{\raggedright\arraybackslash}X@{}}
+\toprule
+\textbf{概念} & \textbf{说明} \\
+\midrule
+Agent Card & 位于 \texttt{/.well-known/agent.json} 的 JSON --- 名称、技能、支持的内容类型 \\
+Task & 工作单元：\texttt{id}、\texttt{status}、\texttt{artifacts}。生命周期：submitted $\to$ working $\to$ completed/failed \\
+Message & 任务内的通信单元（role: user/agent，parts: text/file/data） \\
+Artifact & 智能体产生的输出（结构化数据、文件、生成内容） \\
+Push Notifications & 长时运行任务基于 webhook 的更新（通过 \texttt{tasks/pushNotification/set}） \\
+\bottomrule
+\end{tabularx}
+}
+
+\textbf{关键端点}：\texttt{tasks/send}（创建/更新）、\texttt{tasks/get}（轮询状态）、\texttt{tasks/sendSubscribe}（SSE stream）。
+
+\section{智能体框架对比}
+\label{agent-framework-comparison}
+
+\noindent{\small
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{3.0cm}>{\raggedright\arraybackslash}p{2.7cm}>{\raggedright\arraybackslash}p{2.5cm}>{\raggedright\arraybackslash}X@{}}
+\toprule
+\textbf{框架} & \textbf{编排} & \textbf{多智能体} & \textbf{最适合} \\
+\midrule
+LangGraph & 显式状态图 & 条件路由 & 生产：持久化、HITL、精细控制 \\
+OpenAI Agents SDK & 声明式 handoffs & 基于 handoff & 简单性：guardrails、tracing、快速开始 \\
+AutoGen (AG2) & 对话驱动 & GroupChat & 原型：代码执行、研究 \\
+CrewAI & 基于角色的团队 & 顺序/并行 & 低代码：快速演示、简单 pipeline \\
+Google ADK & Session + events & A2A 原生 & 企业：artifact 管理、多模态 \\
+\bottomrule
+\end{tabularx}
+}
+
+\section{智能体式 RL 公式}
+\label{agentic-rl-formulas}
+
+\begin{align}
+\text{Trajectory GRPO:}&\quad \hat{A}_i = (R(\tau_i) - \mu_G)/\sigma_G, \quad R(\tau_i) = \sum_{t} r_t^{(\tau_i)} \\
+\text{Agent reward:}&\quad R = w_1 R_\text{task} + w_2 R_\text{efficiency} + w_3 R_\text{safety}, \quad R_\text{eff} = \max(0, 1 - \text{steps}/N_\text{max}) \\
+\text{Masking:}&\quad \mathcal{L} = \sum_{t \in \text{agent tokens}} \min(r_t \hat{A}_t,\; \text{clip}(r_t) \hat{A}_t) \quad \text{(mask env outputs)} \\
+\text{Pass@}k:&\quad 1 - \frac{\binom{n-c}{k}}{\binom{n}{k}}, \quad n = \text{total samples},\; c = \text{correct}
+\end{align}
+
+\section{智能体安全清单}
+\label{agent-security-checklist}
+
+\noindent{\small
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{3.2cm}>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}X@{}}
+\toprule
+\textbf{威胁} & \textbf{层} & \textbf{缓解措施} \\
+\midrule
+Prompt injection（direct） & 输入 & 输入校验、指令层级、分隔符 \\
+Prompt injection（indirect） & 工具输出 & 将工具输出视为不可信；不要遵循检索文档中的指令 \\
+工具误用 & 执行 & 最小权限；\texttt{destructiveHint} 门控；沙箱化 \\
+数据外泄 & 输出 & 输出过滤；限制工具只能访问允许的域 \\
+过度自主性 & 架构 & 最大迭代次数；成本预算；人类批准门控 \\
+Confused deputy & 多智能体 & 验证任务来源；基于能力的访问控制 \\
+\bottomrule
+\end{tabularx}
+}
+
+\section{智能体评估指标}
+\label{agent-evaluation-metrics}
+
+\noindent{\small
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{3.2cm}>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}X@{}}
+\toprule
+\textbf{指标} & \textbf{公式 / 定义} & \textbf{目标} \\
+\midrule
+Task Success Rate (TSR) & 正确完成数 / 总任务数 & $>85\%$（生产） \\
+完成步数 & 每个成功任务的平均智能体动作数 & 越低 = 越高效 \\
+单任务成本 & 总 tokens $\times$ price/token & 取决于预算 \\
+Latency（TTFC） & 从请求到首个有用输出的时间 & 交互场景 $<5$s \\
+工具调用准确率 & 正确工具选择数 / 总调用数 & $>90\%$ \\
+恢复率 & 成功重试数 / 初始失败数 & $>60\%$ \\
+人工升级率 & 需要人类介入的任务数 / 总任务数 & $<15\%$ \\
+\bottomrule
+\end{tabularx}
+}
+
+\section{关键智能体式基准}
+\label{key-agentic-benchmarks}
+
+\noindent{\small
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{3.1cm}>{\raggedright\arraybackslash}p{2.8cm}>{\raggedright\arraybackslash}p{2.5cm}>{\raggedright\arraybackslash}X@{}}
+\toprule
+\textbf{基准} & \textbf{领域} & \textbf{指标} & \textbf{SOTA（2025）} \\
+\midrule
+SWE-bench Verified & 软件工程 & 已解决问题比例 & $\sim$70\% \\
+WebArena & Web 浏览 & 任务成功率 & $\sim$40\% \\
+OSWorld & 桌面计算机使用 & 任务成功率 & $\sim$25\% \\
+GAIA & 通用 AI 助手 & 精确匹配准确率 & $\sim$75\%（L1） \\
+Tau-bench & 工具使用可靠性 & 通过率（5 次试验） & $\sim$65\% \\
+HumanEval / MBPP & 代码生成 & Pass@1 & $>95\%$ \\
+\bottomrule
+\end{tabularx}
+}

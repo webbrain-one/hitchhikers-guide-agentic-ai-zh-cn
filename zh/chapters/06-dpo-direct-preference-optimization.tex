@@ -1,0 +1,789 @@
+\chapter{DPO --- 直接偏好优化}
+\label{dpo-direct-preference-optimization}
+
+\section{动机}
+\label{ch06-motivation}
+
+PPO 需要在内存中同时放置 4 个模型（策略、参考模型、奖励模型、价值头），需要复杂的 RL 基础设施，而且以不稳定著称。DPO~\cite{rafailov2023direct} 提出的问题是：\emph{能不能跳过 RL，直接从偏好中学习？}
+
+\textbf{关键洞见}: 在 RLHF 目标（奖励最大化 + KL 惩罚）下，最优策略存在\textbf{闭式解}。由此可以推导出一个监督损失，隐式优化同一个目标。
+
+\section{数学推导}
+\label{mathematical-derivation}
+
+\textbf{第 1 步}: RLHF 目标：$\max_\pi \mathbb{E}_{x,y\sim\pi}[r(x,y)] - \beta D_\text{KL}[\pi\|\pi_\text{ref}]$
+
+\textbf{第 2 步}: 最优解为：$\pi^*(y|x) = \frac{1}{Z(x)} \pi_\text{ref}(y|x) \exp\left(\frac{r(x,y)}{\beta}\right)$
+
+\textbf{第 3 步}: 重新整理，用策略表示奖励：$r(x,y) = \beta \log \frac{\pi^*(y|x)}{\pi_\text{ref}(y|x)} + \beta \log Z(x)$
+
+\textbf{第 4 步}: 代入 Bradley-Terry 偏好模型 $P(y_w \succ y_l) = \sigma(r(y_w) - r(y_l))$。$Z(x)$ 会相互抵消！
+
+\begin{equation}
+\boxed{\mathcal{L}_\text{DPO}(\theta) = -\mathbb{E}_{(x, y_w, y_l)}\left[\log\sigma\left(\beta\log\frac{\pi_\theta(y_w|x)}{\pi_\text{ref}(y_w|x)} - \beta\log\frac{\pi_\theta(y_l|x)}{\pi_\text{ref}(y_l|x)}\right)\right]}
+\end{equation}
+
+\begin{intuitionbox}[DPO 实际做了什么]
+将\textbf{隐式奖励}定义为 $\hat{r}(x,y) = \beta\log\frac{\pi_\theta(y|x)}{\pi_\text{ref}(y|x)}$。
+
+DPO 最小化交叉熵损失，其中“标签”是：被选中响应的隐式奖励应该高于被拒绝响应。间隔由 $\beta$ 控制：
+
+\begin{itemize}
+  \item 大 $\beta$: 需要大间隔 $\rightarrow$ 策略移动更激进 $\rightarrow$ 有遗忘风险
+  \item 小 $\beta$: 小间隔就足够 $\rightarrow$ 策略保持接近参考模型 $\rightarrow$ 更保守
+\end{itemize}
+
+参考模型充当正则化器：策略对参考模型的任何偏离，都必须通过更好地契合偏好来“证明”其合理性。
+\end{intuitionbox}
+
+\section{梯度分析}
+\label{gradient-analysis}
+
+DPO 梯度可分解为：
+\begin{equation}
+\nabla_\theta \mathcal{L} = -\beta \cdot \underbrace{\sigma(-\hat{r}_w + \hat{r}_l)}_{\text{权重：模型出错时更高}} \cdot \left[\nabla_\theta \log\pi_\theta(y_w|x) - \nabla_\theta \log\pi_\theta(y_l|x)\right]
+\end{equation}
+ \textbf{解释}: 这个梯度会提高被选中响应的概率，并降低被拒绝响应的概率。当模型当前偏好错误答案时，权重最大 --- 因此学习会聚焦在“容易混淆”的样本对上。
+
+\begin{examplebox}[具体 DPO 示例]
+\textbf{Prompt}: “给 10 岁孩子解释量子纠缠。”
+
+\textbf{Chosen}（$y_w$）: “想象你有两枚神奇硬币。你抛出其中一枚，如果它正面朝上，另一枚不管离多远都会立刻变成反面朝上！”\\
+
+$\log\pi_\theta(y_w|x) = -15.3$, $\log\pi_\text{ref}(y_w|x) = -16.1$
+
+\textbf{Rejected}（$y_l$）: “量子纠缠是一种现象，其中两个粒子会变得相关，以至于无法独立描述其中一个粒子的量子态。”\\
+
+$\log\pi_\theta(y_l|x) = -12.8$, $\log\pi_\text{ref}(y_l|x) = -12.5$
+
+\textbf{隐式奖励}: $\hat{r}_w = 0.1 \times ((-15.3) - (-16.1)) = 0.08$, $\hat{r}_l = 0.1 \times ((-12.8) - (-12.5)) = -0.03$
+
+\textbf{损失输入}: $\sigma(0.08 - (-0.03)) = \sigma(0.11) = 0.527$
+
+\textbf{损失}: $-\log(0.527) = 0.64$ --- 模型只是略微偏好被选中响应。梯度会强力推动。
+
+训练之后：被选中响应的概率上升，被拒绝响应的概率下降，直到间隔稳定在约 $1/(2\beta)$。
+\end{examplebox}
+
+\section{TRL 实现}
+\label{ch06-trl-implementation}
+
+下面展示一个使用 HuggingFace TRL 的最小可运行示例。
+
+\begin{lstlisting}[style=pythonstyle]
+from trl import DPOConfig, DPOTrainer
+from transformers import AutoModelForCausalLM, AutoTokenizer
+from peft import LoraConfig
+from datasets import load_dataset
+
+model = AutoModelForCausalLM.from_pretrained("meta-llama/Llama-3.1-8B-Instruct",
+    torch_dtype=torch.bfloat16, attn_implementation="flash_attention_2")
+tokenizer = AutoTokenizer.from_pretrained("meta-llama/Llama-3.1-8B-Instruct")
+
+# Dataset format: {"prompt": str, "chosen": str, "rejected": str}
+dataset = load_dataset("argilla/ultrafeedback-binarized-preferences")
+
+lora_config = LoraConfig(r=64, lora_alpha=16, lora_dropout=0.05,
+    target_modules=["q_proj","k_proj","v_proj","o_proj","gate_proj","up_proj","down_proj"])
+
+dpo_config = DPOConfig(
+    output_dir="./dpo_output",
+    beta=0.1,                    # KL regularization strength
+    learning_rate=5e-7,          # Very low LR for stability
+    loss_type="sigmoid",         # Standard DPO loss
+    max_length=2048,             # Max sequence length
+    max_prompt_length=1024,      # Truncation for prompts
+    per_device_train_batch_size=2,
+    gradient_accumulation_steps=8,  # Effective batch = 16
+    gradient_checkpointing=True,
+    bf16=True,
+    num_train_epochs=1,          # DPO overfits fast - 1 epoch!
+    warmup_ratio=0.1,
+    logging_steps=10,
+    eval_strategy="steps",
+    eval_steps=200,
+    save_strategy="steps",
+    save_steps=500,
+)
+
+trainer = DPOTrainer(
+    model=model,
+    ref_model=None,             # With LoRA, ref = base model (no copy needed!)
+    args=dpo_config,
+    train_dataset=dataset["train"],
+    eval_dataset=dataset["test"],
+    tokenizer=tokenizer,
+    peft_config=lora_config,
+)
+trainer.train()
+# Key metrics to monitor: train/rewards/chosen, train/rewards/rejected, train/rewards/margins
+\end{lstlisting}
+
+\section{DPO 如何工作：完整机制}
+\label{how-dpo-works-full-mechanics}
+
+本节给出 DPO 的完整计算细节 --- 训练期间在 token 层面到底发生了什么。
+
+\subsection{序列级对数概率}
+\label{sequence-level-log-probabilities}
+
+DPO 中的关键量是：给定 prompt $x$ 时，\textbf{整个序列} $y = (y_1, y_2, \ldots, y_T)$ 的对数概率。它被计算为\textbf{逐 token 对数概率之和}：
+
+\begin{equation}
+\boxed{\log \pi_\theta(y|x) = \sum_{t=1}^{T} \log \pi_\theta(y_t \mid x, y_{<t})}
+\end{equation}
+
+每一项 $\log \pi_\theta(y_t | x, y_{<t})$ 都是位置 $t$ 上针对序列中\emph{实际} token $y_t$ 的 log-softmax 输出。这与标准语言建模中使用的交叉熵损失相同 --- 但这里是\textbf{求和}，而不是求平均。
+
+\textbf{关键细节}: 梯度会流经 $y_w$ 和 $y_l$ 中的\textbf{每一个 token 位置}。中间 token 不会被 mask 掉 --- 每个 token 都会贡献到序列级对数概率。
+
+\subsection{DPO 损失分解}
+\label{the-dpo-loss-decomposed}
+
+从损失开始：
+\begin{equation}
+\mathcal{L}_{\text{DPO}}(\theta) = -\mathbb{E}_{(x, y_w, y_l) \sim \mathcal{D}}\!\left[\log \sigma\!\left(\beta \cdot h_\theta(x, y_w, y_l)\right)\right]
+\end{equation}
+ 其中“隐式奖励间隔” $h_\theta$ 为：
+\begin{equation}
+h_\theta(x, y_w, y_l) = \underbrace{\log \frac{\pi_\theta(y_w|x)}{\pi_{\text{ref}}(y_w|x)}}_{\text{chosen 奖励代理}} - \underbrace{\log \frac{\pi_\theta(y_l|x)}{\pi_{\text{ref}}(y_l|x)}}_{\text{rejected 奖励代理}}
+\end{equation}
+
+展开为 token 级项：
+\begin{equation}
+\boxed{h_\theta = \sum_{t=1}^{|y_w|}\!\left[\log\pi_\theta(y_w^t | x, y_w^{<t}) - \log\pi_{\text{ref}}(y_w^t | x, y_w^{<t})\right] - \sum_{t=1}^{|y_l|}\!\left[\log\pi_\theta(y_l^t | x, y_l^{<t}) - \log\pi_{\text{ref}}(y_l^t | x, y_l^{<t})\right]}
+\end{equation}
+
+\subsection{前向传播：逐步说明}
+\label{forward-pass-step-by-step}
+
+对于一个训练样本 $(x, y_w, y_l)$：
+
+\begin{enumerate}
+  \item \textbf{拼接}: 构造两个序列：$[x; y_w]$ 和 $[x; y_l]$。在 batch 内填充到相同长度。
+  \item \textbf{前向传播（策略 $\pi_\theta$）}: 将两个序列都输入模型。在每个响应位置收集 logits。
+  \item \textbf{提取 log-probs}: 在响应中的每个位置 $t$，取 $\log\text{softmax}(\text{logits}_t)[y_t]$ --- 即实际 token 的对数概率。
+  \item \textbf{对 token 求和}:
+\begin{align}
+\text{logp\_chosen} &= \sum_{t \in \text{response positions}} \log\pi_\theta(y_w^t | x, y_w^{<t}) \\
+\text{logp\_rejected} &= \sum_{t \in \text{response positions}} \log\pi_\theta(y_l^t | x, y_l^{<t})
+\end{align}
+  \item \textbf{减去参考项}（预先计算，或来自第二次前向传播）:
+\begin{align}
+\text{ratio\_w} &= \text{logp\_chosen} - \text{ref\_logp\_chosen} \\
+\text{ratio\_l} &= \text{logp\_rejected} - \text{ref\_logp\_rejected}
+\end{align}
+  \item \textbf{计算损失}: $\mathcal{L} = -\log\sigma(\beta \cdot (\text{ratio\_w} - \text{ratio\_l}))$
+  \item \textbf{反向传播}: 梯度沿第 5 $\rightarrow$ 4 $\rightarrow$ 3 $\rightarrow$ 2 步回传，用于更新 $\theta$。
+\end{enumerate}
+
+\subsection{Token 级梯度分析}
+\label{token-level-gradient-analysis}
+
+\textbf{每个 token 都会得到梯度吗？} 是的。损失相对于被选中序列中位置 $t$ 的 logits 的梯度为：
+
+\begin{equation}
+\frac{\partial \mathcal{L}}{\partial \text{logits}_t^{(w)}} = -\underbrace{\sigma(-\beta \cdot h_\theta)}_{\text{缩放因子}} \cdot \beta \cdot \frac{\partial \log\pi_\theta(y_w^t | \cdot)}{\partial \text{logits}_t^{(w)}}
+\end{equation}
+
+\textbf{关键洞见}: 缩放因子 $\sigma(-\beta \cdot h_\theta)$ 在两个序列的所有 token 之间\textbf{共享}。它相当于一种自适应学习率：
+
+\begin{itemize}
+  \item 当 $h_\theta$ 很小（模型无法区分 chosen 和 rejected）时：缩放 $\approx 0.5$ --- 梯度强，学习激进。
+  \item 当 $h_\theta$ 很大（模型已经偏好 chosen）时：缩放 $\approx 0$ --- 梯度可忽略，不会过拟合。
+\end{itemize}
+
+\textbf{对 chosen token 的影响}: 概率被\emph{提高}（log-prob 被向上推）。\\
+
+\textbf{对 rejected token 的影响}: 概率被\emph{降低}（log-prob 被向下推）。\\
+
+\textbf{相对于参考模型}: 只有相对于 $\pi_{\text{ref}}$ 的\emph{差异}才重要。如果模型已经给被选中响应分配了高概率（与参考模型一致），梯度就很小。
+
+\subsection{逐 token 与序列级：长度归一化}
+\label{per-token-vs.-sequence-level-length-normalization}
+
+一个微妙问题是：更长的序列天然具有更低的对数概率（求和项更多，且每一项都 $\leq 0$）。如果 $|y_w| \gg |y_l|$，损失可能会偏向更短响应。
+
+\textbf{解决方案}:
+
+\begin{itemize}
+  \item \textbf{长度归一化 DPO}: 将 $\log\pi_\theta(y|x)$ 替换为 $\frac{1}{|y|}\sum_t \log\pi_\theta(y_t|\cdot)$。一些实现会使用这种形式（SimPO 就采用了这种做法）。
+  \item \textbf{标准 DPO}: 使用原始求和（不归一化）。这会\emph{隐式}惩罚冗长输出 --- 模型必须给被选中响应中的每个 token 都分配高概率。
+  \item \textbf{实践影响}: 在 benchmark 上，长度归一化 DPO 能减少长度博弈，但可能损害指令跟随质量。标准（未归一化）形式在生产中更常见。
+\end{itemize}
+
+\subsection{标签 Mask：哪些部分获得梯度}
+\label{label-masking-what-gets-gradients}
+
+\begin{keybox}[DPO 中哪些 token 接收梯度]
+\begin{itemize}
+  \item \textbf{Prompt token}（$x$）: \textbf{无梯度}。损失只在响应位置计算。Prompt token 提供上下文，但它们的 logits 不贡献到 $\log\pi(y|x)$。
+  \item \textbf{被选中响应 token}（$y_w$）: \textbf{所有 token 都有梯度}。每个 $y_w^t$ 都贡献到求和。梯度会把它们的概率向上推。
+  \item \textbf{被拒绝响应 token}（$y_l$）: \textbf{所有 token 都有梯度}。每个 $y_l^t$ 都贡献到求和。梯度会把它们的概率向下推。
+  \item \textbf{Padding token}: \textbf{无梯度}。通过 attention mask 排除。
+\end{itemize}
+\end{keybox}
+
+\subsection{伪代码：DPO 训练步骤}
+\label{pseudocode-dpo-training-step}
+
+\begin{examplebox}[DPO 前向 + 反向传播（PyTorch 风格）]
+\begin{lstlisting}[style=pythonstyle]
+def dpo_loss(model, ref_model, batch, beta=0.1):
+    """One DPO training step."""
+    # batch contains: input_ids_chosen, input_ids_rejected,
+    #                 labels_chosen, labels_rejected (prompt masked to -100)
+
+    # 1. Forward pass: get per-token log-probs
+    logps_chosen = get_sequence_logprob(model, batch["chosen"])
+    logps_rejected = get_sequence_logprob(model, batch["rejected"])
+
+    # 2. Reference log-probs (pre-computed or computed here)
+    with torch.no_grad():
+        ref_logps_chosen = get_sequence_logprob(ref_model, batch["chosen"])
+        ref_logps_rejected = get_sequence_logprob(ref_model, batch["rejected"])
+
+    # 3. Compute implicit reward margins
+    chosen_rewards = beta * (logps_chosen - ref_logps_chosen)
+    rejected_rewards = beta * (logps_rejected - ref_logps_rejected)
+
+    # 4. DPO loss = -log(sigmoid(chosen_reward - rejected_reward))
+    loss = -F.logsigmoid(chosen_rewards - rejected_rewards).mean()
+    return loss
+
+def get_sequence_logprob(model, sequences):
+    """Sum of log-probs over response tokens only."""
+    outputs = model(sequences["input_ids"], attention_mask=sequences["mask"])
+    logits = outputs.logits[:, :-1, :]  # Shift for next-token prediction
+
+    # Gather log-prob of actual tokens
+    labels = sequences["labels"][:, 1:]  # Shifted labels
+    log_probs = F.log_softmax(logits, dim=-1)
+    token_logps = log_probs.gather(-1, labels.unsqueeze(-1)).squeeze(-1)
+
+    # Mask: only sum over response tokens (labels != -100)
+    mask = (labels != -100).float()
+    return (token_logps * mask).sum(dim=-1)  # Shape: [batch_size]
+\end{lstlisting}
+\end{examplebox}
+
+\subsection{常见陷阱}
+\label{common-pitfalls}
+
+\begin{warningbox}[DPO 实现陷阱]
+\begin{itemize}
+  \item \textbf{忘记 mask prompt}: 如果 prompt token 被包含进 log-prob 求和，模型会优化 prompt 似然（没有用），并且有效 $\beta$ 会出错。
+  \item \textbf{用均值而不是求和}: $\frac{1}{T}\sum_t \log\pi$ 与 $\sum_t \log\pi$ --- 二者给出的隐式长度惩罚不同。$\pi_\theta$ 与 $\pi_{\text{ref}}$ 必须保持一致。
+  \item \textbf{过时的参考模型}: 如果 $\pi_{\text{ref}}$ 距离 $\pi_\theta$ 太远（例如基础模型与已微调模型），KL 项会主导，梯度会消失。解决方案：使用 SFT checkpoint（而不是基础模型）作为参考。
+  \item \textbf{$\beta$ 过大}: 放大 log-prob 差异 $\rightarrow$ sigmoid 饱和 $\rightarrow$ 梯度为零。从 $\beta = 0.1$ 开始，在 $[0.05, 0.5]$ 中调优。
+  \item \textbf{$\beta$ 过小}: 理论上允许更大幅度地偏离参考模型（更弱的 KL 约束），但梯度 $\propto \beta \cdot \sigma(-\beta h)$ 会变得极小 $\rightarrow$ 损失地形很平 $\rightarrow$ 收敛极慢。模型有了移动很远的“许可”，却几乎没有信号告诉它\emph{该往哪里}移动。
+\end{itemize}
+\end{warningbox}
+
+\section{DPO 变体及其失效场景}
+\label{dpo-variants-and-when-each-fails}
+
+\begin{warningbox}[DPO 何时失效]
+\textbf{1. 分布偏移}: 偏好数据来自旧模型。当前策略生成不同文本 $\rightarrow$ 损失在无关样本上优化。
+
+\textbf{2. 无探索}: 无法发现数据集中不存在的行为。会卡在局部最优。
+
+\textbf{3. 参考模型坍缩}: 如果参考模型太强，策略动不了。如果参考模型太弱，又缺少正则化。
+
+\textbf{4. 数据质量}: 噪声标签会污染训练。不同于 PPO 会对许多样本取平均，DPO 会记住单个样本对。
+
+\textbf{5. 偏好数据多样性}: 确保 chosen/rejected 样本对覆盖质量差异的完整范围（而不只是好与很差）。不仅在质量上不同、也在\emph{方法}上不同的样本对，能让策略学到更丰富的区分。
+\end{warningbox}
+
+\section{\texorpdfstring{$\beta$}{beta} 选择指南}
+\label{beta-selection-guide}
+
+\begin{tabular}{@{}lp{5cm}p{8cm}@{}}
+\toprule
+$\beta$ & \textbf{模式} & \textbf{何时使用} \\
+\midrule
+0.01 & 非常激进 & 只有当数据极其干净，并且需要很大的分布偏移时使用 \\
+0.05 & 激进 & 数据质量好，希望相比 SFT 有明显提升 \\
+0.1 & 标准 & 默认起点。质量与稳定性之间的平衡较好 \\
+0.2 & 保守 & 数据有噪声，或模型已经接近期望行为 \\
+0.5 & 非常保守 & 安全微调场景，必须避免破坏已有能力 \\
+\bottomrule
+\end{tabular}
+
+\section{DPO Batch Size 配置与扩展}
+\label{dpo-batch-size-configuration-and-scaling}
+
+不同于针对单序列 token 预测的标准 SFT，DPO 使用\textbf{成对损失}，将一个偏好序列与一个非偏好序列加以比较。这从根本上改变了内存使用和优化稳定性。
+
+\subsection{Global Batch Size 目标}
+\label{global-batch-size-target}
+
+跨 DPO 实现的经验证据表明，最优 global batch size 范围为：
+\begin{equation}
+\boxed{B_{\text{global}} \in [32, 128]}
+\end{equation}
+
+\begin{itemize}
+  \item $B_{\text{global}} < 32$: 隐式奖励估计中的梯度噪声严重 $\rightarrow$ 策略在不同对齐目标之间破坏性振荡（有帮助性与安全性）。
+  \item $B_{\text{global}} > 128$: 收敛速度收益递减；分布式计算之间的通信开销较高。
+\end{itemize}
+
+\subsection{数学分解}
+\label{mathematical-decomposition}
+
+由于 DPO 会同时加载\textbf{两个}模型副本（活跃策略 $\pi_\theta$ + 冻结参考模型 $\pi_{\text{ref}}$），每个序列的内存占用翻倍。Global batch size 可分解为：
+\begin{equation}
+\boxed{B_{\text{global}} = B_{\text{micro}} \times N_{\text{GPUs}} \times K_{\text{accum}}}
+\end{equation}
+
+\begin{itemize}
+  \item $B_{\text{micro}}$: 每设备 micro-batch size（每次前向传播中的偏好样本对数量）。
+  \item $N_{\text{GPUs}}$: 并行数据处理设备数量。
+  \item $K_{\text{accum}}$: 权重更新前的梯度累积步数。
+\end{itemize}
+
+\textbf{成对乘数}: 一个 DPO 数据实例包含一个 prompt（$x$）、chosen（$y_w$）和 rejected（$y_l$）。每个 micro-batch 的实际张量负载为：
+\begin{equation}
+T_{\text{sequences}} = 2 \times B_{\text{micro}}
+\end{equation}
+
+对于 80GB GPU 上、上下文长度为 4096--8192 token 的 $>$7B 参数模型，物理限制会把 $B_{\text{micro}}$ 严格约束在 $[1, 2]$。
+
+\subsection{分布式扩展配置}
+\label{distributed-scaling-configurations}
+
+\begin{table}[ht!]
+\centering
+\caption{DPO 训练的分布式扩展配置（目标 $B_{\text{global}} = 64$）。}
+\begin{tabular}{@{}lp{5cm}p{8cm}@{}}
+\toprule
+\textbf{配置} & \textbf{单 GPU} & \textbf{8-GPU 节点} \\
+\midrule
+$B_{\text{global}}$ & 64 & 64 \\
+$B_{\text{micro}}$ & 2（4 个序列） & 2（4 个序列） \\
+$N_{\text{GPUs}}$ & 1 & 8 \\
+$K_{\text{accum}}$ & 32 步 & 4 步 \\
+吞吐量 & 顺序执行/较慢 & 高并行吞吐量 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{VRAM 优化：预计算参考对数概率}
+\label{vram-optimization-pre-computing-reference-log-probabilities}
+
+DPO 损失为：
+\begin{equation}
+\mathcal{L}_{\text{DPO}}(\theta) = -\mathbb{E}_{(x, y_w, y_l)}\!\left[\log \sigma\!\left(\beta \log \frac{\pi_\theta(y_w|x)}{\pi_{\text{ref}}(y_w|x)} - \beta \log \frac{\pi_\theta(y_l|x)}{\pi_{\text{ref}}(y_l|x)}\right)\right]
+\end{equation}
+
+由于 $\pi_{\text{ref}}$ 在整个训练期间\textbf{完全静态}，它的输出可以预先计算：
+
+\begin{keybox}[参考模型移出策略]
+\begin{enumerate}
+  \item 训练开始前，仅使用 $\pi_{\text{ref}}$ 对数据集 $\mathcal{D}$ 执行一次前向传播。
+  \item 将标量 $\log \pi_{\text{ref}}(y_w|x)$ 和 $\log \pi_{\text{ref}}(y_l|x)$ 缓存到磁盘。
+  \item \textbf{将 $\pi_{\text{ref}}$ 完全从 GPU 内存中移出。}
+\end{enumerate}
+
+\textbf{结果}: 可用 GPU 内存翻倍 $\rightarrow$ 可以将 $B_{\text{micro}}$ 从 1--2 提高到 4--8，从而最大化硬件利用率和训练吞吐量。
+
+\emph{实现}: 在 TRL 中，在 \texttt{DPOConfig} 里设置 \texttt{precompute\_ref\_log\_probs=True}。对于 70B 模型，这会在整个集群中节省 $\sim$140GB GPU 内存。
+\end{keybox}
+
+\section{DPO 扩展与变体}
+\label{sec:dpo-variants}
+
+直接偏好优化（Direct Preference Optimization，DPO）通过推导奖励函数与最优策略之间的闭式映射，将 RLHF 重新表述为一个监督学习问题。标准 DPO 损失为：
+
+\[
+\mathcal{L}_{\text{DPO}}(\theta) = -\mathbb{E}_{(q,y_w,y_l)}\!\left[
+    \log \sigma\!\left(
+      \beta \log \frac{\pi_\theta(y_w|q)}{\pi_{\text{ref}}(y_w|q)}
+      - \beta \log \frac{\pi_\theta(y_l|q)}{\pi_{\text{ref}}(y_l|q)}
+    \right)
+  \right],
+\]
+
+其中 $y_w$ 是偏好（胜出）响应，$y_l$ 是非偏好（落选）响应，$\beta$ 控制 KL 惩罚强度。下面的小节覆盖最重要的扩展和变体。
+
+\subsection{f-DPO -- 广义 f-散度 DPO}
+\label{sec:fdpo}
+
+\begin{intuitionbox}[超越反向 KL]
+标准 DPO 使用反向 KL 散度作为策略与参考模型之间的正则化器。反向 KL 是\emph{众数搜寻}（mode-seeking）的：它倾向于把概率质量集中在少数高奖励响应上。正向 KL 则是\emph{众数覆盖}（mode-covering）的：它会把概率质量分散开，以覆盖所有合理响应。f-DPO~\cite{wang2023fdpo} 将其推广到任意 f-散度，让实践者能够在这些行为之间进行权衡。
+\end{intuitionbox}
+
+f-DPO 损失用 f-散度生成函数的导数替换 log-ratio：
+
+\[
+\mathcal{L}_{f\text{-DPO}} = -\mathbb{E}\!\left[
+    f'\!\left(\frac{\pi_\theta(y_w|q)}{\pi_{\text{ref}}(y_w|q)}\right)
+    - f'\!\left(\frac{\pi_\theta(y_l|q)}{\pi_{\text{ref}}(y_l|q)}\right)
+  \right],
+\]
+
+其中 $f'$ 是 f-散度生成函数的导数。
+
+\begin{keybox}[TRL 中的 f-散度选项]
+\begin{itemize}
+  \item \textbf{reverse\_kl}: $f'(u) = \log u$。标准 DPO。众数搜寻。
+  \item \textbf{forward\_kl}: $f'(u) = -1/u$。众数覆盖。多样性更好。
+  \item \textbf{js\_divergence}: $f'(u) = \log(2u/(u+1))$。在众数搜寻与众数覆盖之间取得平衡。
+  \item \textbf{alpha\_divergence}: $f'(u) = u^{\alpha-1}$。在正向 KL 和反向 KL 之间插值。
+\end{itemize}
+\end{keybox}
+
+\begin{examplebox}[TRL 中的 f-DPO]
+\begin{lstlisting}[style=pythonstyle]
+from trl import DPOConfig, DPOTrainer
+
+# Jensen-Shannon divergence (balanced)
+config = DPOConfig(
+    f_divergence_type="js_divergence",
+    beta=0.1,
+)
+
+# Alpha divergence (alpha=0: forward KL, alpha=1: reverse KL)
+config_alpha = DPOConfig(
+    f_divergence_type="alpha_divergence",
+    f_alpha_divergence_coef=0.5,   # alpha parameter
+    beta=0.1,
+)
+
+trainer = DPOTrainer(
+    model=model,
+    ref_model=ref_model,
+    args=config,
+    train_dataset=dataset,
+)
+\end{lstlisting}
+\end{examplebox}
+
+\begin{keybox}[何时使用 f-DPO]
+\begin{itemize}
+  \item 当你希望在多样性和质量之间取得平衡时，使用 \textbf{JS 散度}。
+  \item 对于以多样性为首要目标的创意任务，使用\textbf{正向 KL}。
+  \item 对于有单一正确答案的任务，使用\textbf{反向 KL}（标准 DPO）。
+  \item 使用 \textbf{alpha 散度}进行连续插值并调节权衡。
+\end{itemize}
+\end{keybox}
+
+\subsection{鲁棒 DPO}
+\label{sec:robust-dpo}
+
+\begin{intuitionbox}[偏好数据中的噪声标签]
+人类偏好标注存在噪声。标注者会有分歧，会犯错，有时还会把偏好/非偏好标签反过来。标准 DPO 将所有标签都视为真值，这会导致模型过拟合噪声。Robust DPO~\cite{chowdhury2024robustdpo} 会在已知噪声模型下对损失进行解析去偏。
+\end{intuitionbox}
+
+假设每个标签以概率 $\epsilon$ 被翻转（噪声率）。去偏损失为：
+
+\[
+\boxed{
+    \mathcal{L}_{\text{robust}} =
+    \frac{(1-\epsilon)\,\mathcal{L}_{\text{DPO}}(y_w, y_l)
+          - \epsilon\,\mathcal{L}_{\text{DPO}}(y_l, y_w)}{1 - 2\epsilon},
+  }
+\]
+
+其中 $\mathcal{L}_{\text{DPO}}(y_w, y_l)$ 是把 $y_w$ 视为偏好响应的标准 DPO 损失，$\mathcal{L}_{\text{DPO}}(y_l, y_w)$ 是标签翻转后的损失。这个校正移除了标签噪声引入的偏差。
+
+\begin{keybox}[Robust DPO 的直觉]
+该公式是一个线性组合，会“减去”翻转标签的贡献。当 $\epsilon=0$ 时，它退化为标准 DPO。当 $\epsilon=0.5$ 时，分母趋近于零，标签是纯噪声，无法学习。实践中，$\epsilon \in [0.05, 0.2]$ 覆盖了大多数真实标注噪声水平。
+\end{keybox}
+
+\begin{examplebox}[TRL 中的 Robust DPO]
+\begin{lstlisting}[style=pythonstyle]
+from trl import DPOConfig, DPOTrainer
+
+config = DPOConfig(
+    loss_type="robust",
+    label_smoothing=0.1,   # corresponds to epsilon = 0.1
+    beta=0.1,
+)
+
+trainer = DPOTrainer(
+    model=model,
+    ref_model=ref_model,
+    args=config,
+    train_dataset=dataset,
+)
+\end{lstlisting}
+\end{examplebox}
+
+\subsection{TR-DPO -- 信任域 DPO}
+\label{sec:tr-dpo}
+
+\begin{intuitionbox}[过时参考模型问题]
+标准 DPO 在整个训练期间使用固定参考模型 $\pi_{\text{ref}}$。随着策略 $\pi_\theta$ 改进，KL 惩罚 $\beta \log(\pi_\theta/\pi_{\text{ref}})$ 会增大，最终主导损失并阻止进一步改进。TR-DPO~\cite{gorbatenko2024trdpo} 会定期更新参考模型，使其跟踪当前策略。
+\end{intuitionbox}
+
+TR-DPO 使用指数移动平均（EMA）更新参考模型：
+
+\[
+\pi_{\text{ref}}^{(t+1)} \leftarrow
+    \alpha \cdot \pi_\theta^{(t)} + (1-\alpha) \cdot \pi_{\text{ref}}^{(t)},
+\]
+
+其中 $\alpha \in (0,1)$ 是 mixup 系数。该更新每 $T_{\text{sync}}$ 个梯度步执行一次。
+
+\begin{examplebox}[TRL 中的 TR-DPO]
+\begin{lstlisting}[style=pythonstyle]
+from trl import DPOConfig, DPOTrainer
+
+config = DPOConfig(
+    loss_type="sigmoid",        # standard DPO loss
+    sync_ref_model=True,        # enable TR-DPO
+    ref_model_mixup_alpha=0.6,  # alpha: how much of current policy to mix in
+    ref_model_sync_steps=512,   # T_sync: sync every 512 steps
+    beta=0.1,
+)
+
+trainer = DPOTrainer(
+    model=model,
+    ref_model=ref_model,
+    args=config,
+    train_dataset=dataset,
+)
+\end{lstlisting}
+\end{examplebox}
+
+\begin{keybox}[何时使用 TR-DPO]
+\begin{itemize}
+  \item 训练轮次很长，策略会远离初始参考模型。
+  \item 当你观察到 DPO 损失因为 KL 惩罚主导而过早进入平台期。
+  \item 迭代式 DPO 流程，其中新的偏好数据来自当前策略。
+  \item 将 $\alpha$ 设得接近 1 可快速更新参考模型；接近 0 则更新更慢。
+\end{itemize}
+\end{keybox}
+
+\subsection{EXO -- 精确优化}
+\label{sec:exo}
+
+\begin{intuitionbox}[DPO 的 KL 方向问题]
+DPO 是通过在反向 KL 约束下求解最优策略推导出来的。然而，得到的损失实际上会在奖励空间中优化一个\emph{正向} KL 目标，方向并不正确。EXO~\cite{ji2024exo} 通过使用反向 KL 概率匹配来修正这一点；从理论上看，这才是对齐的正确目标。
+\end{intuitionbox}
+
+EXO 最小化模型分布与目标（奖励最优）分布之间的反向 KL：
+
+\[
+\mathcal{L}_{\text{EXO}} = \mathbb{E}_{y \sim \pi_\theta}\!\left[
+    \log \frac{\pi_\theta(y|q)}{p^*(y|q)}
+  \right],
+\]
+
+其中 $p^*(y|q) \propto \pi_{\text{ref}}(y|q) \exp(r(y,q)/\beta)$ 是最优策略。实践中，EXO 使用可用偏好样本对进行近似：
+
+\[
+\mathcal{L}_{\text{EXO}} \approx -\mathbb{E}\!\left[
+    \log \sigma\!\left(
+      \beta \log \frac{\pi_{\text{ref}}(y_w|q)}{\pi_\theta(y_w|q)}
+      - \beta \log \frac{\pi_{\text{ref}}(y_l|q)}{\pi_\theta(y_l|q)}
+    \right)
+  \right].
+\]
+
+注意，与 DPO 相比，这里 $\pi_\theta$ 和 $\pi_{\text{ref}}$ 的角色被\emph{交换}了。
+
+\begin{examplebox}[TRL 中的 EXO]
+\begin{lstlisting}[style=pythonstyle]
+from trl import DPOConfig, DPOTrainer
+
+config = DPOConfig(
+    loss_type="exo_pair",
+    beta=0.1,
+)
+
+trainer = DPOTrainer(
+    model=model,
+    ref_model=ref_model,
+    args=config,
+    train_dataset=dataset,
+)
+\end{lstlisting}
+\end{examplebox}
+
+\subsection{NCA -- 噪声对比对齐}
+\label{sec:nca}
+
+\begin{intuitionbox}[DPO 中的似然坍缩]
+DPO 的一个已知失效模式是\emph{似然坍缩}：模型学会降低落选响应的概率，但也降低了胜出响应的概率（因为损失只关心\emph{差值}）。NCA~\cite{chen2024nca} 增加了一个绝对似然项来防止这种情况。
+\end{intuitionbox}
+
+NCA 将对齐重新表述为噪声对比估计。损失有三项：
+
+\[
+\boxed{
+    \mathcal{L}_{\text{NCA}} =
+      -\log \sigma(r_w)
+      - \tfrac{1}{2}\log \sigma(-r_w)
+      - \tfrac{1}{2}\log \sigma(-r_l),
+  }
+\]
+
+其中 $r_y = \beta \log(\pi_\theta(y|q)/\pi_{\text{ref}}(y|q))$ 是隐式奖励。第一项鼓励 $y_w$ 获得高奖励；第二项和第三项惩罚 $y_w$ 与 $y_l$ 的高奖励（防止坍缩）。
+
+\begin{examplebox}[TRL 中的 NCA]
+\begin{lstlisting}[style=pythonstyle]
+from trl import DPOConfig, DPOTrainer
+
+config = DPOConfig(
+    loss_type="nca_pair",
+    beta=0.01,   # small beta: absolute likelihood term dominates
+)
+
+trainer = DPOTrainer(
+    model=model,
+    ref_model=ref_model,
+    args=config,
+    train_dataset=dataset,
+)
+\end{lstlisting}
+\end{examplebox}
+
+\begin{keybox}[何时使用 NCA]
+\begin{itemize}
+  \item 当你观察到 DPO 训练期间胜出响应概率下降。
+  \item 当任务关心绝对响应质量，而不只是相对排序。
+  \item 使用较小的 $\beta$（例如 0.01），给绝对似然项更高权重。
+\end{itemize}
+\end{keybox}
+
+\subsection{SLiC-HF -- 序列似然校准}
+\label{sec:slic}
+
+\begin{intuitionbox}[作为更简单替代方案的 Hinge Loss]
+DPO 中的 log-sigmoid 损失是平滑的，但当间隔很大时，收敛可能较慢。SLiC-HF~\cite{zhao2023slichf} 使用 hinge loss，当间隔超过阈值时损失为零，否则为线性损失。它更简单、更快，而且竞争力出人意料地强。
+\end{intuitionbox}
+
+SLiC-HF 损失为：
+
+\[
+\mathcal{L}_{\text{SLiC}} = \max\!\left(0,\;
+    \delta - \beta\log\frac{\pi_\theta(y_w|q)}{\pi_{\text{ref}}(y_w|q)}
+    + \beta\log\frac{\pi_\theta(y_l|q)}{\pi_{\text{ref}}(y_l|q)}
+  \right),
+\]
+
+其中 $\delta$ 是间隔阈值。当模型已经在胜出响应和落选响应之间给出 $\delta$ 的间隔时，损失为零。
+
+\begin{examplebox}[TRL 中的 SLiC-HF]
+\begin{lstlisting}[style=pythonstyle]
+from trl import DPOConfig, DPOTrainer
+
+config = DPOConfig(
+    loss_type="hinge",
+    beta=0.1,
+)
+
+trainer = DPOTrainer(
+    model=model,
+    ref_model=ref_model,
+    args=config,
+    train_dataset=dataset,
+)
+\end{lstlisting}
+\end{examplebox}
+
+\subsection{Iterative RPO -- 推理偏好优化}
+\label{sec:rpo}
+
+\begin{intuitionbox}[DPO 会忘记如何生成]
+标准 DPO 训练模型去\emph{区分}胜出响应和落选响应。但对于推理任务，模型还需要\emph{生成}正确的推理轨迹。一个会区分但不会生成的模型，在模型推理时没有用。RPO 在胜出响应上加入 NLL（negative log-likelihood，负对数似然）项，确保模型学会生成它。
+\end{intuitionbox}
+
+RPO 损失结合了 DPO 和 SFT：
+
+\[
+\mathcal{L}_{\text{RPO}} =
+    \lambda_1 \mathcal{L}_{\text{DPO}}(y_w, y_l)
+    + \lambda_2 \mathcal{L}_{\text{NLL}}(y_w),
+\]
+
+其中 $\mathcal{L}_{\text{NLL}}(y_w) = -\log \pi_\theta(y_w|q)$ 是胜出响应上的标准语言建模损失。
+
+\begin{examplebox}[TRL 中的 Iterative RPO]
+\begin{lstlisting}[style=pythonstyle]
+from trl import DPOConfig, DPOTrainer
+
+config = DPOConfig(
+    loss_type="sigmoid",            # Standard DPO loss
+    rpo_alpha=1.0,                  # NLL regularisation weight (RPO)
+    beta=0.1,
+)
+
+trainer = DPOTrainer(
+    model=model,
+    ref_model=ref_model,
+    args=config,
+    train_dataset=dataset,
+)
+\end{lstlisting}
+\end{examplebox}
+
+\begin{keybox}[何时使用 RPO]
+\begin{itemize}
+  \item 推理任务（数学、代码、逻辑），其中模型必须生成逐步解法。
+  \item 当 DPO 训练导致模型流畅度或生成质量下降。
+  \item 迭代式流程：生成 rollout，标注它们，用 RPO 训练，然后重复。
+  \item NLL 项充当正则化器，防止策略坍缩。
+\end{itemize}
+\end{keybox}
+
+\subsection{SimPO -- 简单偏好优化}
+\label{sec:simpo}
+
+\begin{intuitionbox}[无参考模型的偏好学习]
+DPO 需要参考模型来计算隐式奖励。这会让内存使用翻倍，并增加复杂性。SimPO~\cite{meng2024simpo} 通过把响应的\emph{平均对数概率}用作隐式奖励，并使用长度归一化项防止模型偏好短响应，从而消除了参考模型。
+\end{intuitionbox}
+
+SimPO 将隐式奖励定义为：
+
+\[
+r_{\text{SimPO}}(y|q) = \frac{\beta}{|y|} \log \pi_\theta(y|q),
+\]
+
+损失定义为：
+
+\[
+\boxed{
+    \mathcal{L}_{\text{SimPO}} = -\mathbb{E}\!\left[
+      \log \sigma\!\left(
+        \frac{\beta}{|y_w|}\log\pi_\theta(y_w|q)
+        - \frac{\beta}{|y_l|}\log\pi_\theta(y_l|q)
+        - \gamma
+      \right)
+    \right],
+  }
+\]
+
+其中 $\gamma > 0$ 是目标奖励间隔，确保胜出响应的奖励严格高于落选响应，至少高出 $\gamma$。
+
+\begin{keybox}[SimPO vs DPO vs ORPO]
+\begin{itemize}
+  \item \textbf{DPO}: 使用参考模型；基于比率的隐式奖励。
+  \item \textbf{ORPO}: 无参考模型；在 SFT 损失上增加 odds-ratio 项。
+  \item \textbf{SimPO}: 无参考模型；长度归一化的 log-prob 奖励 + 间隔。
+  \item SimPO 比 DPO 更简单（没有参考模型），比 ORPO 更有原则。
+  \item SimPO 中的长度归一化很关键：没有它，模型会偏好长响应。
+\end{itemize}
+\end{keybox}
+
+\begin{examplebox}[TRL 中的 SimPO]
+\begin{lstlisting}[style=pythonstyle]
+from trl import DPOConfig, DPOTrainer
+
+config = DPOConfig(
+    loss_type="simpo",
+    simpo_gamma=0.5,   # target reward margin gamma
+    beta=2.5,          # length normalisation coefficient
+    # No ref_model needed!
+)
+
+trainer = DPOTrainer(
+    model=model,
+    ref_model=None,    # SimPO is reference-free
+    args=config,
+    train_dataset=dataset,
+)
+\end{lstlisting}
+\end{examplebox}

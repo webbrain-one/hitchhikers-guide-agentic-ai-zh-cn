@@ -1,0 +1,263 @@
+\chapter{智能体设计模式}
+\label{sec:agent-design-patterns}
+
+构建有效的智能体，不能只依靠强大的模型和一组工具。\emph{架构}---如何编排 LLM、如何分解任务，以及控制流如何在各组件之间流转---决定了智能体是否可靠、易于调试、是否具备成本效益。本章介绍从 Anthropic、OpenAI、Google 以及开源社区的生产部署中沉淀出来的标准设计模式。
+
+\begin{intuitionbox}[何时使用智能体而不是工作流]
+并不是每个任务都需要自主智能体。关键区别在于：
+
+\begin{itemize}
+  \item \textbf{工作流}：预定义控制流，在特定步骤调用 LLM。可预测、可测试、成本更低。适用于任务结构已知的情况。
+  \item \textbf{智能体}：LLM 动态决定下一步做什么。更灵活，可以处理新情况。适用于任务需要自适应决策的情况。
+\end{itemize}
+
+\textbf{从工作流开始。}只有当任务确实需要动态路由或开放式探索时，才升级为智能体。
+\end{intuitionbox}
+
+\section{工作流模式}
+\label{workflow-patterns}
+
+这些模式改编自 Anthropic 对智能体工作流构建模块的分类~\cite{anthropic2024buildingagents}，它们在\emph{预定义}的控制流中使用 LLM，由系统（而非模型）决定执行顺序。
+
+\subsection{提示链}
+\label{prompt-chaining}
+
+最简单的模式：把复杂任务拆成固定序列的 LLM 调用，将一次调用的结果作为上下文传给下一次调用。步骤之间的验证门可以及早捕获错误，避免错误向下游传播。
+
+\begin{figure}[ht!]
+\centering
+\includegraphics[width=0.85\textwidth]{figures/fig_060_fig60.png}
+\caption{带质量门的提示链。每个步骤都是一次独立的 LLM 调用。门可以基于 LLM，也可以由程序实现。}
+\end{figure}
+
+\textbf{何时使用}：天然具有顺序性的任务---内容生成、数据转换、多阶段分析。
+
+\textbf{关键优势}：每个步骤可以使用不同的 prompt、模型或 temperature。中间结果可检查、可调试。
+
+\subsection{路由}
+\label{routing}
+
+分类器（LLM 或传统分类器）检查输入，并分派给专门处理器。
+
+\begin{figure}[ht!]
+\centering
+\includegraphics[width=0.85\textwidth]{figures/fig_061_fig61.png}
+\caption{路由模式：输入只分类一次，然后由专家处理。}
+\end{figure}
+
+\textbf{何时使用}：不同任务类型有各自最优的 prompt、工具或模型。例如客服分流、多模态输入处理。
+
+\subsection{并行化}
+\label{parallelization}
+
+多个 LLM 调用并发运行，由一个程序化层合并它们的输出。这里出现两个子模式：
+
+\begin{itemize}
+  \item \textbf{分区（扇出）}：将输入划分为互不重叠的块，并分别独立处理---例如同时对一个代码库运行安全、性能和风格检查。
+  \item \textbf{投票（冗余）}：用不同 seed 或 temperature 对同一 prompt 采样 $N$ 次，然后通过多数投票~\cite{wang2022selfconsistency}、奖励模型打分或 LLM-as-judge 选出最佳结果。
+\end{itemize}
+
+\begin{examplebox}[并行化示例：代码审查]
+\begin{enumerate}
+  \item \textbf{并行调用}：安全审查 $\|$ 性能审查 $\|$ 风格审查
+  \item \textbf{聚合}：合并所有发现，去重，并按严重程度排序
+\end{enumerate}
+
+延迟 = $\max$（单次调用）而不是 $\sum$（单次调用）。
+\end{examplebox}
+
+\subsection{编排器--工作器}
+\label{orchestrator-workers}
+
+在这里，由 LLM 自己决定如何拆分工作。编排器模型分析任务，生成子任务计划，将每个子任务分派给工作器 LLM（可能使用不同的 prompt 或工具），最后把它们的输出合并成连贯结果。它与并行化的关键区别在于：分解逻辑由模型生成，而不是硬编码。
+
+\begin{figure}[ht!]
+\centering
+\includegraphics[width=0.85\textwidth]{figures/fig_062_fig62.png}
+\caption{编排器--工作器：LLM 决定如何分解任务，并综合工作器结果。}
+\end{figure}
+
+\textbf{何时使用}：子任务的数量和性质无法在设计时枚举的开放式问题---例如，``重构这个代码库'' 需要先理解依赖图，再决定要修改哪些文件。
+
+\subsection{评估器--优化器}
+\label{evaluator-optimizer}
+
+一种双模型反馈循环~\cite{madaan2023selfrefine}：生成器产出候选输出，而一个单独的评估器根据明确标准为它们打分。如果分数低于阈值，就把评估器的批判追加到生成器上下文中，并重复这个循环，直到达到质量门槛或耗尽重试预算。
+
+\begin{figure}[ht!]
+\centering
+\includegraphics[width=0.85\textwidth]{figures/fig_063_fig63.png}
+\caption{评估器--优化器：不经训练的迭代式改进。}
+\end{figure}
+
+\textbf{何时使用}：具有清晰质量标准的任务---必须通过测试的代码、必须保留含义的翻译、必须符合风格指南的写作。
+
+\section{自主智能体模式}
+\label{autonomous-agent-patterns}
+
+这些模式让 LLM 控制执行流本身。
+
+\subsection{ReAct（Reason + Act）}
+\label{react-reason-act}
+
+这是基础性的智能体模式~\cite{yao2023react}。LLM 在一个循环中交替进行思考（内部推理）、行动（工具调用）和观察（处理结果），直到生成最终答案。
+
+\begin{keybox}[ReAct 实现要点]
+\begin{itemize}
+  \item \textbf{草稿区}：``Thought'' 步骤会被记录，但不展示给用户。
+  \item \textbf{工具解析}：运行框架从模型输出中提取结构化工具调用。
+  \item \textbf{最大迭代次数}：始终给循环设置上限（典型值：10--25 次迭代）。
+  \item \textbf{终止}：模型输出一个特殊动作（例如 \texttt{final\_answer}），或没有检测到工具调用。
+\end{itemize}
+\end{keybox}
+
+\subsection{规划型智能体}
+\label{planning-agents}
+
+智能体先生成一个明确计划再执行，并且可以在执行中途修订计划~\cite{wang2023planandsolve}。
+
+\begin{table}[ht!]
+\centering
+\caption{规划策略对比}
+\begin{tabular}{@{}lp{5cm}p{8cm}@{}}
+\toprule
+\textbf{策略} & \textbf{重新规划} & \textbf{特征} \\
+\midrule
+先规划再执行 & 从不 & 简单；对意外结果脆弱 \\
+自适应 & 失败时 & 只有当某一步失败时才重新规划；成本中等 \\
+持续式 & 每一步 & 每次观察后都完整重新评估；昂贵但稳健 \\
+层次式 & 子计划完成时 & 高层计划固定；动态生成子计划 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{examplebox}[规划型智能体：生成研究报告]
+\textbf{用户请求}：``写一篇 2 页报告，比较用于时间序列预测的 Transformer 架构。''
+
+\textbf{步骤 1 --- 计划生成}（单次 LLM 调用）：
+
+\begin{lstlisting}[style=pythonstyle]
+plan = [
+    {"id": 1, "task": "Search for recent transformer-based "
+                      "time-series models (2023-2025)",
+     "tool": "search_web", "deps": []},
+    {"id": 2, "task": "Read top 5 papers, extract key methods",
+     "tool": "read_papers", "deps": [1]},
+    {"id": 3, "task": "Build comparison table (architecture, "
+                      "dataset, metrics)",
+     "tool": "none", "deps": [2]},
+    {"id": 4, "task": "Write introduction + methodology section",
+     "tool": "none", "deps": [2]},
+    {"id": 5, "task": "Write results + conclusion",
+     "tool": "none", "deps": [3, 4]},
+    {"id": 6, "task": "Review and polish final report",
+     "tool": "none", "deps": [5]},
+]
+\end{lstlisting}
+
+\textbf{步骤 2 --- 带自适应重新规划的执行}：智能体按依赖顺序执行各步骤。在步骤~1 之后，搜索只返回 3 篇相关论文。智能体\emph{重新规划}：它添加一个子步骤，将搜索扩展到相邻领域（例如 PatchTST、iTransformer）。修订后的计划从步骤~2 开始，使用扩展后的语料继续执行。
+
+\textbf{关键洞察}：计划是一份\emph{活文档}---它提供结构，但会根据观察结果自适应调整。运行框架以 DAG 的形式跟踪依赖关系，只执行前置依赖已经完成的步骤。
+\end{examplebox}
+
+\subsection{反思与自我批判}
+\label{reflection-and-self-critique}
+
+智能体会暂停下来评估自己的轨迹，并纠正方向：
+
+\begin{enumerate}
+  \item \textbf{输出验证}：``这正确吗？我是否漏掉了什么？''
+  \item \textbf{轨迹回顾}：回顾最近 $k$ 步，识别错误或低效之处。
+  \item \textbf{策略修订}：重新考虑整体方法（``我是在解决正确的问题吗？''）。
+\end{enumerate}
+
+\begin{intuitionbox}[Reflexion：从失败中学习]
+\textbf{Reflexion} 模式~\cite{shinn2023reflexion}会维护一个持久的``反思记忆''。每次尝试失败后，智能体会写下一段自然语言反思（``我失败是因为没有检查边界情况''）。在下一次尝试中，这些反思会被纳入 prompt---从而在不更新权重的情况下实现跨尝试学习。
+\end{intuitionbox}
+
+\subsection{工具使用模式}
+\label{tool-use-patterns}
+
+智能体如何调用工具，会显著影响其可靠性、延迟和成本。已经出现五种标准模式~\cite{schick2023toolformer}：
+
+\begin{table}[ht!]
+\centering
+\caption{工具调用模式}
+\begin{tabular}{@{}lp{5cm}p{8cm}@{}}
+\toprule
+\textbf{模式} & \textbf{描述} & \textbf{示例} \\
+\midrule
+单轮 & 每次 LLM 响应调用一个工具 & 带搜索的简单问答 \\
+多工具 & 在一次响应中并行调用多个工具 & 搜索 + 计算 + 格式化 \\
+顺序式 & 工具输出作为下一次工具调用的输入 & 搜索 $\to$ 阅读 $\to$ 提取 \\
+嵌套式 & 工具调用触发另一个智能体 & 代码智能体调用测试运行器 \\
+回退式 & 首选工具失败；尝试替代工具 & API $\to$ 抓取 $\to$ 缓存 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{单轮工具使用。}
+\label{single-turn-tool-use.}
+
+最简单的模式：模型发出一次工具调用，接收结果，然后生成最终答案。它足以处理事实查询、单位换算或单次 API 查询。运行框架只进行两次 LLM 调用（一次决定使用工具，一次综合结果）。
+
+\paragraph{多工具（并行）。}
+\label{multi-tool-parallel.}
+
+现代 API（OpenAI、Anthropic）允许模型在单次响应中请求多个工具调用。运行框架并发执行这些调用，并一起返回所有结果。对于需要从多个来源获取相互独立信息的任务，这会大幅降低延迟---例如同时获取股价、天气和日历。关键约束是：这些工具必须\emph{彼此独立}（没有任何工具的输出需要作为另一个工具的输入）。
+
+\paragraph{顺序式（流程）。}
+\label{sequential-pipeline.}
+
+每个工具的输出都会进入下一个工具的输入，形成数据流程。模型根据前一个结果决定下一个工具。它常见于研究工作流：\texttt{search} $\to$ \texttt{fetch\_page} $\to$ \texttt{extract\_data} $\to$ \texttt{analyze}。运行框架必须跟踪不断增长的上下文，并且可能需要总结中间结果，以保持在预算之内。
+
+\paragraph{嵌套式（智能体即工具）。}
+\label{nested-agent-as-tool.}
+
+一次工具调用会调起一个完全独立的智能体---它有自己的 prompt、工具和上下文。父智能体把子智能体视为黑盒函数。这支持专业化分工：研究智能体把代码执行委托给代码智能体，而代码智能体可以访问沙盒和测试运行器。Swarm 模式~\cite{openai2024swarm}通过专门智能体之间的移交来泛化这一做法。
+
+\paragraph{回退式（优雅降级）。}
+\label{fallback-graceful-degradation.}
+
+运行框架按优先级顺序尝试工具：如果首选工具失败（超时、速率限制、API 错误），就自动回退到替代工具。模型不需要知道回退逻辑---运行框架会透明处理。例如：主搜索 API $\to$ 备用搜索 $\to$ 缓存结果 $\to$ 告知模型搜索不可用。
+
+\section{设计原则}
+\label{design-principles}
+
+以下原则提炼自 Anthropic 关于构建有效智能体的指南~\cite{anthropic2024buildingagents}，适用于所有模式：
+
+\begin{enumerate}
+  \item \textbf{保持简单。}使用能工作的最简单架构。只有在已经证明必要时才增加复杂性。一个能解决问题的提示链，总是优于一个也许能解决问题的多智能体系统。
+  \item \textbf{透明胜过巧妙。}每一步都应该可检查。避免隐藏状态或隐式推理。当智能体失败时，你需要理解\emph{为什么}---不透明架构会让调试变得不可能。
+  \item \textbf{提供好的工具。}文档完善、类型清晰且错误消息明确的工具是能力放大器。描述含糊的工具会被误用；schema 精确并带有使用指南的工具会被正确选择。
+  \item \textbf{为失败做准备。}每一次工具调用都可能失败。在运行框架层面构建重试逻辑、回退和优雅降级，这样模型就无需考虑基础设施层面的故障。
+  \item \textbf{使用结构化输出。}约束生成（JSON schema、function calling）可以防止解析失败。一个生成自由文本、还需要用正则表达式解析的智能体很脆弱；一个生成已验证 JSON 的智能体则更稳健。
+  \item \textbf{用多样输入测试。}智能体行为比单轮聊天更易变化。同一个 prompt 在不同运行中可能产生不同的工具调用序列。要用对抗性输入、边界情况、含糊请求和格式错误的输入来测试。
+\end{enumerate}
+
+\section{模式选择指南}
+\label{pattern-selection-guide}
+
+选择合适模式取决于三个因素：（1）任务结构的可预测程度，（2）你在延迟和成本上能承受多少次 LLM 调用，以及（3）质量是否需要迭代。可以把下表用作决策矩阵---从顶部（最简单）开始，只有当更简单的模式确实失效时，才向下移动。
+
+\begin{table}[ht!]
+\centering
+\caption{何时使用各类智能体设计模式}
+\begin{tabular}{@{}lp{3.2cm}p{3.2cm}p{5.6cm}@{}}
+\toprule
+\textbf{模式} & \textbf{复杂度} & \textbf{LLM 调用} & \textbf{最适合} \\
+\midrule
+提示链 & 低 & $N$（固定） & 顺序任务、内容流程 \\
+路由 & 低 & 1 + 1 & 多类型输入、分流 \\
+并行化 & 低 & $N$（并行） & 独立子任务、投票 \\
+编排器--工作器 & 中 & 可变 & 未知分解方式 \\
+评估器--优化器 & 中 & 2--10（循环） & 质量关键型输出 \\
+ReAct & 中 & 3--25（循环） & 通用工具使用、探索 \\
+规划型智能体 & 高 & 5--50+ & 长时程、多步任务 \\
+反思 & 高 & +50\% 开销 & 首次尝试经常失败的任务 \\
+多智能体 & 高 & 多次 & 复杂领域、专业化 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+模式可以组合使用：规划型智能体可以在单个步骤中使用提示链，在审查阶段使用评估器--优化器，并通过路由把子任务分派给专家。关键在于知道何时停止增加层次。

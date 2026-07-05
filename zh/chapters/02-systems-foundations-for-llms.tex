@@ -1,0 +1,711 @@
+\chapter{LLM 的系统基础}
+\label{systems-foundations-for-llms}
+
+\section{GPU 架构：从芯片到 LLM 训练}
+\label{gpu-architecture-from-silicon-to-llm-training}
+
+现代大语言模型几乎完全在 GPU（Graphics Processing Units）上训练和服务。理解 GPU 架构，是合理选择并行策略、内存管理方式、kernel 优化方法和基础设施规模的前提。本节将从 LLM 工作负载的角度，系统介绍 GPU 硬件。
+
+\subsection{为什么深度学习需要 GPU？}
+\label{why-gpus-for-deep-learning}
+
+GPU 和 CPU 代表了根本不同的硬件设计理念。理解这种差异，也就能解释为什么在 GPU 上训练 LLM 会快 100--1000$\times$。
+
+\begin{intuitionbox}[CPU 与 GPU：基本设计理念]
+\begin{itemize}
+  \item \textbf{CPU} 针对\emph{延迟}优化 --- 它们用大缓存、分支预测器和乱序执行，让少量线程尽可能快地运行。现代 CPU 通常有 8--96 个核心。
+  \item \textbf{GPU} 针对\emph{吞吐量}优化 --- 它们并行执行数千个线程，每个线程执行相对简单的工作。现代 GPU 有数千个“核心”（执行单元），这些核心组成多个 Streaming Multiprocessors（SMs）。
+\end{itemize}
+
+深度学习工作负载以矩阵乘法为主（在 $O(n^2)$ 数据上执行 $O(n^3)$ 次运算），这种计算属于天然易并行（embarrassingly parallel）类型。一个 70B 模型的单次 transformer 前向传播，每个 token 需要 $\sim$140 TFLOP 计算量，正适合 GPU 的吞吐能力。
+\end{intuitionbox}
+
+\subsection{NVIDIA GPU 微架构世代}
+\label{nvidia-gpu-microarchitecture-generations}
+
+NVIDIA 发布了一系列 GPU 架构，每一代都为深度学习带来了关键创新：
+
+\begin{table}[ht!]
+\centering
+\caption{面向深度学习的 NVIDIA GPU 微架构时间线。}
+\begin{tabular}{@{}lp{3.5cm}p{3.5cm}p{6cm}@{}}
+\toprule
+\textbf{架构} & \textbf{年份} & \textbf{旗舰型号} & \textbf{关键深度学习创新} \\
+\midrule
+Pascal & 2016 & P100 & 首款 HBM GPU；支持 FP16；NVLink 1 \\
+Volta & 2017 & V100 & \textbf{Tensor Cores}（第一代）；混合精度训练 \\
+Turing & 2018 & T4 & INT8 模型推理；RT cores（不用于 ML） \\
+Ampere & 2020 & A100 & BF16 Tensor Cores；TF32；第三代 NVLink；MIG \\
+Hopper & 2022 & H100 & FP8 Tensor Cores；TMA；Transformer Engine；NVLink 4 \\
+Blackwell & 2024 & B200 & 第二代 Transformer Engine；NVLink 5（1.8 TB/s）；FP4 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{LLM 训练与模型推理中的常见 GPU}
+\label{common-gpus-for-llm-training-and-inference}
+
+\begin{table}[ht!]
+\centering
+\caption{与 LLM 工作负载相关的 GPU 规格。所有带宽数值均为双向带宽。}
+\footnotesize
+\begin{tabular}{@{}llllllp{3.1cm}@{}}
+\toprule
+\textbf{GPU} & \textbf{Arch} & \textbf{HBM} & \textbf{BF16 TF} & \textbf{HBM BW} & \textbf{NVLink} & \textbf{LLM 角色} \\
+\midrule
+V100-32GB & Volta & 32 GB & 125 TF* & 900 GB/s & 300 GB/s & 旧型号；小模型微调 \\
+A100-40GB & Ampere & 40 GB & 312 TF & 1.5 TB/s & 600 GB/s & 经济型训练/模型推理 \\
+A100-80GB & Ampere & 80 GB & 312 TF & 2.0 TB/s & 600 GB/s & 标准 RLHF（70B 需要 8--64 张） \\
+H100 SXM & Hopper & 80 GB & 990 TF & 3.35 TB/s & 900 GB/s & 训练快 3$\times$ \\
+H200 SXM & Hopper & 141 GB & 990 TF & 4.8 TB/s & 900 GB/s & 可用更少 GPU 容纳 70B policy+ref \\
+B200 SXM & Blackwell & 192 GB & 2250 TF & 8.0 TB/s & 1800 GB/s & 下一代；相对 H100 提升 2$\times$ \\
+\midrule
+\multicolumn{7}{@{}l}{\emph{AMD 和 Google 替代方案：}} \\
+MI300X & CDNA3 & 192 GB & 1300 TF & 5.3 TB/s & N/A & 内存最大；ROCm \\
+TPU v5e & Google & 16 GB & 197 TF & 1.6 TB/s & ICI 1.6 TB/s & 仅云端；JAX/XLA \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{warningbox}[应该选择哪种 GPU？]
+\begin{itemize}
+  \item \textbf{训练 70B+ 模型}: 带 NVLink 的 H100/B200 节点（张量并行需要高速互连）。每个实例至少需要 8$\times$H100。
+  \item \textbf{模型推理（延迟敏感）}: H100/H200 适合高带宽；MI300X 适合内存受限场景（巨大的 KV cache）。
+  \item \textbf{微调 7B--13B}: A100-80GB 性价比高。LoRA 可用单张 GPU。
+  \item \textbf{预算有限}: A100-40GB，甚至 A10（24GB）也可用于 7B 模型上的 LoRA。
+\end{itemize}
+\end{warningbox}
+
+\subsection{GPU 内部架构：Streaming Multiprocessor（SM）}
+\label{gpu-internal-architecture-the-streaming-multiprocessor-sm}
+
+GPU 由一组 \textbf{Streaming Multiprocessors（SMs）} 组成，每个 SM 都是一个独立处理器，拥有自己的寄存器文件、共享内存和执行单元。理解 SM，是理解 GPU 性能的关键。
+
+\begin{figure}[ht!]
+\centering
+\includegraphics[width=0.85\textwidth]{figures/fig_016_fig16.png}
+\caption{左：A100 上单个 Streaming Multiprocessor（SM）的内部结构 --- 64 个 FP32 CUDA cores、4 个 Tensor Cores、4 个 warp schedulers、256 KB 寄存器文件和 192 KB 共享内存/L1 cache。右：完整 A100 芯片包含 108 个 SM，共享 40 MB L2 cache 和 80 GB HBM2e。左侧的带宽标注展示了从寄存器到 HBM 的带宽急剧下降。}
+\end{figure}
+
+\begin{keybox}[SM 的关键组件]
+\begin{itemize}
+  \item \textbf{CUDA Cores:} 用于 FP32/INT32 运算的标量 ALU。A100 上每个 SM 有 64 个。用于逐元素操作、规约和非矩阵操作。
+  \item \textbf{Tensor Cores:} 专用矩阵乘加（MMA）单元。每个 Tensor Core 每个周期执行一次 $4{\times}4{\times}4$ fused multiply-add。A100 上每个 SM 有 4 个，在支持的精度下，相比 CUDA cores 可提供 $16\times$ 吞吐量。
+  \item \textbf{Register File:} 最快的存储（1 个周期延迟）。由所有活跃线程共享。溢出到 L1 会带来显著减速。
+  \item \textbf{Shared Memory / L1:} 芯片上的 SRAM，由程序员显式管理。它是 Flash Attention 性能的关键（tile 完全放入共享内存）。
+  \item \textbf{Warp Schedulers:} 每个 SM 有 4 个 warp schedulers（A100）。一个 \emph{warp} = 32 个线程以锁步方式执行（SIMT 模型）。调度器通过在 warp 之间切换来隐藏内存延迟。
+\end{itemize}
+\end{keybox}
+
+\begin{intuitionbox}[SIMT 执行模型]
+GPU 使用 Single Instruction, Multiple Threads（SIMT）执行模型。在一个 warp（32 个线程）内部，所有线程执行同一条指令，但作用于不同数据。当线程分歧时（例如 \texttt{if/else}），两条路径会被串行化执行，这称为 \emph{warp divergence}。这就是 GPU kernel 必须尽量减少分支的原因。
+
+对 LLM 工作负载而言，主要操作（GEMM、attention、softmax）在线程之间具有一致的控制流，因此非常适合 SIMT 执行。
+\end{intuitionbox}
+
+\subsection{跨世代的 GPU 芯片扩展}
+\label{gpu-chip-scaling-across-generations}
+
+NVIDIA GPU 架构的演进展示了计算密度、片上内存和深度学习专用单元的持续扩展：
+
+\begin{table}[ht!]
+\centering
+\caption{NVIDIA 架构在 SM 级别的扩展。}
+\begin{tabularx}{\textwidth}{@{}l l l l l X@{}}
+\toprule
+\textbf{架构} & \textbf{SMs} & \textbf{TCs/SM} & \textbf{SRAM/SM} & \textbf{L2} & \textbf{关键变化} \\
+\midrule
+Volta (V100) & 80 & 8 & 128 KB & 6 MB & 引入 Tensor Cores \\
+Ampere (A100) & 108 & 4 & 192 KB & 40 MB & BF16/TF32；更大的 L2 \\
+Hopper (H100) & 132 & 4 & 256 KB & 50 MB & TMA；FP8；Thread Block Clusters \\
+Blackwell (B200) & 148 & 4 & 256 KB & 128 MB & 2$\times$ die；FP4；TMEM；NVLink 5 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{GPU 内存层次结构与带宽}
+\label{gpu-memory-hierarchy-and-bandwidth}
+
+现代 GPU 训练和模型推理性能，几乎完全取决于你\emph{如何管理内存层次结构中的数据移动}。理解这套层次结构不是可选项，而是后续每一种优化技术的基础。
+
+\begin{keybox}[GPU 内存层次结构：A100 80GB 参考数值]
+\small
+\begin{tabular}{@{}lllll@{}}
+\toprule
+\textbf{层级} & \textbf{容量} & \textbf{带宽} & \textbf{延迟} & \textbf{位置} \\
+\midrule
+Registers & $\sim$256 KB/SM & $>$100 TB/s & 1 cycle & On-chip, per-thread \\
+SRAM (shared) & 164 KB/SM & $\sim$19 TB/s & $\sim$20 cy & On-chip, per-SM \\
+L2 Cache & 40 MB total & $\sim$5 TB/s & $\sim$200 cy & On-chip, shared \\
+HBM2e (VRAM) & 80 GB & 2 TB/s & $\sim$200 ns & On-package (5 stacks) \\
+CPU DRAM & 512 GB+ & $\sim$25 GB/s & $\sim$10 $\mu$s & Host (PCIe 4) \\
+NVMe SSD & TBs & 7 GB/s & $\sim$100 $\mu$s & Host storage \\
+\bottomrule
+\end{tabular}
+\end{keybox}
+
+\begin{intuitionbox}[为什么差距这么大]
+内存层次结构中的每一层，大致都比上一层\textbf{慢 10$\times$，但容量大 100--1000$\times$}。A100 的 BF16 tensor-core 吞吐量是 312 TFLOP/s，但 HBM 带宽只有 2 TB/s。这意味着从 HBM 加载每个字节后，在下一个字节到达之前，你可以执行 $312 \times 10^{12} / (2 \times 10^{12}) \approx 156$ 次浮点运算。如果你的 kernel 每字节执行的 FLOPs 少于 156，它就是\emph{内存受限（memory-bound）}的：计算单元会闲置等待数据。
+\end{intuitionbox}
+
+\paragraph{Registers.}
+\label{registers.}
+
+每个 CUDA 线程都可以访问私有寄存器文件。寄存器是芯片上最快的存储，读写都在单个时钟周期内完成，没有仲裁开销。A100 每个 SM 有 65,536 个 32 位寄存器。寄存器溢出到 local memory（L1/L2）是主要性能风险。
+
+\paragraph{SRAM -- Shared Memory / L1.}
+\label{sram-shared-memory-l1.}
+
+A100 的每个 SM 有一个 192 KB 的 L1/shared memory 组合池（H100 上为 256 KB），其中 A100 最多可将 164 KB 配置为 shared memory。Shared memory 由程序员显式管理（在较新的 CUDA 版本中也可由编译器管理）。例如，Flash Attention 完全建立在这样一个洞察之上：attention tile 计算可以放入 SRAM。
+
+\paragraph{L2 Cache.}
+\label{l2-cache.}
+
+A100 上 40 MB 的 L2 由全部 108 个 SM 共享。它充当 SRAM 和 HBM 之间的暂存区。对于空间局部性良好的工作负载（例如在一个 batch 内反复访问的权重矩阵），L2 命中率可以显著减少实际 HBM 流量。
+
+\paragraph{HBM -- High Bandwidth Memory.}
+\label{hbm-high-bandwidth-memory.}
+
+HBM 是堆叠 DRAM，直接安装在 GPU package 上，并通过宽 interposer 连接。A100 SXM 具有 80 GB HBM2e，带宽为 2 TB/s。H100 SXM5 具有 80 GB HBM3，带宽为 3.35 TB/s。它是模型权重、KV cache、激活和优化器状态的主要工作内存。
+
+\paragraph{CPU DRAM via PCIe.}
+\label{cpu-dram-via-pcie.}
+
+GPU HBM 与 CPU DRAM 之间的数据传输要经过 PCIe 总线。PCIe Gen4 $\times$16 每个方向提供 $\sim$32 GB/s（双向 64 GB/s）；Gen5 翻倍。与 HBM 相比，这是 $\sim$60$\times$ 的带宽下降（按单向计算）。CPU offloading（ZeRO-Infinity、DeepSpeed）会利用这条链路，但必须谨慎使用，否则它本身会成为瓶颈。
+
+\paragraph{NVMe.}
+\label{nvme.}
+
+NVMe SSD（例如 Samsung 990 Pro）的顺序读取可达到 $\sim$7 GB/s。ZeRO-Infinity 可以把优化器状态 offload 到 NVMe，但只有在计算与 IO 的比例非常高时才可行（大 batch size、较慢的训练 step）。
+
+\subsection{算术强度与 Roofline 模型}
+\label{arithmetic-intensity-and-the-roofline-model}
+
+\begin{keybox}[算术强度]
+\[
+I = \frac{\text{FLOPs}}{\text{Bytes accessed from HBM}}
+  \quad \text{(FLOPs / Byte)}
+\]
+当 $I < I_{\text{ridge}}$ 时，kernel 是\textbf{内存受限（memory-bound）}的；当 $I > I_{\text{ridge}}$ 时，kernel 是\textbf{计算受限（compute-bound）}的，其中
+\[
+I_{\text{ridge}} = \frac{\text{Peak FLOP/s}}{\text{Peak Bandwidth}}
+  = \frac{312 \times 10^{12}}{2 \times 10^{12}} = 156 \text{ FLOP/Byte (A100 BF16)}
+\]
+\end{keybox}
+
+\begin{figure}[ht!]
+\centering
+\includegraphics[width=0.85\textwidth]{figures/fig_017_fig17.png}
+\caption{A100 BF16 的 Roofline 模型。Attention 深处于内存受限区间；大型 GEMM（FFN 层）则是计算受限的。}
+\end{figure}
+
+\begin{examplebox}[Attention 的算术强度]
+对于一个序列长度 $n=4096$、head dim $d=128$ 的单个 attention head：
+
+\textbf{FLOPs}: $QK^T$ 的成本为 $2n^2d$，softmax 为 $O(n^2)$，$\text{Attn} \times V$ 的成本为 $2n^2d$。总计：$\approx 4n^2 d = 4 \times 4096^2 \times 128 \approx 8.6$ GFLOP。
+
+\textbf{内存流量}（标准、非 Flash 实现）：
+
+\begin{itemize}
+  \item 读取 $Q, K$: $2 \times n \times d \times 2 = 2$ MB
+  \item 写入 attention scores $S = QK^T$: $n^2 \times 2 = 33.5$ MB
+  \item 为 softmax 读取 $S$: $n^2 \times 2 = 33.5$ MB
+  \item 写入 softmax 输出 $P$: $n^2 \times 2 = 33.5$ MB
+  \item 为最终 matmul 读取 $P$ 和 $V$: $n^2 \times 2 + n \times d \times 2 = 34.5$ MB
+  \item 写入输出 $O$: $n \times d \times 2 = 1$ MB
+\end{itemize}
+
+\textbf{总内存}: $\approx 138$ MB（主要来自对 $n^2$ attention 矩阵的 4 次访问）。
+
+\textbf{算术强度}:
+\[
+I = \frac{8.6 \times 10^9}{138 \times 10^6} \approx 62 \text{ FLOP/Byte}
+\]
+
+这只是 A100 ridge point 的 $62/156 = 40\%$ --- \textbf{明显是内存受限的}。GPU 有 60\% 的时间在等待内存。
+
+\textbf{Flash Attention 的修复}: Flash Attention 不再物化 $n \times n$ 矩阵（而是在 SRAM 中对 $Q, K, V$ 分块），因此把 HBM 流量降到只需读取 $Q, K, V$ 并写入 $O$: $4 \times n \times d \times 2 = 4$ MB。每个加载的字节都会在 $O(n)$ 次计算中复用（每个 query 都会 attend 到每个 key），因此：
+\[
+I = \frac{4n^2 d}{4 \cdot n \cdot d \cdot 2} = \frac{n}{2} = \frac{4096}{2} = 2048 \text{ FLOP/Byte}
+\]
+
+这比 ridge point（156）高 $13\times$ --- \textbf{深度计算受限}。GPU 可以达到 312 TFLOPS 峰值，只需要 $312\text{T}/2048 \approx 152$ GB/s 带宽（HBM 容量的 7.6\%）。内存不再是瓶颈。
+\end{examplebox}
+
+\subsection{Attention 是内存受限的；FFN 是计算受限的}
+\label{attention-is-memory-bound-ffn-is-compute-bound}
+
+\begin{intuitionbox}[Transformer 中的两种区间]
+一个 transformer block 有两个主要组件，它们的算术强度非常不同：
+
+\begin{itemize}
+  \item \textbf{Attention:} 作用于 $n \times d$ 张量。$QK^T$ 乘积是 $O(n^2 d)$ FLOPs，但需要 $O(n^2)$ 内存来存储 attention scores。在长序列上，内存流量占主导，所以 attention 是\emph{内存受限}的。
+  \item \textbf{FFN (MLP):} 两个大型线性层，其权重矩阵形状为 $[d_{\text{model}}, 4d_{\text{model}}]$。这些是算术强度很高的大型 GEMM，所以 FFN 是\emph{计算受限}的。
+\end{itemize}
+
+这就是为什么 Flash Attention（内存优化）能帮助 attention，却不会帮助 FFN；而量化（减小权重大小）对 FFN 的帮助通常比对 attention 更大。
+\end{intuitionbox}
+
+\subsection{Tensor Cores}
+\label{tensor-cores}
+
+\begin{keybox}[什么是 Tensor Cores？]
+Tensor Cores 是 Volta（2017）引入的专用矩阵乘加（MMA）单元。每个 Tensor Core 可以在单个时钟周期内执行一次 $4\times4\times4$ 矩阵乘法：
+\[
+D = A \times B + C \quad (4\times4 \text{ matrices})
+\]
+ A100 在 108 个 SM 上共有 \textbf{432 个 Tensor Cores}（每个 SM 4 个，每个 sub-partition 1 个）。在 BF16 精度下，它们可提供 312 TFLOP/s，大约是 FP32 CUDA cores 吞吐量的 $16\times$。
+\end{keybox}
+
+\begin{itemize}
+  \item \textbf{支持的精度}: FP64、TF32、BF16、FP16、INT8、FP8（H100+）。
+  \item \textbf{累加}: 即使输入是 BF16，内部也始终以 FP32 累加。这可以避免点积中的灾难性抵消。
+  \item \textbf{要求}: 当矩阵维度是 8（BF16）或 16（FP8）的倍数时，Tensor Cores 效率最高。把维度 padding 到这些倍数通常值得。
+  \item \textbf{WGMMA (H100):} Hopper 引入 warpgroup 级 MMA 指令。它可以操作更大的 tile（例如 $64\times256\times16$），并可与 TMA（Tensor Memory Accelerator）数据移动流水化。
+\end{itemize}
+
+\begin{warningbox}[Tensor Core 陷阱]
+只有当 kernel 是\emph{计算受限}时，Tensor Cores 才有帮助。如果你运行的是小 batch（batch size 1，模型推理），GEMM tile 很小，Tensor Core 利用率很低，你又会回到内存受限区间。这就是模型推理引擎会积极批处理请求的原因。
+\end{warningbox}
+
+\subsection{通信架构：NVLink、InfiniBand 和 PCIe}
+\label{communication-architecture-nvlink-infiniband-and-pcie}
+
+分布式 LLM 训练和模型推理需要在 GPU、节点和存储之间移动海量数据。对大规模训练而言，通信网络通常就是瓶颈。
+
+\paragraph{PCIe -- 主机-设备链路.}
+\label{pcie-the-host-device-link.}
+
+\begin{keybox}[PCIe 世代]
+\begin{tabular}{@{}lp{3.5cm}p{3.5cm}p{6cm}@{}}
+\toprule
+\textbf{世代} & \textbf{x16 BW（每方向）} & \textbf{双向} & \textbf{备注} \\
+\midrule
+PCIe Gen3 & 16 GB/s & 32 GB/s & 常见于旧服务器 \\
+PCIe Gen4 & 32 GB/s & 64 GB/s & A100 PCIe，多数当前服务器 \\
+PCIe Gen5 & 64 GB/s & 128 GB/s & H100 PCIe，正在普及 \\
+\bottomrule
+\end{tabular}
+\end{keybox}
+
+PCIe 用于：
+
+\begin{itemize}
+  \item CPU $\leftrightarrow$ GPU 数据传输（模型加载、CPU offloading）
+  \item 当 NVLink 不可用时的跨节点 GPU 通信（少见且非常慢）
+  \item NVMe 存储访问（经由 CPU）
+\end{itemize}
+
+\begin{warningbox}[PCIe 不适合 GPU-GPU 通信]
+如果有 NVLink，绝不要让 GPU-GPU 通信走 PCIe。PCIe 带宽（32 GB/s）比 NVLink 4（900 GB/s）低 28$\times$。在没有 NVLink 的多 GPU 服务器中（例如消费级 GPU），GPU 间带宽受限于 PCIe，张量并行会变得极其缓慢。
+\end{warningbox}
+
+\newpage
+\paragraph{NVLink -- 节点内高速互连.}
+\label{nvlink-intra-node-high-speed-interconnect.}
+\nopagebreak
+\begin{keybox}[NVLink 世代]
+\begin{tabular}{@{}lp{3.5cm}p{3.5cm}p{6cm}@{}}
+\toprule
+\textbf{世代} & \textbf{链路数} & \textbf{总带宽} & \textbf{GPU} \\
+\midrule
+NVLink 2 & 6 & 300 GB/s & V100 \\
+NVLink 3 & 12 & 600 GB/s & A100 \\
+NVLink 4 & 18 & 900 GB/s & H100 \\
+NVLink 5 & 18 & 1800 GB/s & B200 (Blackwell) \\
+\bottomrule
+\end{tabular}
+\end{keybox}
+
+NVLink 是同一节点内 GPU 之间的点对点互连。每条链路都是双向的。H100 SXM5 有 18 条 NVLink 4 链路，每条提供 50 GB/s 双向带宽，总计 900 GB/s。
+
+\paragraph{NVSwitch.}
+\label{nvswitch.}
+
+在 DGX H100 系统中，全部 8 张 GPU 通过 NVSwitch 连接。NVSwitch 是一种专用交换芯片，可提供\emph{全双分带宽（full bisection bandwidth）}。这意味着任意 GPU 都可以同时以完整 NVLink 速度与任意其他 GPU 通信，而不只是与环上的邻居通信。
+
+\begin{intuitionbox}[环形拓扑与全双分带宽]
+在环形拓扑中（8 张 GPU），一次 AllReduce 需要数据沿环传递。每条链路必须承载总数据量的 $\frac{2(N-1)}{N}$，因此算法带宽为 $B_{\text{link}} \times \frac{N}{2(N-1)}$（当 $N=8$ 时约为 $0.57 \times B_{\text{link}}$）。有了 NVSwitch 的全双分带宽，AllReduce 可以通过基于树的算法同时使用所有链路，从而接近峰值带宽。在 DGX H100 的实践中：环形算法达到 $\sim$700 GB/s bus bandwidth，NVSwitch 达到 $\sim$900 GB/s。
+\end{intuitionbox}
+
+\paragraph{InfiniBand -- 节点间通信.}
+\label{infiniband-inter-node-communication.}
+
+对于节点（服务器）之间的通信，InfiniBand 提供高带宽、低延迟网络，并支持直接 GPU 内存访问。
+
+\begin{keybox}[InfiniBand NDR]
+\begin{itemize}
+  \item \textbf{NDR 400Gb/s} = 每端口 50 GB/s（单向）
+  \item \textbf{HDR 200Gb/s} = 每端口 25 GB/s（上一代）
+  \item \textbf{RDMA:} Remote Direct Memory Access --- GPU 可以读写远端 GPU 内存，而不需要远端 CPU 参与
+  \item \textbf{GPUDirect RDMA:} 数据直接走 HBM $\to$ NIC $\to$ network $\to$ NIC $\to$ HBM，完全绕过 CPU 和 system DRAM
+  \item \textbf{延迟:} 小消息 $\sim$1--2 $\mu$s（而 TCP/IP $\sim$100 $\mu$s）
+\end{itemize}
+\end{keybox}
+
+\paragraph{Fat-Tree 拓扑.}
+\label{fat-tree-topology.}
+
+大型 GPU 集群使用 fat-tree 网络拓扑。一个 3 层、每个交换机有 $k$ 个端口的 fat-tree，可在全双分带宽下支持 $k^3/4$ 个节点。对于 400Gb/s NDR 交换机，若 $k=64$ 个端口，则为 $64^3/4 = 65{,}536$ 个节点。
+
+\paragraph{Rail-Optimized 拓扑.}
+\label{rail-optimized-topology.}
+
+实践中，集群会使用 \emph{rail-optimized} 拓扑：一个节点中的每张 GPU 都连接到不同的 top-of-rack 交换机。这样可以确保 AllReduce 操作（涉及所有 GPU）同时使用所有网络链路，从而最大化带宽。
+
+\paragraph{分布式 LLM 训练中的通信模式.}
+\label{communication-patterns-in-distributed-llm-training.}
+
+分布式训练依赖 collective communication 原语。选择哪种原语，会决定带宽需求和扩展行为。
+
+\begin{keybox}[通信原语]
+\begin{tabularx}{\textwidth}{@{}lXX@{}}
+\toprule
+\textbf{原语} & \textbf{使用场景} & \textbf{数据量} \\
+\midrule
+AllReduce & 梯度同步（DDP, FSDP） & $2(N-1)/N \times$ 参数大小 \\
+AllGather & 收集分片权重（FSDP） & $(N-1)/N \times$ 参数大小 \\
+ReduceScatter & 分散梯度（FSDP） & $(N-1)/N \times$ 参数大小 \\
+AllGather & 张量并行激活 & 激活大小 \\
+Point-to-Point & 流水线并行（send/recv） & micro-batch 激活 \\
+Broadcast & 权重同步（新 workers） & 完整模型大小 \\
+\bottomrule
+\end{tabularx}
+\end{keybox}
+
+\begin{examplebox}[带宽计算：70B 模型的梯度 AllReduce]
+\textbf{配置}: 70B 参数模型，BF16 梯度，8 个节点 $\times$ 8 张 GPU = 64 张 GPU。数据并行度 = 64。
+
+\textbf{梯度大小}: $70 \times 10^9 \times 2$ bytes $= 140$ GB。
+
+\textbf{每张 GPU 的 AllReduce 数据量}（ring）: $2 \times (64-1)/64 \times 140 \approx 275$ GB。
+
+\textbf{可用节点间带宽}: 8 张 GPU/节点 $\times$ 50 GB/s/GPU $= 400$ GB/s（使用 rail-optimized 拓扑时，全部 8 张 NIC 激活）。
+
+\textbf{AllReduce 时间}: $275 / 400 \approx 0.69$ 秒/step。
+
+\textbf{含义}: 如果计算 step 需要 1 秒，通信会额外增加 0.69 秒（占总 step 时间的 41\%）。这就是梯度压缩、混合精度和 FSDP（可重叠通信与计算）如此关键的原因。
+\end{examplebox}
+
+\paragraph{网络拓扑图.}
+\label{network-topology-diagram.}
+
+下图展示了一个典型双节点 GPU 集群拓扑，同时包含节点内（NVLink）和节点间（InfiniBand）通信路径。
+
+\begin{figure}[ht!]
+\centering
+\includegraphics[width=0.85\textwidth]{figures/fig_018_fig18.png}
+\caption{双节点 8-GPU 拓扑。节点内：通过 NVSwitch 使用 NVLink 4（总计 900 GB/s）。节点间：通过 top-of-rack 交换机使用 InfiniBand NDR 400Gb/s。每个节点有 8 张 IB NIC（每张 GPU 一张），用于 rail-optimized AllReduce。}
+\end{figure}
+
+\begin{intuitionbox}[根据带宽选择并行方式]
+\begin{itemize}
+  \item \textbf{张量并行（TP）}: 每层都需要 all-reduce，只应在节点内通过 NVLink 使用。TP=8 是 H100 DGX 节点的标准配置。
+  \item \textbf{流水线并行（PP）}: 阶段之间点对点通信，可以跨节点，但会增加 pipeline bubble 开销。当模型过大、单靠 TP 无法容纳时使用。
+  \item \textbf{数据并行（DP）}: 对梯度做 AllReduce，可以通过 IB 跨节点。使用高速 IB 时扩展性好。
+  \item \textbf{FSDP/ZeRO}: AllGather + ReduceScatter，与 DP 类似，但会对优化器状态分片。大模型优先选择它，而不是普通 DP。
+\end{itemize}
+\end{intuitionbox}
+
+\section{vLLM：PagedAttention 与高吞吐模型推理}
+\label{vllm-pagedattention-and-high-throughput-inference}
+
+vLLM~\cite{kwon2023efficient} 引入了 PagedAttention：它借用了操作系统用于 RAM 的分页抽象，并将其应用到 GPU 的 KV cache。在 LLM 模型推理期间，\emph{KV cache} --- 为所有历史 token 存储的 key 和 value 张量 --- 是主要内存消耗来源。高效管理 KV cache，是高吞吐模型推理的核心挑战。
+
+\subsection{KV Cache 碎片化问题}
+\label{the-kv-cache-fragmentation-problem}
+
+\begin{keybox}[KV Cache 内存公式]
+对于一个有 $L$ 层、$H$ 个 heads、head dimension 为 $d$ 的模型，以及一个长度为 $n$ 个 token 的序列：
+\[
+\text{KV cache size} = 2 \times L \times H \times d \times n \times \text{bytes\_per\_element}
+\]
+ 对于 Llama-3 70B（BF16）：$L=80$，$H=8$（GQA），$d=128$：
+\[
+= 2 \times 80 \times 8 \times 128 \times n \times 2 = 327{,}680 \times n \text{ bytes}
+\]
+ 当 $n=4096$ 个 token 时：每个序列 $\approx 1.3$ GB。
+\end{keybox}
+
+\begin{intuitionbox}[内部碎片与外部碎片]
+传统模型推理系统会为每个序列的 KV cache 预先分配一块连续内存，大小按\emph{最大可能序列长度}设置。这会造成两类浪费：
+
+\textbf{内部碎片}: 一个序列即使只生成 500 个 token，也仍然持有为 4096 个 token 预留的内存块。未使用的 3596 个 token 槽位都会浪费。
+
+\textbf{外部碎片}: 当许多序列完成后，空闲内存由大量小的非连续空洞组成。即使总空闲内存足够，也可能因为没有单个足够大的连续内存块，而无法分配新的长序列。
+
+实践中，朴素分配下 GPU 内存利用率通常只有 20--40\%。
+\end{intuitionbox}
+
+\subsection{PagedAttention：面向 KV Cache 的虚拟内存}
+\label{pagedattention-virtual-memory-for-kv-caches}
+
+PagedAttention（Kwon et al., 2023）借用了操作系统中的\emph{分页}抽象。它不是为每个序列分配一个连续块，而是把 KV cache 切成固定大小的\textbf{页}（blocks），并用一张间接表 --- 类似 CPU page table --- 将每个序列的逻辑 token 位置转换为分散的物理 GPU 内存地址。
+
+\begin{keybox}[PagedAttention 核心概念]
+\begin{itemize}
+  \item \textbf{Block size:} 通常为每个 block 16 个 token（可调）。每个 block 存储 $16 \times 2 \times L \times H \times d$ 个元素。
+  \item \textbf{Block table:} 每个序列一张映射表，把逻辑 block 索引映射到 GPU memory pool 中的物理 block 索引。
+  \item \textbf{Physical block pool:} 预先分配的固定大小 block 池。分配是 $O(1)$ 的，只需从 free list 弹出一个 block。
+  \item \textbf{Attention kernel:} 需要做相应修改，以便在 attention 计算期间根据 block table 从非连续的物理位置 gather KV blocks。
+\end{itemize}
+\end{keybox}
+
+\begin{examplebox}[Block Table 示例]
+假设 block size = 4 个 token，并且有两个序列：
+
+\begin{itemize}
+  \item Sequence A（7 个 token）：logical blocks [0,1] $\to$ physical blocks [3, 7]
+  \item Sequence B（5 个 token）：logical blocks [0,1] $\to$ physical blocks [1, 5]
+\end{itemize}
+
+Physical block 3 保存序列 A 的 token 0--3。Physical block 7 保存序列 A 的 token 4--6（部分填充）。序列 A 的 attention kernel 会按顺序读取 physical blocks 3 和 7，并把 block table 用作间接层。
+\end{examplebox}
+
+\subsection{PagedAttention 的收益}
+\label{benefits-of-pagedattention}
+
+\paragraph{接近零浪费.}
+\label{near-zero-waste.}
+
+内部碎片最多只会出现在每个序列的一个未填满 block 中（最后一个 block）。当 block size 为 16 时，最坏情况每个序列浪费 15 个 token，可以忽略不计。由于 block 固定大小且可互换，外部碎片被消除。
+
+\paragraph{动态分配.}
+\label{ch02-dynamic-allocation.}
+
+随着序列增长，block 按需分配。不需要提前知道最终序列长度。这对生成非常关键，因为输出长度是未知的。
+
+\paragraph{前缀共享（copy-on-write）.}
+\label{prefix-sharing-copy-on-write.}
+
+多个共享公共前缀的序列（例如系统提示词）可以为该前缀共享\emph{同一批 physical blocks}。Block table 只需要让多个序列指向相同的 physical blocks。当某个序列需要写入共享 block（从前缀分叉）时，会触发 copy-on-write。
+
+\begin{intuitionbox}[前缀共享节省量]
+在一个 chatbot 中，如果 1000-token 的系统提示词服务于 128 个并发用户：
+
+\begin{itemize}
+  \item 不使用前缀共享：仅系统提示词 KV cache 就需要 $128 \times 1000 \times 327{,}680 / 10^9 \approx 42$ GB
+  \item 使用前缀共享：$1 \times 1000 \times 327{,}680 / 10^9 \approx 0.33$ GB
+  \item 节省：共享前缀部分 $\sim$128$\times$
+\end{itemize}
+\end{intuitionbox}
+
+\paragraph{通过 swap 实现抢占.}
+\label{preemption-via-swap.}
+
+当 GPU 内存耗尽时，vLLM 可以通过把序列的 KV blocks swap 到 CPU DRAM（或直接丢弃并稍后重新计算）来\emph{抢占}该序列。这只有在 block 自包含且非连续时才可行；如果是连续分配，就必须复制整个缓冲区。
+
+\subsection{连续批处理}
+\label{continuous-batching}
+
+传统批处理（``static batching``）会等待 batch 中\emph{所有}序列都完成，才开始新序列。如果一个序列生成 500 个 token，另一个只生成 10 个 token，那么短序列对应的 GPU 资源会空闲 490 步。这非常浪费。
+
+\begin{keybox}[连续批处理]
+连续批处理（也称 iteration-level scheduling）每次处理一个\emph{decode step}。每一步之后：
+
+\begin{enumerate}
+  \item 检查哪些序列已经结束（生成 EOS token）
+  \item 从 batch 中移除已结束序列，释放它们的 KV blocks
+  \item 加入新的等待序列，填补释放出的槽位
+  \item 用更新后的 batch 运行下一次 decode step
+\end{enumerate}
+
+batch 组成每一步都会变化，序列动态加入和离开。这让 GPU 利用率接近 100\%，并显著提升吞吐量（相比静态批处理提升 1.5--3$\times$）。PagedAttention 在这里必不可少：在 batch 中途添加/移除序列需要动态分配/释放 KV blocks，而这只有在 paged memory 下才高效。
+\end{keybox}
+
+\subsection{vLLM 中的 Speculative Decoding}
+\label{speculative-decoding-integration}
+
+Speculative decoding 使用一个小型\emph{draft model}（例如 1B 参数）快速提出 $k$ 个候选 token，再由大型\emph{target model} 通过一次前向传播完成验证。在第一个被拒绝的 token 出现之前，所有 token 都会被接受（预期每次验证可接受 3--5 个 token）。对于延迟敏感的单序列生成，这可以带来 2--3$\times$ 加速，而且不损失质量。
+
+vLLM 将 speculative decoding 与 PagedAttention 集成：
+
+\begin{itemize}
+  \item Draft tokens 会被分配 speculative KV blocks
+  \item 如果被拒绝，speculative blocks 会被释放（paged allocation 下成本很低）
+  \item 如果被接受，speculative blocks 会提升为主序列的一部分
+  \item Block table 更新是 $O(k)$ 的，只是更新少量表项
+\end{itemize}
+
+\subsection{具体内存节省：规模化 70B 模型}
+\label{concrete-memory-savings-70b-model-at-scale}
+
+\begin{examplebox}[内存预算：70B BF16 模型推理]
+\textbf{配置}: Llama-3 70B，BF16，单个 A100 80GB 节点（8 张 GPU，张量并行）。
+
+\textbf{模型权重}: $70 \times 10^9 \times 2$ bytes $= 140$ GB $\div$ 8 张 GPU $= 17.5$ GB/GPU。
+
+\textbf{KV cache 剩余内存}: $80 - 17.5 - 3$（开销）$= 59.5$ GB/GPU。
+
+\textbf{每 token 每 GPU 的 KV cache}（TP=8，每张 GPU 持有 $1/8$ 的 heads）: $2 \times 80 \times 1 \times 128 \times 2 = 40{,}960$ bytes $\approx 40$ KB/token。
+
+\textbf{KV cache 中的最大 token 数}: $59.5 \times 10^9 / 40{,}960 \approx 1.45$ million tokens。
+
+\textbf{当有 128 个并发序列、每个序列 4096 个 token 时}: $128 \times 4096 = 524{,}288$ tokens，完全在预算内。
+
+\textbf{不使用 PagedAttention}（为每个序列预分配最大长度 4096）: 数学计算相同，但碎片平均浪费 $\sim$50\%，因此只能容纳 64 个序列。
+\end{examplebox}
+
+\begin{warningbox}[Block Size 权衡]
+更大的 block size 可以减少 block table 开销，并改善内存访问局部性（更少分散读取）。更小的 block size 可以减少内部碎片，并支持更细粒度的前缀共享。vLLM 默认每个 block 16 个 token，这是一个较好的平衡。对于很长的序列（100K+ tokens），更大的 block（32--64）可能更合适。
+\end{warningbox}
+
+\subsection{vLLM：端到端系统}
+\label{vllm-end-to-end-system}
+
+vLLM 把 PagedAttention 包装进完整服务栈：连续批处理、前缀缓存、speculative decoding 和张量并行模型分片协同工作，以最大化每一美元 GPU 成本对应的吞吐量。
+
+\subsection{架构概览}
+\label{ch02-architecture-overview}
+
+\begin{figure}[ht!]
+\centering
+\includegraphics[width=0.85\textwidth]{figures/fig_019_fig19.png}
+\caption{vLLM 架构：请求自上而下流动。Scheduler 管理准入和抢占，Block Manager 处理 KV cache 从虚拟到物理的映射（类似 OS page tables），Model Executor 执行批处理模型推理，并从 GPU HBM 中预分配的 block pool 读取数据。}
+\end{figure}
+
+\subsection{核心组件}
+\label{core-components}
+
+\begin{itemize}
+  \item \textbf{API Server}: 接受 OpenAI 兼容请求（completions、chat）。对输入做 tokenization，并创建“sequence groups”（用于 beam search 或多个 samples）。
+  \item \textbf{Scheduler}: vLLM 的大脑。维护三个队列：
+
+\begin{itemize}
+  \item \texttt{waiting}: 尚未开始的新请求（prefill pending）
+  \item \texttt{running}: 正在生成 token 的请求（decode phase）
+  \item \texttt{swapped}: 已被抢占、KV cache 被 offload 到 CPU 的请求
+\end{itemize}
+
+每次迭代，scheduler 都会根据可用 GPU memory blocks 决定运行哪些请求。
+  \item \textbf{Block Manager}: 为 KV cache 实现虚拟内存抽象。把逻辑 block（每个序列）映射到物理 block（GPU memory pool 中）。处理：
+
+\begin{itemize}
+  \item 分配（生成新 token $\rightarrow$ 需要新 block）
+  \item Copy-on-write（用于 beam search：多个 beams 共享前缀 blocks，只在分叉时复制）
+  \item Swap（抢占/恢复时进行 GPU $\leftrightarrow$ CPU 迁移）
+  \item 前缀缓存（当 prompt 共享公共前缀时，复用已缓存 blocks）
+\end{itemize}
+  \item \textbf{Model Executor}: 运行实际 LLM 前向传播。管理跨 GPU 的张量并行，并调度从 paged KV cache blocks 读取数据的 attention kernels。
+  \item \textbf{KV Cache Pool}: 预分配的 GPU 内存，被划分为固定大小 blocks（默认：每个 block 为 16 tokens $\times$ num\_heads $\times$ head\_dim $\times$ 2 bytes）。运行时不做动态分配 $\rightarrow$ 零碎片。
+\end{itemize}
+
+\subsection{请求生命周期（端到端流程）}
+\label{request-lifecycle-end-to-end-flow}
+
+\begin{enumerate}
+  \item \textbf{Arrival}: 客户端发送 prompt。API server 对其做 tokenization，创建一个 \texttt{SequenceGroup}，并放入 \texttt{waiting} 队列。
+  \item \textbf{Scheduling}: 每一步，scheduler 运行：
+
+\begin{enumerate}
+  \item 检查是否有任何 \texttt{swapped} 序列可以恢复（有足够空闲 blocks）。
+  \item 检查是否有任何 \texttt{waiting} 序列可以开始 prefill（有足够 blocks 容纳完整 prompt）。
+  \item 在 \texttt{running} 序列之间分配剩余 block 预算（如果当前 block 已满，每个序列每步需要 1 个新 block）。
+  \item 如果超出预算：\textbf{抢占}优先级最低的 running 序列（把 KV swap 到 CPU，或稍后重新计算）。
+\end{enumerate}
+  \item \textbf{Prefill}（请求的第一次迭代）: 整个 prompt 在一次前向传播中处理。为所有 prompt tokens 计算 KV cache，并存储到已分配 blocks 中。这一步是计算受限的（大批量 tokens）。
+  \item \textbf{Decode}（后续迭代）: 每个序列每步生成一个新 token。所有 running 序列会一起批处理（连续批处理）。这一步是内存受限的（读取完整 KV cache，生成 1 个 token）。
+  \item \textbf{Block Allocation}: 每次 decode step 后，如果某个序列的最后一个 block 已满，Block Manager 会分配一个新的 physical block，并将其映射到下一个 logical block。
+  \item \textbf{Completion}: 当序列遇到 EOS 或达到最大长度时，它会从 \texttt{running} 中移除。它的 physical blocks 会立即释放 $\rightarrow$ 可供其他序列使用。响应会流式返回给客户端。
+\end{enumerate}
+
+\subsection{前缀缓存（Automatic Prompt Caching）}
+\label{prefix-caching-automatic-prompt-caching}
+
+当多个请求共享公共前缀时（系统提示词、few-shot 示例）：
+
+\begin{enumerate}
+  \item 对每个 logical block 的 token 内容做 hash。
+  \item 新请求到达时，检查是否已有任何前缀 block 在 cache 中。
+  \item 如果命中：跳过这些 token 的 prefill，直接复用物理 KV blocks。Time-to-first-token 会显著下降。
+  \item 淘汰：LRU 策略。只有内存压力需要时，cached blocks 才会释放。
+\end{enumerate}
+
+\textbf{影响}: 对于所有用户共享长系统提示词（2K+ tokens）的 chat 应用，前缀缓存可将 TTFT 降低 60--80\%。
+
+\subsection{vLLM 中的 Guided（Constrained）Decoding}
+\label{sec:vllm-guided-decoding}
+
+vLLM 通过可插拔后端原生支持 constrained decoding（Section~\ref{sec:constrained-decoding}），能够在服务时以很小的性能开销提供\emph{有保证的}结构化输出。
+
+\paragraph{支持的约束类型.}
+\label{supported-constraint-types.}
+
+OpenAI 兼容 API 可通过 \texttt{guided\_*} 参数或 \texttt{response\_format} 字段接受约束：
+
+\begin{lstlisting}[style=pythonstyle]
+from openai import OpenAI
+client = OpenAI(base_url="http://localhost:8000/v1")
+
+# --- JSON Schema constraint ---
+response = client.chat.completions.create(
+    model="meta-llama/Llama-3-70B-Instruct",
+    messages=[{"role": "user",
+               "content": "Extract: name, age, city from: "
+                          "'John is 30 and lives in NYC'"}],
+    extra_body={
+        "guided_json": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string"},
+                "age": {"type": "integer"},
+                "city": {"type": "string"}
+            },
+            "required": ["name", "age", "city"]
+        }
+    }
+)
+# Output is guaranteed valid JSON matching the schema
+
+# --- Regex constraint ---
+response = client.completions.create(
+    model="meta-llama/Llama-3-70B-Instruct",
+    prompt="Generate an IPv4 address: ",
+    extra_body={
+        "guided_regex": r"\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}"
+    }
+)
+
+# --- Choice constraint ---
+response = client.completions.create(
+    model="meta-llama/Llama-3-70B-Instruct",
+    prompt="Sentiment: ",
+    extra_body={"guided_choice": ["positive", "negative", "neutral"]}
+)
+\end{lstlisting}
+
+\paragraph{后端架构.}
+\label{backend-architecture.}
+
+vLLM 将 mask 计算委托给后端引擎：
+
+\begin{itemize}
+  \item \textbf{XGrammar}（自 v0.7 起默认）：下推自动机引擎，支持 JSON schemas、regexes 和任意 EBNF grammars。由于有高效 C++ core，它在复杂 schema 上最快。
+  \item \textbf{Outlines}~\cite{willard2023outlines}: 基于 FSM；支持 JSON 和 regex。当 XGrammar 不可用时作为 fallback。
+\end{itemize}
+
+mask 会在模型前向传播产生 logits \emph{之后}、sampling \emph{之前}应用。实践中每步只增加 $<$1 ms，因为 FSM/PDA 状态转移和预计算索引查询都是 $O(1)$。
+
+\paragraph{性能影响.}
+\label{performance-impact.}
+
+由于约束只会 mask logits（不会重新计算 attention 或 FFN），吞吐损失可以忽略（benchmark 中 $<$2\%）。主要成本是把 schema 编译为 FSM/PDA 索引，具体耗时取决于 schema 复杂度，约 0.5--5 s。vLLM 会跨请求缓存已编译 schema，所以每个唯一 schema 只需支付一次这个成本。
+
+\begin{warningbox}[结构化输出 $\neq$ 正确输出]
+Constrained decoding 只保证输出在\emph{语法上}有效（可被解析为 JSON，并匹配 schema 类型）。它并不保证\emph{语义}正确：模型仍可能幻觉出可以正确解析但事实错误的值。下游始终需要验证业务逻辑。
+\end{warningbox}
+
+\begin{table}[ht!]
+\centering
+\caption{vLLM 与替代方案的性能对比（70B 模型，A100 $\times$ 4，TP=4）。}
+\begin{tabularx}{\textwidth}{@{}lXXX@{}}
+\toprule
+\textbf{指标} & \textbf{vLLM} & \textbf{HF Generate} & \textbf{原因} \\
+\midrule
+吞吐量（tok/s） & 2,500--4,000 & 300--600 & 连续批处理 + PagedAttention \\
+内存利用率 & 90--95\% & 50--60\% & 零碎片，动态 block 分配 \\
+最大并发序列数 & 200--500 & 16--32 & Paged KV 消除了每序列预留 \\
+Time-to-first-token & 100--300ms & 500--2000ms & 对重复系统提示词使用前缀缓存 \\
+\bottomrule
+\end{tabularx}
+\end{table}

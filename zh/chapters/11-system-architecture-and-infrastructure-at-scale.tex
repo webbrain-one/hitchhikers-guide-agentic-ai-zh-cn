@@ -1,0 +1,1240 @@
+\chapter{规模化系统架构与基础设施}
+\label{system-architecture-infrastructure-at-scale}
+
+使用基于人类反馈的强化学习来训练 LLM，既是系统工程挑战，也是算法挑战。不同于标准监督微调（只涉及单个模型、一次前向-反向传播，以及已经充分理解的扩展方式），RLHF 要求同时加载\emph{多个模型}（策略、参考模型、奖励模型、价值头），通过复杂的 rollout-评分-训练循环进行协调，并分布到数十到数百块 GPU 上。本章介绍使大规模 RLHF 训练成为可能的系统层细节：内存预算、并行策略（数据并行、张量并行、流水线并行、序列并行及其组合）、生成瓶颈、解耦架构、权重同步、故障容错，以及生产监控。
+
+\section{四模型内存挑战}
+\label{the-4-model-memory-challenge}
+
+\begin{figure}[ht!]
+\centering
+\includegraphics[width=0.85\textwidth]{figures/fig_031_fig31.png}
+\caption{70B PPO 内存预算：RLHF 所需的四个模型及其内存占用。总计：1470--1560GB。最低需要 19--20 块 A100-80GB（朴素配置）。使用 ZeRO-3 时：可放入 8 个节点。}
+\end{figure}
+
+\begin{warningbox}[内存预算现实检查 -- 70B BF16]
+\begin{tabular}{@{}ll@{}}
+\toprule
+策略权重（BF16） & 140 GB \\
+\midrule
+FP32 主权重 & 280 GB \\
+Adam 优化器（m + v，FP32） & 560 GB \\
+梯度（BF16） & 140 GB \\
+参考模型 & 140 GB（或 INT8 下 70 GB） \\
+奖励模型 & 140 GB（或 INT8 下 70 GB） \\
+激活（batch 128，seq 2048） & 50--100 GB \\
+生成用 KV cache & 20--60 GB \\
+\textbf{合计} & \textbf{1470--1560 GB} \\
+\bottomrule
+\end{tabular}
+
+\smallskip
+$\div$ 80 GB/GPU = \textbf{至少 19--20 块 A100}（不含任何并行开销）。
+\end{warningbox}
+
+\section{并行策略详解}
+\label{sec:parallelism}
+
+训练大语言模型需要把计算分布到许多 GPU 上。并行化有几条本质上不同的\emph{轴线}，每一种都有不同的权衡。本节用数学形式、图示和实践建议详细介绍每种策略。
+
+\begin{figure}[ht!]
+\centering
+\includegraphics[width=0.85\textwidth]{figures/fig_032_fig32.png}
+\caption{四种并行策略概览。生产系统通常会同时组合其中的 2--3 种。}
+\end{figure}
+
+\subsection{数据并行（DP）与分布式数据并行（DDP）}
+\label{subsec:dp-ddp}
+
+数据并行是最简单、最常见的分布式训练形式~\cite{li2020pytorch}。每块 GPU 持有模型的\emph{完整副本}，处理不同的 mini-batch，并同步梯度。
+
+\paragraph{朴素 DP（PyTorch \texttt{DataParallel}）。}
+\label{vanilla-dp-pytorch-dataparallel.}
+
+这是一种单进程方法：一个“主”GPU 分发输入、收集输出并广播梯度。它受 Python GIL 和到主 GPU 的 PCIe 带宽限制。
+
+\paragraph{分布式数据并行（DDP，\texttt{DistributedDataParallel}）。}
+\label{distributed-data-parallelism-ddp-distributeddataparallel.}
+
+多进程：每块 GPU 运行自己的进程。反向计算继续进行的同时，梯度通过后台 ring-AllReduce~\cite{sergeev2018horovod} 同步。
+
+\begin{figure}[ht!]
+\centering
+\includegraphics[width=0.85\textwidth]{figures/fig_033_ddp.png}
+\caption{DDP：每块 GPU 持有完整模型副本，并处理不同 batch。梯度通过 ring AllReduce 求平均，并与反向计算重叠。}
+\label{fig:ddp}
+\end{figure}
+
+\textbf{DDP 的关键属性}：
+
+\begin{itemize}
+  \item \textbf{内存}：每块 GPU 存储完整模型 + 优化器 + 梯度。对 70B BF16 而言约为 $\sim$560~GB/GPU，在没有内存优化时不可行。
+  \item \textbf{通信}：每一步对梯度张量执行一次 AllReduce。大小 = 模型参数 $\times$ 2 字节（BF16）。Ring AllReduce 成本：每块 GPU 传输 $2 \cdot \frac{N-1}{N} \cdot M$ 字节。
+  \item \textbf{扩展性}：到 $\sim$64 块 GPU 基本接近线性。再往上，通信开始占主导。
+  \item \textbf{梯度分桶}：DDP 将参数分组成桶（默认 25~MB），一旦某个桶的梯度就绪就启动 AllReduce，从而把通信与反向计算重叠。
+\end{itemize}
+
+\begin{lstlisting}[style=pythonstyle]
+import torch.distributed as dist
+from torch.nn.parallel import DistributedDataParallel as DDP
+
+dist.init_process_group(backend="nccl")  # NCCL for GPU communication
+model = model.to(local_rank)
+model = DDP(model, device_ids=[local_rank],
+            gradient_as_bucket_view=True,    # Memory optimization
+            static_graph=True)               # Enable comm optimizations
+\end{lstlisting}
+
+\begin{warningbox}[DP 与 DDP：始终使用 DDP]
+PyTorch 旧版 \texttt{DataParallel}（DP）\textbf{绝不应}用于 LLM 训练：
+
+\begin{itemize}
+  \item 单进程，受 Python GIL 限制
+  \item 所有梯度都汇集到 GPU 0（瓶颈）
+  \item 即使在单节点上也比 DDP 慢 2--3$\times$
+  \item 无法扩展到一台机器之外
+\end{itemize}
+
+DDP 是\emph{最低限度}的并行策略。对 $>$7B 的 LLM，通常优先使用 FSDP/ZeRO。
+\end{warningbox}
+
+\subsection{张量并行（TP）}
+\label{subsec:tensor-parallel}
+
+张量并行（Megatron-LM 风格~\cite{shoeybi2019megatron}）把\emph{单个权重矩阵}拆分到多块 GPU 上。每块 GPU 计算一部分结果，再通过 AllReduce 合并。
+
+\paragraph{列并行线性层。}
+\label{column-parallel-linear-layer.}
+
+权重矩阵 $W \in \mathbb{R}^{d \times h}$ 按列拆分到 $T$ 块 GPU 上：
+\begin{equation}
+W = [W_0 \;|\; W_1 \;|\; \cdots \;|\; W_{T-1}], \quad W_i \in \mathbb{R}^{d \times h/T}
+\end{equation}
+每块 GPU $i$ 独立计算 $Y_i = XW_i$（无通信）。输出沿隐藏维度拆分。
+
+\paragraph{行并行线性层。}
+\label{row-parallel-linear-layer.}
+
+权重矩阵按行拆分：$W = [W_0; W_1; \ldots; W_{T-1}]$，其中 $W_i \in \mathbb{R}^{d/T \times h}$。输入 $X$ 也必须拆分。每块 GPU 计算一部分和，然后通过 \textbf{AllReduce} 得到最终输出。
+
+\begin{figure}[ht!]
+\centering
+\includegraphics[width=0.85\textwidth]{figures/fig_034_tp-column.png}
+\caption{列并行线性层（TP=2）。权重按列拆分；每块 GPU 独立计算 $XW_i$。MLP 会将它与一个行并行层配对，以避免冗余 AllReduce。}
+\end{figure}
+
+\paragraph{使用 TP 的 Transformer 块。}
+\label{transformer-block-with-tp.}
+
+在 Transformer 层中，Megatron-LM 按如下方式应用 TP：
+
+\begin{enumerate}
+  \item \textbf{MLP}：第一个线性层（$h \to 4h$）使用列并行，第二个线性层（$4h \to h$）使用行并行。行并行层之后执行一次 AllReduce。
+  \item \textbf{Attention}：$Q$、$K$、$V$ 投影使用列并行（把 heads 拆分到多块 GPU 上）。输出投影使用行并行。输出投影之后执行一次 AllReduce。
+  \item \textbf{总计}：每个 transformer 层执行 2 次 AllReduce（一次用于 attention，一次用于 MLP）。
+\end{enumerate}
+
+\begin{figure}[ht!]
+\centering
+\includegraphics[width=0.85\textwidth]{figures/fig_035_tp-transformer.png}
+\caption{一个 Transformer 块中的张量并行通信模式。每层需要两次 AllReduce 操作（红色标记），一次在 attention 之后，一次在 MLP 之后。}
+\label{fig:tp-transformer}
+\end{figure}
+
+\begin{intuitionbox}[为什么 TP 受限于节点内部]
+每个 transformer 层需要 2 次 AllReduce 操作（上图标为 $f$ 和 $g$）。对一个 80 层的 70B 模型来说，每次前向传播有 160 次 AllReduce（包含反向则为 320 次）。在 NVLink 速度（600~GB/s）下，每次 AllReduce 耗时 $<$0.5~ms。但在 InfiniBand（50~GB/s）上，同样操作耗时约 $\sim$4~ms，总开销变成 160 $\times$ 4 = 640~ms，甚至\emph{长于计算本身}。
+
+\textbf{规则}：TP 度数 $\leq$ 每节点 GPU 数（通常 TP $\leq$ 8）。跨节点扩展使用 DP/FSDP。
+\end{intuitionbox}
+
+\begin{keybox}[TP 度数选择]
+\begin{itemize}
+  \item \textbf{TP=1}：无张量并行。模型可放入一块 GPU（BF16 下通常 $\leq$ 13B）。
+  \item \textbf{TP=2}：最小拆分。适合 2 块 GPU 上的 13--34B 模型推理。开销低（$<$5\%）。
+  \item \textbf{TP=4}：34--70B 模型推理的标准配置。开销 8--12\%。
+  \item \textbf{TP=8}：完整节点。70B+ 训练需要。开销 12--18\%。
+  \item \textbf{TP$>$8}：跨节点 TP。很少使用，只在 200B+ 模型且仅靠 PP 不足时采用。开销 30--50\%。
+\end{itemize}
+
+\textbf{重要}：attention heads 数必须能被 TP 度数整除。对 LLaMA-70B（64 heads），有效 TP = 1、2、4、8、16、32、64。
+\end{keybox}
+
+\subsection{序列并行（SP）}
+\label{subsec:sequence-parallel}
+
+序列并行~\cite{korthikanti2023reducing} 解决了仅靠张量并行无法处理的一个内存瓶颈：LayerNorm 和 Dropout 层中的\textbf{激活内存}。
+
+\paragraph{问题。}
+\label{the-problem.}
+
+使用 TP 时，权重内存会拆分到多块 GPU 上。但 LayerNorm 和 Dropout 作用于\emph{完整}隐藏维度，并在每块 GPU 上复制。它们的激活（反向传播需要）消耗与 $b \times s \times d$ 成正比的内存，在每块 GPU 上相同，不会因 TP 而减少。
+
+\paragraph{解决方案。}
+\label{the-solution.}
+
+对不需要跨 GPU 通信的操作（LayerNorm、Dropout、残差连接），拆分\emph{序列维度}。每块 GPU 对这些操作处理序列的一个 $s/T$ 切片，只在需要时（attention、线性层）再收集完整序列。
+
+\begin{figure}[ht!]
+\centering
+\includegraphics[width=0.85\textwidth]{figures/fig_036_seq-parallel.png}
+\caption{序列并行通过沿序列维度拆分，降低 LayerNorm/Dropout 的激活内存。通信（AllGather/ReduceScatter）替代标准 TP 中使用的 AllReduce，传输总字节数相同，但节省了内存。}
+\label{fig:seq-parallel}
+\end{figure}
+
+\begin{intuitionbox}[SP 通信是“免费的”]
+标准 TP 在每个子层之后使用 AllReduce，它等价于 ReduceScatter + AllGather。SP 只是\emph{重排}了这些原语：
+
+\begin{itemize}
+  \item 不使用 SP 的 TP：AllReduce（= ReduceScatter + AllGather）$\rightarrow$ 所有 GPU 拥有相同数据 $\rightarrow$ 在完整张量上执行 LayerNorm（浪费）。
+  \item 使用 SP 的 TP：ReduceScatter $\rightarrow$ 每块 GPU 拥有 $1/T$ 的序列 $\rightarrow$ 在部分张量上执行 LayerNorm $\rightarrow$ 下一层 TP 之前 AllGather。
+\end{itemize}
+
+总通信量完全相同！SP 纯粹是一种内存优化，\textbf{没有额外通信成本}。使用 TP 时应始终启用它。
+\end{intuitionbox}
+
+\textbf{SP 带来的内存节省（70B 模型，TP=8，batch=4，seq=2048）}：
+\begin{equation}
+\text{Activation savings} = (T-1) \times b \times s \times d \times n_\text{layers} \times 2\text{ bytes} = 7 \times 4 \times 2048 \times 8192 \times 80 \times 2 \approx \textbf{59 GB/GPU}
+\end{equation}
+
+\subsection{流水线并行（PP）}
+\label{subsec:pipeline-parallel}
+
+流水线并行按层把模型\emph{纵向}拆分，把连续的层组分配给不同设备（stage）。激活沿 stage 向前流动；梯度沿 stage 向后流动。
+
+\paragraph{气泡问题。}
+\label{the-bubble-problem.}
+
+朴素流水线执行会产生“气泡”：某个 stage 等待前一个 stage 的输入或下一个 stage 的梯度时出现空闲。
+
+\begin{figure}[ht!]
+\centering
+\includegraphics[width=0.95\textwidth]{figures/fig_037_pipeline-bubble.png}
+\caption{流水线气泡对比。左：单个 micro-batch 的朴素流水线有 75\% 空闲时间。右：使用 $M=4$ 个 micro-batch 的 GPipe 显著减少气泡。当 $M \gg P$ 时，气泡比例趋近于零。}
+\label{fig:pipeline-bubble}
+\end{figure}
+
+\paragraph{气泡比例公式。}
+\label{bubble-fraction-formula.}
+
+对 $P$ 个流水线 stage 和每步 $M$ 个 micro-batch：
+\begin{equation}
+\text{Bubble fraction} = \frac{P - 1}{P + M - 1} \approx \frac{P-1}{M} \quad \text{(when } M \gg P\text{)}
+\end{equation}
+
+要把气泡开销控制在 $<$10\%，需要 $M \geq 10 \cdot (P-1)$。当 PP=4 时，至少需要 30 个 micro-batch。
+
+\paragraph{流水线调度。}
+\label{pipeline-schedules.}
+
+\begin{table}[ht!]
+\centering
+\caption{流水线调度策略}
+\small
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{2.7cm}>{\raggedright\arraybackslash}p{3.1cm}>{\raggedright\arraybackslash}p{2.5cm}>{\raggedright\arraybackslash}X@{}}
+\toprule
+\textbf{调度} & \textbf{气泡} & \textbf{内存} & \textbf{特征} \\
+\midrule
+GPipe & $\frac{P-1}{M+P-1}$ & $M \times$ 激活 & 简单；先全部前向，再全部反向~\cite{huang2019gpipe} \\
+1F1B & $\frac{P-1}{M+P-1}$ & $P \times$ 激活 & 交错；稳态内存有界~\cite{narayanan2019pipedream} \\
+Interleaved 1F1B & $\frac{P-1}{M \cdot V + P - 1}$ & $P \times$ 激活 & 虚拟 stage（$V$）；进一步减少气泡~\cite{narayanan2021efficient} \\
+Zero-Bubble (ZB-H1) & $\approx 0$ & $P \times$ 激活 & 将反向拆成 B 和 W 阶段~\cite{qi2023zerobubble} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\begin{intuitionbox}[1F1B：生产标准]
+\textbf{1F1B}（one-forward-one-backward）调度~\cite{narayanan2019pipedream} 用于大多数生产系统（Megatron-LM~\cite{narayanan2021efficient}、DeepSpeed~\cite{rajbhandari2020zero}）：
+
+\textbf{预热}：前向传播填满流水线（P-1 个 micro-batch）。
+
+\textbf{稳态}：每个时间槽交替执行一次前向和一次反向。这把峰值激活内存限制为 $P$ 个 micro-batch（而 GPipe 是 $M$ 个）。
+
+\textbf{冷却}：剩余反向传播排空流水线。
+
+\textbf{内存优势}：GPipe 必须同时保存\emph{所有} $M$ 个 micro-batch 的激活。1F1B 在稳态只保存 $P$ 组激活；当 $M = 32$ 而 $P = 4$ 时，这一点非常关键。
+\end{intuitionbox}
+
+\paragraph{PP 中的通信。}
+\label{communication-in-pp.}
+
+不同于 TP（AllReduce），PP 只需要在相邻 stage 之间对激活进行\textbf{点对点}通信：
+\begin{equation}
+\text{Data per transfer} = b_\text{micro} \times s \times d \times 2\text{ bytes (BF16)}
+\end{equation}
+对 micro-batch=4、seq=2048、$d$=8192 而言：$4 \times 2048 \times 8192 \times 2 = 128$~MB 每次传输。在 50~GB/s InfiniBand 上，每次传输耗时 2.6~ms，相对于每个 stage 的计算很小。
+
+\paragraph{负载均衡。}
+\label{load-balancing.}
+
+并非所有层的计算量都相同：
+
+\begin{itemize}
+  \item \textbf{Embedding 层}：很便宜（查表）。
+  \item \textbf{Transformer 块}：计算量均匀。
+  \item \textbf{最终 LM head}：中等（用于词表投影的大矩阵乘法）。
+\end{itemize}
+
+给中间 stage 分配更多 transformer 层，给首尾 stage 分配更少层，以平衡计算。
+
+\subsection{全分片数据并行（FSDP / ZeRO-3）}
+\label{fully-sharded-data-parallelism-fsdp-zero-3}
+
+FSDP~\cite{zhao2023pytorch}（PyTorch）和 ZeRO-3~\cite{rajbhandari2020zero}（DeepSpeed）解决了 DDP 固有的内存重复问题：不是让每块 GPU 持有参数、梯度和优化器状态的完整副本，而是让每块 GPU 只拥有 $1/N$ 切片，并在需要时即时重建完整张量。
+
+\begin{figure}[ht!]
+\centering
+\includegraphics[width=0.95\textwidth]{figures/fig_038_fsdp.png}
+\caption{FSDP 将所有模型状态分片到多块 GPU 上。每块 GPU 拥有参数、优化器状态和梯度的 $1/N$。完整参数在每层计算前通过 AllGather 按需重建。}
+\label{fig:fsdp}
+\end{figure}
+
+\textbf{FSDP 每层执行流程：}
+
+\begin{enumerate}
+  \item \textbf{前向}：AllGather 参数 $\rightarrow$ 计算 $\rightarrow$ 丢弃非本地拥有的分片。
+  \item \textbf{反向}：再次 AllGather 参数 $\rightarrow$ 计算梯度 $\rightarrow$ ReduceScatter 梯度（每块 GPU 获得自己的梯度分片）$\rightarrow$ 丢弃非本地拥有的参数分片。
+  \item \textbf{优化器步骤}：每块 GPU 只用自己的梯度分片和优化器状态更新自己拥有的分片。
+\end{enumerate}
+
+\begin{table}[ht!]
+\centering
+\caption{内存对比：DDP 与 FSDP/ZeRO 各阶段（70B 模型，8 块 GPU）。基线：BF16 参数（140 GB）+ BF16 梯度（140 GB）+ FP32 主权重+m+v（840 GB）= 每块 GPU 1120 GB。}
+\small
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{2.5cm}>{\raggedright\arraybackslash}p{3.0cm}>{\raggedright\arraybackslash}p{2.7cm}>{\raggedright\arraybackslash}X@{}}
+\toprule
+\textbf{策略} & \textbf{分片对象} & \textbf{每 GPU 内存} & \textbf{通信} \\
+\midrule
+DDP（无分片） & 无 & 1120 GB $\times$ & AllReduce（仅梯度） \\
+ZeRO-1 & 优化器状态 & 385 GB $\times$ & AllReduce（梯度） \\
+ZeRO-2 & 优化器 + 梯度 & 368 GB $\times$ & AllReduce（梯度） \\
+ZeRO-3 / FSDP & 全部 & \textbf{140 GB} \checkmark{} & AllGather + ReduceScatter（逐层） \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\begin{lstlisting}[style=pythonstyle]
+from functools import partial
+from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
+from torch.distributed.fsdp import ShardingStrategy, MixedPrecision, BackwardPrefetch
+from torch.distributed.fsdp.wrap import transformer_auto_wrap_policy
+from transformers.models.llama.modeling_llama import LlamaDecoderLayer
+
+# Wrap model with FSDP
+auto_wrap = partial(transformer_auto_wrap_policy,
+                    transformer_layer_cls={LlamaDecoderLayer})
+mp_policy = MixedPrecision(
+    param_dtype=torch.bfloat16,
+    reduce_dtype=torch.bfloat16,
+    buffer_dtype=torch.bfloat16,
+)
+
+model = FSDP(
+    model,
+    sharding_strategy=ShardingStrategy.FULL_SHARD,  # ZeRO-3
+    mixed_precision=mp_policy,
+    auto_wrap_policy=auto_wrap,  # Wrap each transformer layer
+    use_orig_params=True,        # Required for torch.compile compatibility
+    limit_all_gathers=True,      # Bound peak memory (1 AllGather in flight at a time)
+    forward_prefetch=True,       # Prefetch next layer's params during current layer
+    backward_prefetch=BackwardPrefetch.BACKWARD_PRE,  # Prefetch during backward
+)
+\end{lstlisting}
+
+\begin{warningbox}[FSDP 通信量]
+FSDP 每一步通信的数据量比 DDP \textbf{多 3$\times$}：
+
+\begin{itemize}
+  \item DDP：1 次梯度 AllReduce = 环上总计 $2M$ 字节（其中 $M$ 为模型大小，单位字节）。
+  \item FSDP：2 次 AllGather（前向 + 反向）+ 1 次 ReduceScatter = $3M$ 字节。
+\end{itemize}
+
+这是内存与通信之间的权衡。当以下条件满足时，FSDP 值得使用：(a) 模型在 DDP 下放不进 GPU 内存，或 (b) 通信能与计算充分重叠（现代框架可达到 70--90\% 重叠）。
+\end{warningbox}
+
+\subsection{3D 并行：组合策略}
+\label{subsec:3d-parallel}
+
+规模化生产系统（70B+）会同时组合 TP、PP 和 DP/FSDP：
+
+\begin{figure}[ht!]
+\centering
+\includegraphics[width=0.95\textwidth]{figures/fig_039_3d-parallel.png}
+\caption{16 块 GPU 的 3D 并行布局：TP=4（每个框内，使用 NVLink），PP=2（橙色箭头，stage），DP=2（红色箭头，梯度同步）。每个维度利用通信层次结构中的不同层级。}
+\label{fig:3d-parallel}
+\end{figure}
+
+\begin{keybox}[生产配方：64 块 A100-80GB（8 个节点）训练 70B]
+\textbf{节点内}（NVLink 600GB/s）：生成使用 TP=8，训练在节点内使用 FSDP。\\
+
+\textbf{节点间}（InfiniBand 400Gb/s）：跨节点使用 FSDP（8 路数据并行）。\\
+
+\textbf{结果}：每块 GPU 持有 $\sim$70GB。策略权重在前向/反向期间逐层 gather。\\
+
+\textbf{流水线并行}：只有当模型超过 100B+ 且使用 TP+ZeRO 仍放不下时才使用。它会增加复杂性（气泡开销 10--20\%）和调度难题。
+
+\textbf{决策流程图}：
+
+\begin{enumerate}
+  \item 模型能放在 1 块 GPU 上吗？$\rightarrow$ 使用 DDP。
+  \item 模型能用 FSDP 放在 1 个节点上吗？$\rightarrow$ 使用 FSDP（ZeRO-3）。
+  \item 模型能用 TP+FSDP 放在 1 个节点上吗？$\rightarrow$ 使用 TP（节点内）+ FSDP（节点间）。
+  \item 仍然放不下？$\rightarrow$ 跨节点增加 PP。这是最后手段。
+\end{enumerate}
+\end{keybox}
+
+\begin{table}[ht!]
+\centering
+\caption{并行策略对比摘要}
+{\scriptsize
+\setlength{\tabcolsep}{3pt}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{1.35cm}>{\raggedright\arraybackslash}p{2.0cm}>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}p{1.9cm}>{\raggedright\arraybackslash}p{1.55cm}>{\raggedright\arraybackslash}X@{}}
+\toprule
+\textbf{策略} & \textbf{拆分对象} & \textbf{通信} & \textbf{扩展上限} & \textbf{开销} & \textbf{何时使用} \\
+\midrule
+DP/DDP & Batch & AllReduce（梯度） & $\sim$64 块 GPU & 5--10\% & 模型可放入 1 块 GPU \\
+FSDP & 参数+优化器+梯度 & AllGather+RS & 数百块 GPU & 10--20\% & $>$13B 默认选择 \\
+TP & 权重矩阵 & AllReduce（2/layer） & 8 块 GPU（1 节点） & 12--18\% & 大模型推理+训练 \\
+SP & 激活（seq） & 复用 TP 通信 & 与 TP 相同 & $\approx$0\% 额外开销 & 使用 TP 时始终开启 \\
+PP & 层（stage） & 点对点 & $\sim$16 个 stage & 15--30\% & 仅用于 100B+ 模型 \\
+\bottomrule
+\end{tabularx}
+}
+\end{table}
+
+\section{生成瓶颈：定量分析}
+\label{the-generation-bottleneck-quantitative-analysis}
+
+\begin{intuitionbox}[Roofline 分析：为什么生成受内存限制]
+\textbf{A100 规格}：312 TFLOPS（BF16 tensor cores），2 TB/s HBM 带宽。
+
+\textbf{Roofline 交叉点}：$312\text{T} / 2\text{T} = 156$ FLOP/byte。低于 156 FLOP/byte 的操作是\emph{受内存限制}的。
+
+\textbf{自回归生成}：对每个 token，读取所有权重（70B 模型为 140GB），并执行 $2 \times 70\text{B} = 140\text{G}$ FLOPs/token（batch=1 时）。
+
+\textbf{算术强度}：$140\text{G FLOP} / 140\text{GB} = 1$ FLOP/byte。这比 roofline 低 $156\times$！
+
+\textbf{利用率}：只用到峰值 FLOPS 的 $1/156 = 0.6\%$。GPU 有 99.4\% 的时间都在空闲，等待内存读取。
+
+\textbf{Token 速率}：$2\text{TB/s} / 140\text{GB} = 14.3$ tokens/second（单流，batch=1）。
+
+\textbf{生成 512 tokens}：$512 / 14.3 = 35.8$ 秒/响应（batch=1，TP=1）。
+
+\textbf{批处理有帮助}：Batch=64 且 TP=4 $\rightarrow$ 权重读取一次，并行生成 64 个 token。算术强度：$64 \times 1 = 64$ FLOP/byte。更好，但仍低于 roofline！
+\end{intuitionbox}
+
+\begin{table}[ht!]
+\centering
+\caption{70B 模型生成吞吐（512 tokens，不同配置）}
+{\footnotesize
+\begin{tabular}{@{}lllll@{}}
+\toprule
+\textbf{配置} & \textbf{Batch} & \textbf{每 batch 时间} & \textbf{Tok/s/GPU} & \textbf{说明} \\
+\midrule
+TP=1, batch=1 & 1 & 36s & 14 & 基线，最差情况 \\
+TP=4, batch=1 & 1 & 9s & 57 & 生成中的线性 TP 扩展 \\
+TP=4, batch=32 & 32 & 15s & 1092 & 接近最优批处理 \\
+TP=4, batch=128, vLLM & 128 & 45s & 1456 & 连续批处理 \\
+TP=4, batch=128, INT8 & 128 & 25s & 2621 & 2$\times$ 带宽节省 \\
+\bottomrule
+\end{tabular}
+}
+\end{table}
+
+\textbf{优化栈}（累积加速）：
+
+\begin{enumerate}
+  \item \textbf{vLLM + PagedAttention}~\cite{kwon2023efficient}（2--4$\times$）：消除 KV cache 碎片，支持更大 batch。
+  \item \textbf{连续批处理}~\cite{yu2022orca}（1.5--2$\times$）：不等待最长序列；其他序列完成时启动新序列。
+  \item \textbf{Speculative decoding}~\cite{leviathan2023fast}（2--3$\times$）：小 draft 模型提出 5 个 token，大模型用一次前向传播验证。平均接受 3--4 个。
+  \item \textbf{生成使用 INT8/FP8 权重}（2$\times$）：带宽需求减半。质量损失很小，因为这里是在采样（不是为训练计算精确 logits）。
+  \item \textbf{CUDA graphs}（1.1--1.3$\times$）：消除固定形状操作的 kernel launch 开销。
+  \item \textbf{前缀缓存}（共享前缀提示下 1.5$\times$）：不重复计算 system prompt 的 KV cache。
+\end{enumerate}
+
+\begin{lstlisting}[style=pythonstyle]
+# Production vLLM generation setup
+from vllm import LLM, SamplingParams
+
+engine = LLM(
+    model="./policy_checkpoint",
+    tensor_parallel_size=4,           # TP=4 per instance
+    gpu_memory_utilization=0.92,      # Leave headroom for KV cache
+    max_num_batched_tokens=16384,     # Max tokens in flight
+    max_num_seqs=256,                 # Max concurrent sequences
+    dtype="bfloat16",
+    enable_prefix_caching=True,       # Cache system prompt KV
+    speculative_model="./draft_1B",   # Speculative decoding
+    num_speculative_tokens=5,
+    block_size=16,                    # PagedAttention block size
+    swap_space=4,                     # GB swap space for preemption
+)
+
+# Generate responses for RLHF batch
+sampling_params = SamplingParams(
+    temperature=0.7, top_p=0.9, max_tokens=512,
+    logprobs=1,  # Need log-probs for PPO ratio calculation
+)
+outputs = engine.generate(prompts, sampling_params)
+# Extract: responses, log_probs for each token (needed for PPO/GRPO)
+\end{lstlisting}
+
+\section{解耦架构：生产设计}
+\label{decoupled-architecture-production-design}
+
+DeepSpeed-Chat~\cite{yao2023deepspeedchat} 和 OpenRLHF~\cite{hu2024openrlhf} 等生产 RLHF 系统使用\textbf{解耦架构}，把生成、评分和训练拆分为可独立扩展的集群。
+
+\begin{figure}[ht!]
+\centering
+\includegraphics[width=0.85\textwidth]{figures/fig_040_fig40.png}
+\caption{解耦 RLHF 架构。每个集群都针对自身负载优化。带评分的 rollout 在被训练消费之前累积到经验缓冲区。}
+\end{figure}
+
+\begin{keybox}[为什么要解耦？]
+\textbf{生成}受内存带宽限制（需要快速 HBM，会浪费计算）。\\
+
+\textbf{训练}受计算限制（需要 tensor cores，反向传播期间会浪费带宽）。\\
+
+\textbf{同一套硬件无法同时优化两者}：如果把它们全放在一起，要么在生成期间浪费计算，要么在训练期间浪费带宽。解耦使每个集群都能使用最优硬件/配置。
+
+\textbf{实践收益}：
+
+\begin{itemize}
+  \item 独立扩展生成和训练
+  \item 生成集群无状态 $\rightarrow$ 容错非常简单
+  \item 可将 gen(step $N+1$) 与 training(step $N$) 重叠 $\rightarrow$ 30--40\% 加速
+  \item 不同量化：生成用 INT8（带宽），训练用 BF16（精度）
+\end{itemize}
+\end{keybox}
+
+\section{权重同步策略}
+\label{weight-synchronization-strategies}
+
+{\small
+\begin{tabular}{@{}llll@{}}
+\toprule
+\textbf{策略} & \textbf{陈旧度} & \textbf{带宽} & \textbf{质量影响} \\
+\midrule
+同步（每步） & 0 步 & 140 GB/step & 完美但太慢 \\
+周期性（每 50 步） & 平均 25 & 摊销后 2.8 GB/step & $<$2\% 质量损失 \\
+Delta 压缩（INT8） & 平均 25 & 0.4 GB/step & $<$3\% 质量损失 \\
+异步流式传输 & 5--10 步 & 14 GB/step（后台） & $<$1\% 质量损失 \\
+\bottomrule
+\end{tabular}
+}
+
+\begin{intuitionbox}[为什么 PPO/GRPO 可以接受陈旧数据]
+PPO 的裁剪目标本来就是为离策略数据\emph{设计}的！裁剪区间 $[1-\epsilon, 1+\epsilon]$ 限制了陈旧数据的影响。当陈旧度为 10--50 步时：
+
+\begin{itemize}
+  \item 策略每步变化 $\sim$0.1--1\%（使用合适 LR 时）
+  \item 50 步内：$\sim$5\% 策略漂移
+  \item PPO clip 按设计可处理最高 20\% 漂移
+  \item 经验上：50 步陈旧度的质量损失 $<$2\%
+\end{itemize}
+
+\textbf{带宽计算}：70B BF16 = 140GB。InfiniBand 400Gb/s = 50GB/s $\rightarrow$ 完整同步需 2.8s。使用 delta 压缩：$<$0.5s。异步 = 免费（后台运行）。
+\end{intuitionbox}
+
+\section{内存优化技术}
+\label{memory-optimization-techniques}
+
+\begin{center}
+\small
+\begin{tabularx}{0.96\textwidth}{@{}>{\raggedright\arraybackslash}p{2.9cm}>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}X@{}}
+\toprule
+\textbf{ZeRO 阶段} & \textbf{分片对象} & \textbf{每 GPU 内存（70B，8 块 GPU）} \\
+\midrule
+无（数据并行） & 无（完整副本） & 每块 GPU 560GB（不可行） \\
+ZeRO-1 & 仅优化器状态 & 175GB \\
+ZeRO-2 & 优化器状态 + 梯度 & 105GB \\
+ZeRO-3（FSDP） & 优化器 + 梯度 + 参数 & \textbf{70GB（可放入 A100-80GB！）} \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\textbf{其他技术}：
+
+\begin{itemize}
+  \item \textbf{梯度检查点}~\cite{chen2016training}：不存储所有激活；反向传播期间重新计算。节省 $\sim$60\% 激活内存，代价是 $\sim$33\% 额外计算。可选择性使用：只对 attention 层（占内存大）做 checkpoint，保留 FFN 激活（重新计算成本高）。
+  \item \textbf{混合精度}~\cite{micikevicius2018mixed}：前向使用 BF16（每参数 2 字节），优化器状态使用 FP32（m、v 各 4 字节）。主权重使用 FP32 进行累积。
+  \item \textbf{CPU offloading}（ZeRO-Infinity~\cite{rajbhandari2021zeroinfinity}）：把优化器状态移到 CPU RAM。节省 50\% 内存，但慢 2--3$\times$（PCIe 64GB/s 瓶颈）。
+  \item \textbf{Activation offloading}：前向期间把激活移到 CPU，反向时再取回。只在内存确实非常紧张时使用。
+  \item \textbf{Flash Attention}~\cite{dao2022flashattention, dao2023flashattention2}：attention 的内存从 O($n^2$) 降为 O($n$)。对长序列而言速度快 2--4$\times$，并大幅节省内存。
+\end{itemize}
+
+\subsection{Flash Attention 对 RLHF 的影响}
+\label{flash-attentions-impact-on-rlhf}
+
+\begin{intuitionbox}[为什么 Flash Attention 对 RLHF 很重要]
+RLHF 涉及先生成长序列（rollout），再在这些序列上训练。没有 Flash Attention 时：
+
+\begin{itemize}
+  \item 一个 4K-token 序列在 32 个 heads 下，仅 attention 矩阵就需要 $\sim$4 GB
+  \item 这会严重限制 PPO/GRPO 训练期间的 batch size
+  \item 对 attention 激活做梯度检查点代价很高
+\end{itemize}
+
+使用 Flash Attention 后：
+
+\begin{itemize}
+  \item Attention 内存为 $O(n)$，主要由 $Q, K, V, O$ 张量占用
+  \item 在相同 GPU 内存下，更长的 rollout（8K--32K tokens）变得可行
+  \item 反向传播从 $Q, K, V$ 重新计算 attention tiles（不存储 $n^2$ 矩阵）
+  \item 这是长上下文 RLHF（例如推理模型）的关键基础
+\end{itemize}
+\end{intuitionbox}
+
+\begin{warningbox}[Flash Attention 与梯度检查点]
+Flash Attention 的反向传播会从已存储的 $Q, K, V$ 即时重新计算 attention tiles。这意味着 Flash Attention \emph{已经实现了}一种针对 $O(n^2)$ attention 矩阵的激活重计算。你不需要额外对 attention 层做 checkpoint；否则会不必要地重新计算 $Q, K, V$。
+\end{warningbox}
+
+\begin{lstlisting}[style=pythonstyle]
+# DeepSpeed ZeRO-3 configuration for 70B RLHF training
+ds_config = {
+    "bf16": {"enabled": True},
+    "zero_optimization": {
+        "stage": 3,
+        "overlap_comm": True,                    # Overlap communication with compute
+        "contiguous_gradients": True,            # Better memory layout
+        "reduce_scatter": True,                  # More efficient than allreduce
+        "reduce_bucket_size": 5e7,               # 50M params per bucket
+        "prefetch_bucket_size": 5e7,             # Prefetch next bucket
+        "param_persistence_threshold": 1e5,      # Keep small params on all GPUs
+        "offload_optimizer": {"device": "cpu", "pin_memory": True},  # CPU offload
+        "sub_group_size": 1e9,                   # Reduce fragmentation
+    },
+    "gradient_accumulation_steps": 4,
+    "gradient_clipping": 1.0,
+    "train_micro_batch_size_per_gpu": 2,
+    "wall_clock_breakdown": True,
+}
+\end{lstlisting}
+
+\section{规模化故障容错}
+\label{fault-tolerance-at-scale}
+
+\begin{warningbox}[硬件故障现实]
+\textbf{单块 GPU MTBF}：$\sim$10,000 小时。\\
+\textbf{512-GPU 集群 MTBF}：$10000/512 \approx 20$ 小时。但加上软件/网络后，现实中约为 \textbf{4--8 小时}。\\
+\textbf{多日训练运行}：会遇到 5--15 次故障。没有故障容错时，一次故障就会终止全部训练。
+\end{warningbox}
+
+\textbf{生产故障容错栈}：
+
+\begin{enumerate}
+  \item \textbf{检测}：NCCL timeout（60s）、GPU heartbeat（10s）、NVML health monitoring、ECC error counting。
+  \item \textbf{Checkpointing}：每 50--100 步异步保存。非阻塞（后台线程）。保存：模型权重、优化器状态（Adam m/v）、scheduler state、RNG states、KL 系数、回放缓冲区。保留最近 3 个 checkpoint。耗时：70B 约 $\sim$30s（并行写入 NVMe）。
+  \item \textbf{恢复}：(a) 生成集群 = 无状态，直接重启并加载最新权重。(b) 训练集群：加载 checkpoint，排除失败节点后重建 NCCL process group，重新分发 FSDP shards，并从最新 checkpoint 恢复。
+  \item \textbf{弹性训练}：Torch Elastic / Kubernetes auto-scaling。几分钟内替换失败节点。训练临时用 $N-1$ 块 GPU 继续运行。
+  \item \textbf{预防}：GPU 健康预筛选（启动前运行 GEMM stress test）。热备节点待命。冗余网络路径（dual-rail InfiniBand）。
+\end{enumerate}
+
+\section{端到端延迟拆解}
+\label{end-to-end-latency-breakdown}
+
+\begin{figure}[ht!]
+\centering
+\includegraphics[width=0.85\textwidth]{figures/fig_041_fig41.png}
+\caption{无重叠（单体式）。解耦后：生成与训练重叠，有效加速 1.4$\times$。}
+\end{figure}
+
+\begin{center}
+\small
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{2.9cm}>{\raggedright\arraybackslash}p{2.4cm}>{\raggedright\arraybackslash}p{2.6cm}>{\raggedright\arraybackslash}X@{}}
+\toprule
+\textbf{阶段} & \textbf{时间（70B）} & \textbf{受限于} & \textbf{优化} \\
+\midrule
+生成（128$\times$512 tok） & 30--45s & 内存带宽 & vLLM、spec decoding、INT8 \\
+奖励评分 & 5--8s & 计算（batch forward） & INT8 RM、batch=128 \\
+参考 log-probs & 4--6s & 计算（batch forward） & INT8 ref，或 LoRA（免费） \\
+PPO 更新（4 epochs） & 8--12s & 计算（backprop） & FSDP、Flash Attention \\
+权重同步 & 0--3s & 网络（async） & Delta 压缩、async \\
+\textbf{合计（单体式）} & \textbf{50--75s} &  &  \\
+\textbf{合计（解耦、重叠）} & \textbf{35--50s} &  & 生成与上一次训练重叠 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\section{监控与可观测性}
+\label{monitoring-and-observability}
+
+\begin{keybox}[RLHF 训练期间要跟踪的关键指标]
+\textbf{质量指标}（每 10 步记录）：
+
+\begin{itemize}
+  \item 平均奖励（应上升后进入平台期）
+  \item 相对参考模型的 KL 散度（应保持在 3--10）
+  \item 响应长度分布（警惕长度黑客）
+  \item 熵（应缓慢下降，而不是坍缩）
+\end{itemize}
+
+\textbf{系统指标}（每步记录）：
+
+\begin{itemize}
+  \item GPU 利用率（目标：训练期间 $>$80\%，生成期间 $>$60\%）
+  \item 每块 GPU 的内存水位线（在 OOM 发生前捕捉）
+  \item 生成吞吐（tokens/sec，应保持稳定）
+  \item 梯度范数（尖峰 = 不稳定即将到来）
+  \item NCCL 通信时间（检测网络退化）
+\end{itemize}
+\end{keybox}
+
+\section{网络拓扑与通信模式}
+\label{sec:network-topology}
+
+要实现高效的分布式训练，就需要理解连接各 GPU 的分层通信结构。现代集群采用两层架构：节点内超高速链路，以及更慢但可扩展的节点间网络。
+
+\subsection{节点内：NVLink 与 NVSwitch}
+\label{intra-node-nvlink-and-nvswitch}
+
+\begin{table}[ht!]
+\centering
+\caption{NVLink 各代及其对 LLM 训练的影响}
+\begin{tabular}{@{}lp{3cm}p{3.2cm}p{3.2cm}p{3.5cm}@{}}
+\toprule
+\textbf{代际} & \textbf{每链路 BW} & \textbf{每 GPU 链路数} & \textbf{总 BW} & \textbf{平台} \\
+\midrule
+NVLink 3.0 & 50 GB/s & 12 & 600 GB/s & A100 (DGX A100) \\
+NVLink 4.0 & 50 GB/s & 18 & 900 GB/s & H100 (DGX H100) \\
+NVLink 5.0 & 100 GB/s & 18 & 1800 GB/s & B200 (DGX B200) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+在单个节点内（通常 8 块 GPU），\textbf{NVSwitch} 在所有 GPU 对之间提供全二分带宽。这意味着任意 GPU 都能以完整 NVLink 速度同时与任何其他 GPU 通信，这对张量并行很关键，因为每一层都需要在全部 8 块 GPU 上执行 AllReduce。
+
+\begin{keybox}[NVSwitch 与 PCIe 拓扑]
+\textbf{使用 NVSwitch}（DGX/HGX）：8 块 GPU 以 600--1800~GB/s 全互连。TP 的 AllReduce 每层耗时 $\sim$0.2ms。
+
+\textbf{没有 NVSwitch}（仅 PCIe 服务器）：GPU 通过 CPU PCIe root complex 通信，速度为 32--64~GB/s。跨 8 块 GPU 的 TP 会慢 10--30$\times$。\textbf{不要在仅 PCIe 系统上使用 TP$>$2。}
+\end{keybox}
+
+\subsection{节点间：InfiniBand 与 RoCE}
+\label{inter-node-infiniband-and-roce}
+
+对跨节点的 FSDP/ZeRO-3 AllGather 和 ReduceScatter 操作来说，节点间网络占主导。
+
+\begin{table}[ht!]
+\centering
+\caption{LLM 训练集群的节点间网络选项}
+{\small
+\begin{tabular}{@{}llll@{}}
+\toprule
+\textbf{技术} & \textbf{带宽} & \textbf{延迟} & \textbf{说明} \\
+\midrule
+InfiniBand NDR & 400 Gb/s (50 GB/s) & 1--2 $\mu$s & 黄金标准，RDMA，无损 \\
+InfiniBand NDR（dual-rail） & 800 Gb/s (100 GB/s) & 1--2 $\mu$s & 用于 H100 集群 \\
+RoCE v2 & 100--400 Gb/s & 2--5 $\mu$s & 更便宜，需要 PFC/ECN 调优 \\
+Ethernet (TCP) & 100--400 Gb/s & 10--50 $\mu$s & 不适合 $>$16 GPU 训练 \\
+\bottomrule
+\end{tabular}
+}
+\end{table}
+
+\subsection{通信原语及其成本}
+\label{communication-primitives-and-their-costs}
+
+理解每种 collective 何时使用，有助于诊断瓶颈：
+
+\begin{table}[ht!]
+\centering
+\caption{分布式 LLM 训练中的 NCCL collective 操作}
+\begin{tabular}{@{}lp{3.5cm}p{3.5cm}p{6cm}@{}}
+\toprule
+\textbf{Collective} & \textbf{移动数据量} & \textbf{使用者} & \textbf{何时使用} \\
+\midrule
+AllReduce & $2 \cdot \frac{N-1}{N} \cdot M$ & TP, DP & 跨 GPU 求和梯度或激活 \\
+AllGather & $\frac{N-1}{N} \cdot M$ & FSDP forward & matmul 前重建完整参数张量 \\
+ReduceScatter & $\frac{N-1}{N} \cdot M$ & FSDP backward & backprop 后分发梯度分片 \\
+Broadcast & $M$ & PP & 将激活发送到下一个 pipeline stage \\
+Send/Recv & $M$ & PP & 相邻 stage 之间点对点通信 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+其中 $M$ 是消息大小（字节），$N$ 是参与方数量。
+
+\newpage
+\begin{intuitionbox}[通信-计算重叠]
+现代框架（FSDP、DeepSpeed）会积极把通信与计算重叠：
+
+\textbf{前向传播}：当第 $i$ 层计算时，AllGather 预取第 $i+1$ 层的参数。第 $i$ 层完成后，其参数立即丢弃（``free-after-forward''）。
+
+\textbf{反向传播}：当第 $i$ 层计算梯度时，ReduceScatter 发送第 $i+1$ 层的梯度。调优得当时，这种重叠可隐藏 70--90\% 的通信延迟。
+
+\textbf{调优旋钮}：\texttt{prefetch\_factor}（提前预取多少层）、\texttt{reduce\_bucket\_size}（梯度归约粒度）、\texttt{backward\_prefetch}（``pre'' 与 ``post'' 反向预取策略）。
+\end{intuitionbox}
+
+\subsection{网络拓扑设计}
+\label{network-topology-design}
+
+生产集群使用 \textbf{fat-tree} 或 \textbf{rail-optimized} 拓扑：
+
+\begin{itemize}
+  \item \textbf{Fat-tree}：每一层都有完整二分带宽。任意节点都能以全速与任何其他节点通信。昂贵（需要许多交换机），但灵活性最高。
+  \item \textbf{Rail-optimized}：每个节点上的 GPU $i$ 连接到同一个 leaf switch（``rail $i$''）。同一 rail 内的 AllReduce 便宜；跨 rail 流量昂贵。Meta 的 RSC 和 Google 的 TPU pods 使用这种方式。
+  \item \textbf{3D torus / Dragonfly}：用于 HPC 集群（Frontier、Aurora）。拓扑感知的任务放置非常关键。
+\end{itemize}
+
+\begin{warningbox}[任务放置很重要]
+在 512-GPU 集群上，随机分配节点可能因网络拥塞导致 2--3$\times$ 降速。\textbf{始终请求连续节点块。}生产调度器（Slurm、Kubernetes）应强制局部性：训练作业中的所有节点都应位于同一个 leaf switch，或彼此在一跳之内。
+\end{warningbox}
+
+\section{训练吞吐与模型 FLOPs 利用率}
+\label{sec:mfu}
+
+\subsection{衡量训练效率：MFU}
+\label{measuring-training-efficiency-mfu}
+
+\textbf{模型 FLOPs 利用率（Model FLOPs Utilization，MFU）}~\cite{chowdhery2022palm} 是衡量训练效率的标准指标：
+
+\begin{equation}
+\text{MFU} = \frac{\text{Observed throughput (tokens/sec)} \times \text{FLOPs per token}}{\text{Peak hardware FLOPS}}
+\end{equation}
+
+对一个参数量为 $P$、序列长度为 $s$、batch size 为 $b$ 的 transformer：
+\begin{equation}
+\text{FLOPs per token} \approx 6P + 12 \cdot n_\text{layers} \cdot d_\text{model} \cdot s
+\end{equation}
+
+因子 6 来自：2（multiply-add）$\times$ 3（前向 + 反向，其中反向 $\approx 2\times$ 前向）。第二项计入 attention 的 $O(s^2)$ 成本。
+
+\begin{table}[ht!]
+\centering
+\caption{不同规模和硬件上的 MFU 基准}
+\small
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{2.2cm}>{\raggedright\arraybackslash}p{2.5cm}>{\centering\arraybackslash}p{1.5cm}>{\raggedright\arraybackslash}p{2.7cm}>{\raggedright\arraybackslash}X@{}}
+\toprule
+\textbf{模型} & \textbf{硬件} & \textbf{MFU} & \shortstack{\textbf{Tokens/sec}\\\textbf{/GPU}} & \textbf{配置} \\
+\midrule
+LLaMA-7B & 8$\times$A100 & 57\% & 3,200 & FSDP, FlashAttn, BF16 \\
+LLaMA-13B & 16$\times$A100 & 52\% & 1,750 & FSDP, FlashAttn, BF16 \\
+LLaMA-70B & 64$\times$A100 & 45\% & 380 & FSDP+TP=8, FlashAttn \\
+GPT-4（估计） & 10,000+ H100 & 40--50\% & --- & 3D 并行 \\
+PaLM-540B & 6144 TPUv4 & 46\% & --- & DP+TP+PP \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\begin{intuitionbox}[为什么 MFU 会随规模下降]
+更大的模型需要更多并行性，这会引入：
+
+\begin{enumerate}
+  \item \textbf{通信开销}：FSDP 的 AllGather/ReduceScatter（64 块 GPU 时 $\sim$10--15\%）
+  \item \textbf{流水线气泡}：PP 在 micro-batch 首尾引入空闲时间（PP=4 时 $\sim$15--25\%）
+  \item \textbf{辅助模型内存}：参考模型/RM 占用本可用于更大 batch 的 GPU 内存
+  \item \textbf{负载不均衡}：并非所有层计算量相同（embedding 与 transformer blocks）
+\end{enumerate}
+
+\textbf{经验法则}：训练目标 MFU $>$ 40\%。如果低于 30\%，应通过 profiling 诊断。
+\end{intuitionbox}
+
+\subsection{计算最优 batch size}
+\label{compute-optimal-batch-sizing}
+
+有效 batch size 与硬件利用率之间存在并不直观的相互作用：
+
+\begin{equation}
+\text{Effective batch size} = \text{micro\_batch} \times \text{grad\_accum} \times \text{DP degree}
+\end{equation}
+
+\begin{itemize}
+  \item \textbf{太小}：GPU 利用不足（低算术强度），通信占主导。
+  \item \textbf{太大}：每个 token 的学习收益递减（超过临界 batch size），浪费计算。
+  \item \textbf{甜点区间}：\emph{临界 batch size} $B_\text{crit}$，即梯度噪声与梯度信号相当的位置。对 LLM，$B_\text{crit} \sim 1$--$4$M tokens~\cite{mccandlish2018empirical}。
+\end{itemize}
+
+具体到 RLHF，batch 包含的是\emph{rollout}（而不仅仅是 token）：
+\begin{equation}
+\text{RLHF batch} = N_\text{prompts} \times K_\text{generations} \times L_\text{avg response length}
+\end{equation}
+
+典型生产取值：$N=128$ prompts，$K=1$--$4$ generations，$L=256$--$512$ tokens $\rightarrow$ 每步 32K--256K tokens。
+
+\subsection{Profiling 与瓶颈诊断}
+\label{profiling-and-bottleneck-diagnosis}
+
+关键 profiling 工具及其揭示的信息：
+
+\begin{center}
+\small
+\begin{tabularx}{0.96\textwidth}{@{}>{\raggedright\arraybackslash}p{3.4cm}>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}X@{}}
+\toprule
+\textbf{工具} & \textbf{捕获内容} & \textbf{最适合} \\
+\midrule
+\texttt{torch.profiler} & Kernel 时间、内存 & 发现慢 op、内存泄漏 \\
+NVIDIA Nsight Systems & 完整 GPU 时间线 & 可视化重叠、kernel 间空隙 \\
+\texttt{nccl\_debug=INFO} & Collective 大小/耗时 & 诊断通信瓶颈 \\
+\texttt{torch.cuda.}\allowbreak\texttt{memory\_stats} & 分配模式 & 发现碎片、峰值用量 \\
+DeepSpeed Flops Profiler & 逐层 FLOPs & 识别负载不均衡 \\
+\texttt{py-spy} / \texttt{scalene} & CPU profiling & 数据加载、分词瓶颈 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\begin{examplebox}[诊断低 MFU：检查清单]
+\begin{enumerate}
+  \item \textbf{GPU 利用率 $<$ 80\%？} $\rightarrow$ 数据加载瓶颈（检查 CPU、I/O）。
+  \item \textbf{Kernel 之间有大间隙？} $\rightarrow$ Python 开销、同步点。使用 CUDA graphs。
+  \item \textbf{通信 $>$ step 时间的 20\%？} $\rightarrow$ 降低 TP 度数、增加 batch size、检查网络健康。
+  \item \textbf{内存 99\%？} $\rightarrow$ 无法增加 batch。尝试梯度检查点、offloading。
+  \item \textbf{生成期间 OOM？} $\rightarrow$ KV cache 太大。降低生成的 max\_seq\_len 或 batch size。
+\end{enumerate}
+\end{examplebox}
+
+\section{成本分析与云部署}
+\label{cost-analysis-and-cloud-deployment}
+
+理解 RLHF 训练的经济性对规划至关重要。
+
+\subsection{硬件成本对比}
+\label{hardware-cost-comparison}
+
+\begin{table}[ht!]
+\centering
+\caption{RLHF 训练的大致云 GPU 成本（2024--2025 定价）}
+\small
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{2.6cm}>{\raggedright\arraybackslash}p{2.5cm}>{\raggedright\arraybackslash}p{2.2cm}>{\raggedright\arraybackslash}p{2.6cm}>{\raggedright\arraybackslash}X@{}}
+\toprule
+\textbf{GPU} & \textbf{On-Demand/hr} & \textbf{Spot/hr} & \textbf{内存} & \textbf{用例} \\
+\midrule
+A100 80GB & \$2.50--3.50 & \$1.00--1.50 & 80 GB HBM2e & 预算训练、生成集群 \\
+H100 80GB & \$4.00--6.00 & \$2.00--3.00 & 80 GB HBM3 & 生产训练 \\
+H200 141GB & \$6.00--8.00 & --- & 141 GB HBM3e & 长上下文、较少 GPU 配置 \\
+MI300X 192GB & \$3.50--5.00 & \$1.50--2.50 & 192 GB HBM3 & 高性价比替代方案 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{RLHF 训练成本估算}
+\label{rlhf-training-cost-estimation}
+
+\begin{equation}
+\text{Cost} = \frac{N_\text{steps} \times T_\text{step}}{3600} \times N_\text{GPUs} \times C_\text{GPU/hr}
+\end{equation}
+
+\begin{examplebox}[成本示例：70B 模型 RLHF（10K 步）]
+\begin{tabular}{@{}lp{11cm}@{}}
+\toprule
+步数 & 10,000 \\
+\midrule
+每步时间（解耦） & 45 秒 \\
+总训练时间 & $10000 \times 45 / 3600 = 125$ 小时 \\
+GPU（生成 + 训练） & 64 A100-80GB \\
+每 GPU-hour 成本（spot） & \$1.20 \\
+\textbf{总成本} & $125 \times 64 \times \$1.20 =$ \textbf{\$9,600} \\
+\bottomrule
+\end{tabular}
+
+\textbf{按阶段拆分}：
+
+\begin{itemize}
+  \item 生成集群（32 块 GPU）：\$4,800（60\% 时间）
+  \item 训练集群（32 块 GPU）：\$4,800（可重叠 $\rightarrow$ 有效 \$3,400）
+  \item 评分（与生成 GPU 共享）：已包含在上面
+\end{itemize}
+
+\textbf{使用重叠}：对一个 70B 模型做完整 RLHF 对齐的有效成本 $\approx$ \textbf{\$7,500}。
+\end{examplebox}
+
+\subsection{成本优化策略}
+\label{ch11-cost-optimization-strategies}
+
+\begin{itemize}
+  \item \textbf{Spot/可抢占实例}：节省 50--70\%。需要健壮 checkpointing（每 5 分钟保存）。
+  \item \textbf{规格匹配}：不要把 H100 用于生成（受内存限制）；A100 在模型推理的 tokens/\$ 上表现相近。
+  \item \textbf{量化推理}：生成和评分使用 INT8/FP8，可使这些集群的 GPU 数减半。
+  \item \textbf{渐进式训练}：先用 8B 代理模型做奖励工程/调试（$\sim$\$200），再扩展到 70B。
+  \item \textbf{用于无参考设置的 LoRA}：完全消除参考模型（内存减少 50\%）。
+  \item \textbf{先用短序列}：从 256$\rightarrow$512$\rightarrow$1024 token 的生成长度课程可节省 40\% 计算。
+\end{itemize}
+
+\section{分布式 Checkpointing}
+\label{sec:checkpointing}
+
+在规模化场景下，朴素 checkpointing 会成为瓶颈。一个带优化器状态的 70B 模型，每个 checkpoint 需要保存 $\sim$840~GB（FP32 主权重 + Adam m + v）。
+
+\subsection{Checkpointing 策略}
+\label{checkpointing-strategies}
+
+\begin{table}[ht!]
+\centering
+\caption{大规模 RLHF 的 checkpointing 方法}
+\small
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{2.9cm}>{\raggedright\arraybackslash}p{2.8cm}>{\raggedright\arraybackslash}p{2.7cm}>{\raggedright\arraybackslash}X@{}}
+\toprule
+\textbf{策略} & \textbf{保存时间（70B）} & \textbf{每 ckpt 存储} & \textbf{特征} \\
+\midrule
+同步（所有 rank） & 30--60s（阻塞） & 420 GB & 简单，但会暂停训练 \\
+异步（后台拷贝） & $<$1s（非阻塞） & 420 GB & 与下一步重叠 \\
+增量（delta） & $<$1s & 5--20 GB & 只保存变化参数 \\
+分片（FSDP native） & 5--10s & 420 GB 分片 & 每个 rank 保存自己的分片 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{使用 torch.distributed.checkpoint 的生产 Checkpointing}
+\label{production-checkpointing-with-torch.distributed.checkpoint}
+
+\begin{lstlisting}[style=pythonstyle]
+import torch.distributed.checkpoint as dcp
+from torch.distributed.checkpoint.state_dict import get_state_dict, StateDictOptions
+
+# Save: each rank writes its shard in parallel
+state_dict = {"model": get_state_dict(model, options=StateDictOptions(full_state_dict=False))}
+dcp.save(
+    state_dict=state_dict,
+    storage_writer=dcp.FileSystemWriter("/mnt/checkpoints/step_5000"),
+    planner=dcp.DefaultSavePlanner(),  # Handles FSDP sharding automatically
+)
+
+# Async save: non-blocking, runs in background thread
+future = dcp.async_save(
+    state_dict=state_dict,
+    storage_writer=dcp.FileSystemWriter("/mnt/checkpoints/step_5000"),
+)
+# Training continues immediately; future.result() blocks only if needed
+\end{lstlisting}
+
+\begin{keybox}[RLHF 的 Checkpoint 规范]
+RLHF checkpoint 必须捕获比标准预训练\emph{更多}的内容：
+
+\begin{itemize}
+  \item 策略模型权重 + 优化器状态（标准）
+  \item KL 系数（$\beta$）及其 schedule state
+  \item 回放缓冲区内容（用于离策略校正）
+  \item 所有 GPU 的 RNG states（可复现性）
+  \item Prompt iterator 位置（避免重复处理 prompt）
+  \item Reward model version tag（可审计性）
+  \item Wandb/metrics run ID（用于连续日志记录）
+\end{itemize}
+\end{keybox}
+
+\section{硬件选择指南}
+\label{sec:hardware-guide}
+
+选择合适硬件取决于模型大小、预算和训练阶段。
+
+\begin{table}[ht!]
+\centering
+\caption{按模型规模和训练阶段划分的硬件建议}
+\begin{tabular}{@{}lp{3.5cm}p{3.5cm}p{6cm}@{}}
+\toprule
+\textbf{模型大小} & \textbf{训练阶段} & \textbf{建议硬件} & \textbf{配置} \\
+\midrule
+$\leq$7B & SFT + RLHF & 1--2$\times$ A100 & 单节点，无需并行 \\
+7--13B & SFT + RLHF & 4--8$\times$ A100 & FSDP，生成可选 TP=2 \\
+13--34B & SFT + RLHF & 8--16$\times$ A100/H100 & FSDP + 生成 TP=4 \\
+70B & RLHF（完整） & 32--64$\times$ A100/H100 & 解耦，FSDP + TP=8 \\
+70B & RLHF（LoRA） & 8--16$\times$ A100/H100 & 无参考模型，LoRA adapters \\
+$>$100B & RLHF & 128+$\times$ H100 & 3D 并行（TP+PP+DP） \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{intuitionbox}[H100 与 A100：什么时候值得升级？]
+H100 提供：
+
+\begin{itemize}
+  \item $\sim$1.6$\times$ 峰值 FLOPS（带稀疏性的 BF16 为 989 vs 624 TFLOPS；不带稀疏性为 495 vs 312）
+  \item $\sim$2$\times$ 内存带宽（3.35 vs 2.0 TB/s）
+  \item FP8 支持（模型推理额外 2$\times$）
+  \item NVLink 4.0（900 vs 600 GB/s）
+\end{itemize}
+
+\textbf{对训练}：端到端快 $\sim$1.8--2.2$\times$（FP8 支持和更高带宽会放大原始 FLOPS 优势）。
+
+\textbf{对生成}：快 $\sim$1.7$\times$（受带宽限制，因此 2$\times$ BW 在考虑开销后约等于 1.7$\times$ 吞吐）。
+
+\textbf{性价比}：当价格为 1.5$\times$ 时，H100 对训练几乎总是更划算。对纯模型推理（生成集群）而言，spot 价格下的 A100 可能更具成本效益。
+\end{intuitionbox}
+
+\section{RL 训练的优化器配置}
+\label{sec:rl-optimizer-config}
+
+与预训练或 SFT 相比，RL 训练（PPO、GRPO、DPO）对优化器有独特要求。损失景观是非平稳的（策略会改变生成的数据），梯度噪声更大（奖励信号方差），训练也更容易发生灾难性遗忘或奖励黑客。本节汇总 RL 专属的优化器建议，默认优化器为 AdamW~\cite{loshchilov2019adamw}。
+
+\subsection{为什么 RL 需要不同的优化器设置}
+\label{why-rl-requires-different-optimizer-settings}
+
+\begin{keybox}[RL 与 SFT 优化：关键差异]
+\begin{itemize}
+  \item \textbf{非平稳数据分布}：不同于数据集固定的 SFT，RL 每轮会生成新的 rollout，数据分布会随策略变化。
+  \item \textbf{高梯度方差}：奖励信号稀疏且有噪声；与在精心整理的数据上计算交叉熵相比，梯度方差要高得多。
+  \item \textbf{需要更小更新}：策略必须接近参考模型（KL 约束），因此学习率比 SFT 小 10--100$\times$。
+  \item \textbf{无 weight decay}：正则化来自 KL penalty，而非 weight decay。额外加入 WD 可能与 KL 约束相冲突。
+  \item \textbf{更短 warmup}：RL 从已收敛的 SFT checkpoint 启动，优化器状态只需要极少 warmup。
+\end{itemize}
+\end{keybox}
+
+\subsection{按 RL 方法推荐的超参数}
+\label{recommended-hyperparameters-by-rl-method}
+
+\begin{table}[ht!]
+\centering
+\caption{RL 训练阶段的优化器设置。全部使用 $\beta_1=0.9$、$\beta_2=0.95$、$\epsilon=10^{-8}$、\texttt{max\_grad\_norm}=1.0、BF16。}
+{\footnotesize
+\begin{tabular}{@{}llllll@{}}
+\toprule
+\textbf{方法} & \textbf{优化器} & \textbf{LR} & \textbf{WD} & \textbf{Warmup} & \textbf{Schedule} \\
+\midrule
+DPO & AdamW & $5\text{e-}7$ & 0.0 & 50 steps & Constant or Linear \\
+PPO（policy） & AdamW & $1\text{e-}6$ & 0.0 & 20 steps & Constant \\
+PPO（critic） & AdamW & $1\text{e-}6$ & 0.0 & 20 steps & Constant \\
+GRPO & AdamW & $1\text{e-}6$ & 0.0 & 20 steps & Constant \\
+\bottomrule
+\end{tabular}
+}
+\end{table}
+
+\begin{intuitionbox}[为什么 RL 使用 Constant Schedule？]
+Cosine 和 linear-decay schedule 假设训练周期固定，并且损失单调下降。RL 训练两者都不满足：奖励可能进入平台期、突然上升或不可预测地振荡。短暂 warmup 后使用 constant LR，可以让优化器在整个训练期间保持响应性。如果必须 decay，使用非常温和的 linear schedule，并设置较高的最小 LR 比例（$\geq 0.5$）。
+\end{intuitionbox}
+
+\subsection{Beta-2 = 0.95 用于 RL：更快适应}
+\label{beta-2-0.95-for-rl-faster-adaptation}
+
+默认 Adam $\beta_2 = 0.999$ 会让二阶矩拥有很长的记忆（$\sim$1000 步的有效窗口）。在 RL 训练中，随着策略演化，损失景观快速变化，1000 步前的梯度方差已经不再相关。使用 $\beta_2 = 0.95$ 会把窗口缩短到 $\sim$20 步，使自适应学习率能快速响应变化中的梯度统计。
+
+\begin{warningbox}[什么时候 beta2 = 0.95 会有害]
+对非常小的 batch size（例如在线 RL 中 batch=1），$\beta_2 = 0.95$ 可能使二阶矩估计过于嘈杂。在这种场景下，用 $\beta_2 = 0.99$ 作为折中，或通过梯度累积增加有效 batch size。
+\end{warningbox}
+
+\subsection{RL 的混合精度：FP32 主权重至关重要}
+\label{mixed-precision-for-rl-fp32-master-weights-are-critical}
+
+RL 训练对数值精度尤其敏感：
+
+\begin{itemize}
+  \item 梯度噪声更大，小更新必须在许多步中准确累积
+  \item 学习率很小（$10^{-6}$--$10^{-7}$），导致 $\Delta\theta \ll \theta$
+  \item BF16 尾数（7 bits $\approx$ 0.8\% 相对精度）无法在 $10^{0}$ 量级的权重上表示 $10^{-6}$ 量级的更新
+\end{itemize}
+
+\textbf{RL 训练始终使用 FP32 主权重。} 仅 BF16 训练（没有 FP32 副本）总是会导致 PPO/GRPO 在 100--500 步后奖励坍缩。
+
+\subsection{梯度裁剪对 RL 至关重要}
+\label{gradient-clipping-is-critical-for-rl}
+
+在 PPO 和 GRPO 中，奖励信号可能高度可变，尤其是在训练早期。单个糟糕 batch 可能产生范数 $>100$ 的梯度，从而完全破坏模型权重。\texttt{max\_grad\_norm=1.0} 是标准设置。对 SFT 而言，裁剪不那么关键，但仍然建议使用。
+
+\begin{warningbox}[永远不要在 RL 中关闭梯度裁剪]
+不同于梯度范数通常稳定在 0.1--1.0 区间的 SFT，RL 梯度会出现尖峰，因为：(1)~奖励方差通过策略梯度传播，(2)~罕见高奖励轨迹会产生过大的更新，(3)~策略漂移时 KL penalty 项可能产生大梯度。一次未裁剪且 $\|\nabla\| > 50$ 的步骤，就可能抵消数百步训练。
+\end{warningbox}
+
+\subsection{诊断 RL 训练不稳定}
+\label{diagnosing-rl-training-instability}
+
+\begin{examplebox}[RL 优化的红旗与修复]
+{\small
+\begin{tabular}{@{}lp{9.5cm}@{}}
+\toprule
+\textbf{症状} & \textbf{可能原因和修复} \\
+\midrule
+奖励先提升后坍缩 & LR 太高或 KL 系数太低。将 LR 降低 2--5$\times$，或提高 $\beta_\text{KL}$。 \\
+梯度范数持续达到裁剪阈值 & 更新过于激进。降低 LR（裁剪意味着每一步都在丢失梯度方向信息）。 \\
+KL 散度爆炸（$>$15 nats） & LR 太高。降低 10$\times$，或加入自适应 KL penalty。 \\
+奖励卡在基线 & LR 太低，或奖励模型信号弱。尝试提高 2--5$\times$ LR。检查奖励模型校准。 \\
+100+ 步后 Loss NaN & 缺少 FP32 主权重，或 grad norm 溢出。启用 FP32 主权重；验证 BF16 模式。 \\
+\bottomrule
+\end{tabular}
+}
+\end{examplebox}
+
+\subsection{使用 HuggingFace TRL 配置 RL}
+\label{huggingface-trl-configuration-for-rl}
+
+TRL 库~\cite{vonwerra2022trl} 提供可用于生产的 PPO、DPO 和其他 LLM RL 方法实现。
+
+\begin{lstlisting}[style=pythonstyle, caption={使用 TRL 的完整 PPO 与 DPO 优化器配置。}]
+from trl import PPOConfig, PPOTrainer, DPOConfig, DPOTrainer
+
+# --- PPO Configuration ---
+ppo_config = PPOConfig(
+    # Optimizer (AdamW with RL-specific settings)
+    learning_rate=1e-6,           # 10-100x smaller than SFT
+
+    # PPO-specific
+    ppo_epochs=4,                 # mini-batch updates per rollout
+    mini_batch_size=16,
+    batch_size=64,                # rollout batch size
+
+    # Gradient control
+    max_grad_norm=1.0,
+
+    # KL penalty (replaces weight decay as regularizer)
+    init_kl_coef=0.2,            # initial KL penalty coefficient
+    adap_kl_ctrl=True,           # adaptive KL targeting
+    target_kl=6.0,               # target KL divergence
+
+    # Mixed precision
+    bf16=True,                   # BF16 compute, FP32 master weights
+)
+
+ppo_trainer = PPOTrainer(
+    model=model,
+    ref_model=ref_model,
+    config=ppo_config,
+    tokenizer=tokenizer,
+    dataset=dataset,
+)
+
+# --- DPO Configuration ---
+dpo_config = DPOConfig(
+    output_dir="./dpo_output",
+
+    # Optimizer
+    learning_rate=5e-7,           # even smaller than PPO
+    optim="adamw_torch",
+    adam_beta1=0.9,
+    adam_beta2=0.95,              # shorter memory for RL
+    weight_decay=0.0,            # no WD -- KL provides regularization
+
+    # Schedule
+    lr_scheduler_type="constant_with_warmup",
+    warmup_steps=50,
+
+    # Gradient control
+    max_grad_norm=1.0,
+
+    # DPO-specific
+    beta=0.1,                    # KL constraint strength
+    loss_type="sigmoid",         # standard DPO loss
+
+    # Mixed precision
+    bf16=True,
+
+    # Training
+    num_train_epochs=1,          # DPO typically 1 epoch
+    per_device_train_batch_size=4,
+    gradient_accumulation_steps=8,
+)
+
+dpo_trainer = DPOTrainer(
+    model=model,
+    ref_model=ref_model,
+    args=dpo_config,
+    train_dataset=dataset,
+    tokenizer=tokenizer,
+)
+dpo_trainer.train()
+\end{lstlisting}
+
+\subsection{MoE 用于 RL 训练时的考虑}
+\label{moe-considerations-for-rl-training}
+
+\begin{intuitionbox}[MoE 用于 RLHF]
+专家混合模型（MoE）~\cite{fedus2022switch} 越来越多地用于 RLHF：
+
+\begin{itemize}
+  \item \textbf{优势}：在相同计算成本下提供 3--4$\times$ 更多容量。对奖励模型更好（有更多容量进行判断）。
+  \item \textbf{挑战}：专家并行需要 all-to-all 通信（token 被路由到多块 GPU）。这与流水线并行相冲突。
+  \item \textbf{GRPO with MoE}：效果很好，因为生成成本由活跃参数（而非总参数）主导。
+  \item \textbf{LoRA for MoE}：可以只应用到 router + shared layers，也可以应用到所有 experts（成本高）。
+\end{itemize}
+\end{intuitionbox}
+
+\begin{intuitionbox}[RL 优化器口诀]
+对 RL 微调：\textbf{小 LR、无 weight decay、constant schedule、FP32 主权重、强力裁剪}。让 KL penalty 负责正则化；优化器的任务只是跟随策略梯度，避免步子迈得过大。
+\end{intuitionbox}

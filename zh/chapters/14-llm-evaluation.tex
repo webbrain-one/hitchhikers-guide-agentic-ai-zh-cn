@@ -1,0 +1,834 @@
+\chapter{LLM 评估}
+\label{sec:llm-evaluation}
+
+评估是任何严谨机器学习流程的支柱，但在大语言模型的开发中，它或许是最被低估的一环。经典监督学习有带真实标签的留出测试集，能提供清晰的信号；评估 LLM 则不然，它必须应对开放式生成、主观的质量判断、多步推理链，以及始终存在的基准污染风险。本章将系统梳理评估的全貌：从评估类型的分类、人工标注的机制，到排序指标背后的数学原理和 LLM-as-judge 的实践方法，再到那些会悄悄破坏评估流程的常见陷阱。
+
+\begin{keybox}[为什么 LLM 评估很难]
+\textbf{三个根本挑战}将 LLM 评估与经典机器学习评估区分开来：
+
+\begin{enumerate}
+  \item \textbf{输出空间无界。}语言模型可以生成任意字符串；很少存在唯一正确答案。
+  \item \textbf{质量是多维的。}有用性、事实性、安全性、连贯性和风格是不同维度，它们之间可能存在权衡。
+  \item \textbf{评估本身也是语言任务。}判断一个响应是否好需要理解能力，这意味着评估也会受到与生成相同的失效模式影响。
+\end{enumerate}
+\end{keybox}
+
+\section{评估方案设计}
+\label{subsec:eval-scheme}
+
+在收集任何一个数据点之前，实践者必须先决定要衡量\emph{什么}，以及\emph{如何}衡量。一个有原则的分类体系可以避免一种常见错误：只因某个指标用起来方便就选用它，而不是看它是否契合部署目标。
+
+\subsection{评估类型分类}
+\label{taxonomy-of-evaluation-types}
+
+\paragraph{内在评估 vs.~外在评估。}
+\label{intrinsic-vs.-extrinsic-evaluation.}
+
+\emph{内在}评估在隔离状态下衡量模型输出的属性，不引用下游应用。留出语料上的困惑度、参考译文上的 BLEU 分数，以及代码基准上的 pass@$k$ 都属于内在评估。\emph{外在}评估衡量模型对真实任务或系统的影响：把 LLM 集成到客服流程中是否降低了工单升级率？代码助手是否提高了开发者效率？
+
+\begin{intuitionbox}[内在--外在差距]
+内在指标成本低且可复现，但往往与真实世界效用相关性较弱。困惑度更低的模型不一定更有帮助。外在指标昂贵且缓慢，但直接衡量我们真正关心的结果。成熟的评估策略会用内在指标支持快速迭代，用外在指标做最终验证。
+\end{intuitionbox}
+
+\paragraph{自动评估 vs.~人工评估。}
+\label{automatic-vs.-human-evaluation.}
+
+\emph{自动}评估使用确定性函数（BLEU、exact match）或学习得到的模型（BERTScore、LLM-as-judge）在无人参与的情况下为输出打分。\emph{人工}评估则由标注者对模型输出评分或排序。表~\ref{tab:eval-taxonomy} 总结了相关权衡。
+
+\begin{table}[ht!]
+\centering
+\caption{评估方法分类及其关键权衡。}
+\label{tab:eval-taxonomy}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lp{3cm}p{3.2cm}p{3.2cm}p{3.5cm}@{}}
+\toprule
+\textbf{类型} & \textbf{成本} & \textbf{速度} & \textbf{可复现性} & \textbf{有效性} \\
+\midrule
+自动（基于规则） & 极低 & 极快 & 完全可复现 & 低--中 \\
+自动（基于模型） & 低 & 快 & 高 & 中--高 \\
+众包人工 & 中 & 数天 & 中 & 中 \\
+专家人工 & 高 & 数周 & 低--中 & 高 \\
+外在 / A/B 测试 & 极高 & 数月 & 低 & 极高 \\
+\bottomrule
+\end{tabular}
+}
+\end{table}
+
+\paragraph{基于参考答案 vs.~无参考评估。}
+\label{reference-based-vs.-reference-free-evaluation.}
+
+基于参考答案的指标（BLEU、ROUGE、BERTScore）会将模型输出与一个或多个黄金参考答案进行比较。无参考指标（困惑度、LLM-as-judge、人工偏好）则在没有参考答案的情况下评估质量。当输出空间过大、无法穷尽收集参考答案时（例如开放式对话），无参考方法必不可少。
+
+\subsection{何时使用哪种方法}
+\label{when-to-use-what}
+
+\begin{examplebox}[对话助手的评估策略]
+\textbf{开发阶段：}使用自动指标（困惑度、摘要子任务上的 ROUGE、工具使用上的 pass@$k$）进行快速迭代。每晚在标准套件（MMLU、HellaSwag、HumanEval）上运行基准测试。
+
+\textbf{发布前阶段：}开展人工偏好研究，将新模型与前一个 checkpoint 进行比较。在多样化 prompt 集上使用 LLM-as-judge 做可扩展的成对比较。
+
+\textbf{发布后阶段：}监控外在指标（用户满意度分数、任务完成率），并关注生产 prompt 中的分布漂移。
+\end{examplebox}
+
+一个实用的决策框架如下：
+
+\begin{itemize}
+  \item 如果任务有明确正确答案（数学、代码、事实型问答）：使用 exact match 或基于执行的指标。
+  \item 如果任务是开放式的，但有参考输出：使用基于参考答案的指标作为下界，并辅以 LLM-as-judge。
+  \item 如果任务具有主观性（有用性、语气、创造性）：使用人工评估或经过良好校准的 LLM judge。
+  \item 如果任务涉及多步智能体行为：使用任务成功率和轨迹效率（第~\ref{subsec:agentic-metrics} 节）。
+\end{itemize}
+
+\section{评估数据收集}
+\label{subsec:data-collection}
+
+高质量评估数据是可信基准的基础。本节介绍人工标注流程的设计、标注质量的统计度量，以及众包和专家标注之间的取舍。
+
+\subsection{人工标注流程}
+\label{human-annotation-pipelines}
+
+一个稳健的标注流程包含五个阶段：
+
+\begin{enumerate}
+  \item \textbf{任务定义。}精确定义标注任务：要评价什么、使用什么量表、依据什么标准。这个阶段留下的歧义会一路传导，最终变成带噪声的标签。
+  \item \textbf{指南制定。}编写标注指南，并包含覆盖边界情况的完整示例。在全面部署前，先与一个小规模试点小组迭代。
+  \item \textbf{标注者招募与培训。}选择具备适当背景知识的标注者。组织校准环节，让标注者标注同一批样本并讨论分歧。
+  \item \textbf{质量控制。}在标注队列中嵌入带已知标签的黄金样本。标记在黄金样本上准确率低于阈值的标注者。
+  \item \textbf{聚合。}使用多数投票、平均或概率模型（例如 Dawid--Skene）合并每个样本的多份标注。
+\end{enumerate}
+
+\subsection{标注者间一致性}
+\label{inter-annotator-agreement}
+
+原始一致率（所有标注者意见一致的样本比例）并不是充分度量，因为它没有考虑随机一致。两个标准的机会校正度量是 Cohen's $\kappa$~\cite{cohen1960coefficient}（两名标注者）和 Fleiss' $\kappa$~\cite{fleiss1971measuring}（多名标注者）。
+
+\paragraph{Cohen's Kappa。}
+\label{cohens-kappa.}
+
+给定两名标注者将 $N$ 个样本标入 $k$ 个类别，令 $p_o$ 表示观测一致率，$p_e$ 表示独立假设下的期望一致率：
+\begin{equation}
+    \kappa = \frac{p_o - p_e}{1 - p_e}
+\label{eq:cohens-kappa}
+\end{equation}
+其中
+\begin{equation}
+    p_o = \frac{1}{N}\sum_{i=1}^{N} \mathbf{1}[\text{标注者 1 与标注者 2 在样本 } i \text{ 上一致}]
+\end{equation}
+并且
+\begin{equation}
+    p_e = \sum_{c=1}^{k} p_{1c} \cdot p_{2c}
+\end{equation}
+其中 $p_{jc}$ 是标注者 $j$ 分配到类别 $c$ 的样本比例。Cohen's $\kappa$ 的取值范围从 $-1$（完全不一致）到 $0$（随机一致）再到 $1$（完全一致）。通常认为高于 $0.6$ 表示一致性可接受，高于 $0.8$ 则表示一致性很强。
+
+\paragraph{Fleiss' Kappa。}
+\label{fleiss-kappa.}
+
+对于 $n$ 名标注者将 $N$ 个样本标入 $k$ 个类别，令 $n_{ij}$ 表示把样本 $i$ 分配到类别 $j$ 的标注者数量。定义：
+\begin{equation}
+    \bar{P}_i = \frac{1}{n(n-1)} \sum_{j=1}^{k} n_{ij}(n_{ij} - 1), \qquad \bar{P} = \frac{1}{N}\sum_{i=1}^{N}\bar{P}_i
+\end{equation}
+
+\begin{equation}
+    \bar{P}_j^e = \frac{1}{Nn}\sum_{i=1}^{N} n_{ij}, \qquad P_e = \sum_{j=1}^{k} \left(\bar{P}_j^e\right)^2
+\end{equation}
+
+\begin{equation}
+    \kappa_F = \frac{\bar{P} - P_e}{1 - P_e}
+\end{equation}
+
+\begin{warningbox}[Kappa 的局限]
+Kappa 对类别流行度很敏感：当某个类别占主导时，即使原始一致率很高，kappa 也可能很低（即 \emph{kappa 悖论}）。对于有序量表，加权 kappa 更合适，因为它会按分歧距离成比例地惩罚不一致。对于 LLM 评估，评分通常采用 1--5 的 Likert 量表，因此应始终报告加权 kappa。
+\end{warningbox}
+
+\subsection{标注指南设计}
+\label{annotation-guideline-design}
+
+有效的标注指南具有几个共同属性：
+
+\begin{itemize}
+  \item \textbf{可操作化的标准。}将“有帮助”这类模糊术语替换为具体、可观察的行为：“响应直接回答用户问题，并提供完成所述任务所需的全部信息。”
+  \item \textbf{完整示例。}每个评分等级至少提供两个示例，包括边界情况。
+  \item \textbf{决策树。}对于复杂任务，用流程图引导标注者完成一系列二元决策，可以降低认知负担并提高一致性。
+  \item \textbf{明确范围。}说明标注者\emph{不应}考虑什么（例如“不要因风格偏好扣分；只关注事实准确性”）。
+\end{itemize}
+
+\subsection{众包 vs.~专家标注}
+\label{crowdsourcing-vs.-expert-annotation}
+
+\begin{table}[ht!]
+\centering
+\caption{LLM 评估中众包和专家标注的比较。}
+\begin{tabular}{@{}lp{5cm}p{8cm}@{}}
+\toprule
+\textbf{维度} & \textbf{众包} & \textbf{专家标注} \\
+\midrule
+单项成本 & 低（\$0.01--\$0.10） & 高（\$1--\$50） \\
+吞吐量 & 极高 & 低 \\
+领域知识 & 低 & 高 \\
+一致性 & 波动较大 & 高 \\
+适合任务 & 简单偏好、流畅度 & 技术准确性、安全性 \\
+平台 & MTurk、Prolific、Scale AI & 领域专家、内部团队 \\
+质量控制 & 黄金样本、注意力检查 & 校准会议、同行审阅 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+对于安全关键评估（例如检测有害输出、评估医疗建议），专家标注是不可妥协的。对于大规模偏好收集（例如构建奖励模型训练集），带有严格质量控制的众包往往是唯一可行的选择。
+
+\section{用于评估的合成数据生成}
+\label{subsec:synthetic-data}
+
+人工标注昂贵且缓慢。合成数据生成使用 LLM 自身大规模生成评估数据。本节介绍主要范式。
+
+\subsection{用于校准的 LLM-as-Judge}
+\label{llm-as-judge-for-calibration}
+
+使用 LLM 生成评估标签时，校准至关重要：judge 的分数必须与人工判断保持一致。令 $h_i \in [0,1]$ 表示样本 $i$ 的人工偏好分数，$\hat{h}_i$ 表示 judge 的预测分数。校准误差用 Expected Calibration Error（ECE）~\cite{guo2017calibration}衡量：
+\begin{equation}
+    \text{ECE} = \sum_{b=1}^{B} \frac{|B_b|}{n} \left| \text{acc}(B_b) - \text{conf}(B_b) \right|
+\end{equation}
+其中 $B_b$ 是第 $b$ 个置信度桶，$\text{acc}(B_b)$ 是桶中 judge 与人工一致的样本比例，$\text{conf}(B_b)$ 是该桶中 judge 置信度的均值。
+
+一个校准良好的 judge 满足对所有 $p \in [0,1]$ 都有 $\mathbb{E}[\hat{h}_i \mid \hat{h}_i = p] = p$。可以通过温度缩放改善校准：将 judge 的原始 logit $z$ 替换为 $z/T$，其中 $T$ 在留出的校准集上调优，以最小化负对数似然。
+
+\subsection{Self-Instruct}
+\label{self-instruct}
+
+Self-Instruct~\cite{wang2022selfinstruct} 从一组人工编写任务的种子集合出发，自举生成指令遵循数据。算法如下：
+
+\begin{enumerate}
+  \item 维护一个以 $175$ 个种子任务初始化的任务池。
+  \item 从任务池中采样 $8$ 个任务；将它们作为 few-shot 示例，提示 LLM 生成新任务。
+  \item 过滤生成任务：移除与任何现有任务 ROUGE-L 相似度 $> 0.7$ 的近重复任务，将任务分类为分类型 vs.~非分类型，并生成输入--输出实例。
+  \item 将通过过滤的任务加入任务池。
+  \item 重复直到达到期望的任务池规模。
+\end{enumerate}
+
+\begin{examplebox}[Self-Instruct Prompt 模板]
+\begin{lstlisting}[style=pythonstyle]
+system_prompt = """
+Come up with a series of tasks:
+Task 1: {seed_task_1_instruction}
+Task 2: {seed_task_2_instruction}
+...
+Task 8: {seed_task_8_instruction}
+Task 9:"""
+\end{lstlisting}
+
+模型补全该 prompt，生成一条新的任务指令。随后用另一个 prompt 为新任务生成输入--输出对。
+\end{examplebox}
+
+\subsection{Evol-Instruct}
+\label{evol-instruct}
+
+Evol-Instruct~\cite{xu2023wizardlm} 通过迭代改写指令，使种子指令集演化得更复杂或更多样。它应用两种演化算子：
+
+\begin{itemize}
+  \item \textbf{纵深演化：}添加约束、增加推理步骤、具体化抽象概念、加深领域知识要求。
+  \item \textbf{横向演化：}生成一条相关但主题不同的新指令，从而增加主题多样性。
+\end{itemize}
+
+只有通过淘汰过滤器的指令才会被接受：演化后的指令不能只是简单复制，不能包含 “I'm sorry” 或类似拒绝语句，并且不能短于原始指令。
+
+\subsection{Constitutional AI 数据生成}
+\label{constitutional-ai-data-generation}
+
+Constitutional AI（CAI）~\cite{bai2022constitutional} 让模型根据一组原则（即“constitution”）批评并修订自身输出，从而生成偏好数据。流程如下：
+
+\begin{enumerate}
+  \item \textbf{监督学习阶段：}采样一个有害 prompt，生成初始响应，然后提示模型根据一条宪法原则批评该响应并进行修订。将修订后的响应作为监督微调目标。
+  \item \textbf{RL 阶段：}生成成对响应（原始 vs.~修订），用模型标注哪一个更符合宪法原则，并在这些标签上训练偏好模型。将偏好模型作为 RLHF 的奖励信号。
+\end{enumerate}
+
+这种方法在生成偏好数据时无需让人工标注者接触有害内容，从而降低他们接触不适材料的风险。
+
+\subsection{用于评估数据的蒸馏}
+\label{distillation-for-evaluation-data}
+
+强大的教师模型（例如 GPT-4）可以生成高质量评估数据，用来训练更小的 judge 模型。蒸馏流程如下：
+
+\begin{enumerate}
+  \item 收集多样化的 prompt 和模型响应。
+  \item 使用教师模型生成详细判断（分数 + 理由）。
+  \item 在 (prompt, response, judgment) 三元组上微调较小模型。
+  \item 用留出的人工标注验证学生评判模型。
+\end{enumerate}
+
+\begin{warningbox}[蒸馏偏差]
+从单一教师蒸馏出的学生评判模型会继承教师的偏差，包括冗长偏差（偏好更长响应）、自我增强偏差（如果教师也是被评估模型），以及位置偏差。应始终用独立人工标注验证蒸馏 judge。
+\end{warningbox}
+
+\subsection{Arena 风格的成对生成}
+\label{arena-style-pairwise-generation}
+
+Chatbot Arena~\cite{zheng2023judging} 通过众包对战平台生成评估数据：用户提交 prompt，并投票选择两个匿名模型响应中更偏好的一个。这会产生大规模、自然多样的成对偏好数据集。关键设计选择包括：
+
+\begin{itemize}
+  \item \textbf{匿名化：}隐藏模型身份，避免品牌偏差。
+  \item \textbf{用户提交的 prompt：}确保 prompt 多样性和真实世界相关性。
+  \item \textbf{平局处理：}用户可以声明平局，或指出两个响应都不好。
+  \item \textbf{去重：}过滤近重复 prompt，避免常见查询被过度代表。
+\end{itemize}
+
+\section{排序任务指标}
+\label{subsec:ranking-metrics}
+
+当目标是按质量对模型排序时，成对比较数据比绝对分数更可靠。本节推导 LLM 评估中使用的主要排序系统。
+
+\subsection{ELO 评分系统}
+\label{elo-rating-system}
+
+ELO 系统~\cite{elo1978rating}最初为国际象棋开发，它为每个玩家（模型）分配一个标量评分 $R$，使玩家 $A$ 对阵玩家 $B$ 的期望得分为：
+\begin{equation}
+    E_A = \frac{1}{1 + 10^{(R_B - R_A)/400}}
+\end{equation}
+
+\paragraph{推导。}
+\label{derivation.}
+
+ELO 模型假设每个玩家在给定对局中的表现都是一个随机变量，服从以其评分为中心的 logistic 分布。$A$ 击败 $B$ 的概率为：
+\begin{equation}
+    P(A \succ B) = \sigma\!\left(\frac{R_A - R_B}{s}\right) = \frac{1}{1 + e^{-(R_A - R_B)/s}}
+\end{equation}
+其中 $s = 400/\ln(10) \approx 173.7$ 是尺度参数，选择它是为了让 400 分差对应 $10:1$ 的胜算比。每局比赛结束后，若结果为 $S_A \in \{0, 0.5, 1\}$（负、平、胜），评分按如下方式更新：
+\begin{equation}
+    R_A \leftarrow R_A + K(S_A - E_A), \qquad R_B \leftarrow R_B + K(S_B - E_B)
+\end{equation}
+其中 $K$ 是控制学习率的 $K$ 因子。在 Chatbot Arena 中使用 $K = 4$。
+
+\begin{intuitionbox}[ELO 直觉]
+ELO 是在 logistic 模型下，对观测结果的对数似然做随机梯度下降更新。每一局比赛都提供一个有噪声的梯度信号；$K$ 因子控制步长。较大的 $K$ 适应更快但噪声更大；较小的 $K$ 更稳定，但反映真实能力变化更慢。
+\end{intuitionbox}
+
+\paragraph{ELO 的 Bootstrap 置信区间。}
+\label{bootstrap-confidence-intervals-for-elo.}
+
+由于 ELO 评分依赖比赛处理顺序，置信区间通过 bootstrap 重采样计算：对对战日志进行 $B = 1000$ 次有放回重采样，每次都从头重新计算 ELO 评分，并报告第 2.5 和第 97.5 百分位作为 95\% 置信区间。
+
+\subsection{Bradley--Terry 模型}
+\label{bradleyterry-model}
+
+Bradley--Terry（BT）模型~\cite{bradley1952rank}是 ELO 的最大似然替代方案。给定 $n$ 个模型及其强度参数 $\beta_1, \ldots, \beta_n > 0$，模型 $i$ 击败模型 $j$ 的概率为：
+\begin{equation}
+    P(i \succ j) = \frac{\beta_i}{\beta_i + \beta_j}
+\end{equation}
+
+给定一组成对结果 $\{(i_k, j_k, y_k)\}_{k=1}^{M}$，其中如果 $i_k$ 击败 $j_k$ 则 $y_k = 1$，否则 $y_k = 0$，对数似然为：
+\begin{equation}
+    \ell(\boldsymbol{\beta}) = \sum_{k=1}^{M} \left[ y_k \log \frac{\beta_{i_k}}{\beta_{i_k} + \beta_{j_k}} + (1-y_k) \log \frac{\beta_{j_k}}{\beta_{i_k} + \beta_{j_k}} \right]
+\end{equation}
+
+MLE $\hat{\boldsymbol{\beta}}$ 可以通过迭代缩放或梯度上升求得。BT 模型只能识别到一个乘性常数；常见归一化方式是 $\sum_i \log \beta_i = 0$。在对数空间中使用 $\theta_i = \log \beta_i$ 得到：
+\begin{equation}
+    P(i \succ j) = \sigma(\theta_i - \theta_j)
+\end{equation}
+这等价于带有项目特定截距的 logistic 回归。当完整对战历史可用时，BT 模型优于 ELO，因为它同时使用所有数据，而不是按顺序处理比赛。
+
+\subsection{TrueSkill}
+\label{trueskill}
+
+TrueSkill~\cite{herbrich2006trueskill} 是一种贝叶斯技能评分系统，它将每个玩家的技能建模为高斯随机变量 $s_i \sim \mathcal{N}(\mu_i, \sigma_i^2)$。玩家 $i$ 在一局比赛中的表现为 $p_i = s_i + \epsilon_i$，其中 $\epsilon_i \sim \mathcal{N}(0, \beta^2)$ 是比赛特定噪声。如果 $p_i > p_j$，玩家 $i$ 击败玩家 $j$。
+
+观察到 $i \succ j$ 后的后验更新通过期望传播（EP）计算。胜者的关键更新方程为：
+\begin{equation}
+    \mu_i \leftarrow \mu_i + \frac{\sigma_i^2}{c} \cdot v\!\left(\frac{\mu_i - \mu_j}{c}\right)
+\end{equation}
+
+\begin{equation}
+    \sigma_i^2 \leftarrow \sigma_i^2 \left[1 - \frac{\sigma_i^2}{c^2} \cdot w\!\left(\frac{\mu_i - \mu_j}{c}\right)\right]
+\end{equation}
+其中 $c = \sqrt{2\beta^2 + \sigma_i^2 + \sigma_j^2}$，且 $v(t) = \phi(t)/\Phi(t)$、$w(t) = v(t)(v(t) + t)$ 是截断高斯修正因子（$\phi$ 和 $\Phi$ 分别是标准正态 PDF 和 CDF）。TrueSkill 的不确定性估计 $\sigma_i$ 对识别哪些模型需要更多评估数据尤其有用。
+
+\subsection{带置信区间的胜率}
+\label{win-rate-with-confidence-intervals}
+
+最简单的排序指标是胜率：模型 $A$ 被偏好的成对比较比例。给定 $n$ 次比较和 $w$ 次胜出，胜率为 $\hat{p} = w/n$。Wilson score 置信区间~\cite{wilson1927probable}优于朴素 Wald 区间，因为它在 $p = 0$ 和 $p = 1$ 附近覆盖性更好：
+\begin{equation}
+    \text{CI} = \frac{\hat{p} + \frac{z^2}{2n} \pm z\sqrt{\frac{\hat{p}(1-\hat{p})}{n} + \frac{z^2}{4n^2}}}{1 + \frac{z^2}{n}}
+\end{equation}
+其中 $z = 1.96$ 对应 95\% 区间。对于多方比较，应相对于固定基线模型计算胜率，以保证可比性。
+
+\subsection{Chatbot Arena 方法论}
+\label{chatbot-arena-methodology}
+
+Chatbot Arena~\cite{zheng2023judging} 将上述元素组合成一个生产规模的评估系统：
+
+\begin{enumerate}
+  \item 用户提交 prompt，并收到两个匿名模型的响应。
+  \item 用户为更偏好的响应投票（或声明平局）。
+  \item 使用 BT 模型聚合投票，生成排行榜。
+  \item 为每个模型分数报告 bootstrap 置信区间。
+  \item 置信区间重叠的模型被认为在统计上不可区分。
+\end{enumerate}
+
+截至 2024 年，Chatbot Arena 已收集超过一百万张人工偏好票，使其成为公开可用的最大 LLM 偏好数据集。
+
+\section{生成任务指标}
+\label{subsec:generation-metrics}
+
+生成指标用于量化有参考答案或明确定义正确性标准的任务中模型输出的质量。
+
+\subsection{BLEU}
+\label{bleu}
+
+BLEU（Bilingual Evaluation Understudy）~\cite{papineni2002bleu} 衡量候选输出 $h$ 与一个或多个参考答案 $\mathcal{R}$ 之间的 $n$-gram 精确率：
+\begin{equation}
+    \text{BLEU} = \text{BP} \cdot \exp\!\left(\sum_{n=1}^{N} w_n \log p_n\right)
+\end{equation}
+其中 $p_n$ 是修正后的 $n$-gram 精确率，$w_n = 1/N$ 是均匀权重，BP 是简短惩罚：
+\begin{equation}
+    \text{BP} = \begin{cases} 1 & \text{若 } |h| > |r| \\ e^{1 - |r|/|h|} & \text{若 } |h| \leq |r| \end{cases}
+\end{equation}
+其中 $|r|$ 是最接近参考答案的长度。修正后的 $n$-gram 精确率会把每个 $n$-gram 计数裁剪到其在任一参考答案中的最大计数：
+\begin{equation}
+    p_n = \frac{\sum_{\text{ngram} \in h} \min\!\left(\text{count}(\text{ngram}, h),\, \max_{r \in \mathcal{R}} \text{count}(\text{ngram}, r)\right)}{\sum_{\text{ngram} \in h} \text{count}(\text{ngram}, h)}
+\end{equation}
+
+\begin{warningbox}[BLEU 的局限]
+BLEU 是为具有多个参考答案的机器翻译设计的。对于只有单个参考答案的开放式生成，即使输出质量很高，BLEU 分数也经常接近零。BLEU 不能捕捉语义相似性，会惩罚有效改写，并且对分词敏感。只有当存在多个多样参考答案且任务输出多样性较低时，才应使用 BLEU。
+\end{warningbox}
+
+\subsection{ROUGE}
+\label{rouge}
+
+ROUGE（Recall-Oriented Understudy for Gisting Evaluation）~\cite{lin2004rouge} 是一组面向召回率的摘要评估指标：
+\begin{align}
+    \text{ROUGE-N} &= \frac{\sum_{r \in \mathcal{R}} \sum_{\text{ngram} \in r} \min(\text{count}(\text{ngram}, h), \text{count}(\text{ngram}, r))}{\sum_{r \in \mathcal{R}} \sum_{\text{ngram} \in r} \text{count}(\text{ngram}, r)} \\[6pt]
+    \text{ROUGE-L} &= \frac{\text{LCS}(h, r)}{|r|}
+\end{align}
+其中 LCS 表示最长公共子序列。ROUGE-1 和 ROUGE-2 衡量 unigram 和 bigram 召回率；ROUGE-L 捕捉句子级结构。F-measure 变体平衡精确率和召回率：
+\begin{equation}
+    \text{ROUGE-N}_F = \frac{(1+\beta^2) \cdot P \cdot R}{\beta^2 P + R}
+\end{equation}
+其中 $\beta = 1$ 表示等权重。
+
+\subsection{BERTScore}
+\label{bertscore}
+
+BERTScore~\cite{zhang2020bertscore} 使用预训练 BERT 模型产生的上下文嵌入计算 token 级相似性。给定候选输出 token $\hat{\mathbf{x}} = \langle \hat{x}_1, \ldots, \hat{x}_m \rangle$ 和参考答案 token $\mathbf{x} = \langle x_1, \ldots, x_n \rangle$，其嵌入分别为 $\hat{\mathbf{e}}_i$ 和 $\mathbf{e}_j$：
+\begin{align}
+    R_{\text{BERT}} &= \frac{1}{|x|} \sum_{x_j \in \mathbf{x}} \max_{\hat{x}_i \in \hat{\mathbf{x}}} \frac{\hat{\mathbf{e}}_i^\top \mathbf{e}_j}{\|\hat{\mathbf{e}}_i\| \|\mathbf{e}_j\|} \\[4pt]
+    P_{\text{BERT}} &= \frac{1}{|\hat{x}|} \sum_{\hat{x}_i \in \hat{\mathbf{x}}} \max_{x_j \in \mathbf{x}} \frac{\hat{\mathbf{e}}_i^\top \mathbf{e}_j}{\|\hat{\mathbf{e}}_i\| \|\mathbf{e}_j\|} \\[4pt]
+    F_{\text{BERT}} &= 2 \cdot \frac{P_{\text{BERT}} \cdot R_{\text{BERT}}}{P_{\text{BERT}} + R_{\text{BERT}}}
+\end{align}
+
+相比 BLEU 和 ROUGE，BERTScore 与人工判断的相关性更好，尤其适用于改写以及语义等价但词面不同的输出。使用 inverse document frequency（IDF）做重要性加权可以进一步提高相关性：
+\begin{equation}
+    R_{\text{BERT}}^{\text{idf}} = \frac{\sum_{x_j \in \mathbf{x}} \text{idf}(x_j) \max_{\hat{x}_i} \cos(\hat{\mathbf{e}}_i, \mathbf{e}_j)}{\sum_{x_j \in \mathbf{x}} \text{idf}(x_j)}
+\end{equation}
+
+\subsection{METEOR}
+\label{meteor}
+
+METEOR~\cite{banerjee2005meteor} 通过计算 unigram 匹配上的 F-score，并加入词干化和同义词匹配模块，解决 BLEU 忽视召回率的问题：
+\begin{equation}
+    \text{METEOR} = F_{\text{mean}} \cdot (1 - \text{Pen})
+\end{equation}
+其中 $F_{\text{mean}} = \frac{10PR}{R + 9P}$（偏向召回率的调和平均），片段化惩罚 $\text{Pen} = 0.5 \cdot (c/u_m)^3$ 会惩罚非连续匹配（$c$ = chunk 数量，$u_m$ = 匹配到的 unigram 数量）。
+
+\subsection{困惑度}
+\label{perplexity}
+
+困惑度衡量语言模型预测留出文本序列 $w_1, w_2, \ldots, w_T$ 的能力：
+\begin{equation}
+    \text{PPL}(w_{1:T}) = \exp\!\left(-\frac{1}{T}\sum_{t=1}^{T} \log P_\theta(w_t \mid w_{1:t-1})\right)
+\end{equation}
+
+较低困惑度表示更好的预测性能。困惑度适合在相同分词和测试集上比较模型，但不能直接在使用不同词表或分词器的模型之间比较。出于评估目的，困惑度最适合作为基本合理性检查，并用于检测分布漂移。
+
+\subsection{代码的 Pass@k}
+\label{passk-for-code}
+
+对于代码生成，功能正确性通过对测试用例执行生成代码来衡量。pass@$k$ 指标~\cite{chen2021evaluating}估计在 $k$ 个生成样本中至少有一个通过全部测试的概率：
+\begin{equation}
+    \text{pass@}k = \mathbb{E}_{\text{problems}}\!\left[1 - \frac{\binom{n-c}{k}}{\binom{n}{k}}\right]
+\end{equation}
+其中 $n$ 是每个问题生成的样本总数，$c$ 是通过的样本数量。这个无偏估计器避免了朴素估计器的高方差（朴素估计器会正好采样 $k$ 个解并检查是否有任何一个通过）。实践中通常生成 $n = 200$ 个样本，并报告 pass@1、pass@10、pass@100。
+
+\begin{examplebox}[Pass@k 计算]
+\begin{lstlisting}[style=pythonstyle]
+import numpy as np
+from scipy.special import comb
+
+def pass_at_k(n: int, c: int, k: int) -> float:
+    """Unbiased estimator for pass@k.
+
+    Args:
+        n: total samples generated per problem
+        c: number of samples that pass all tests
+        k: number of samples to consider
+    """
+    if n - c < k:
+        return 1.0
+    return 1.0 - comb(n - c, k, exact=True) / comb(n, k, exact=True)
+
+# Example: 200 samples, 15 pass, compute pass@1, pass@10, pass@100
+for k in [1, 10, 100]:
+    score = pass_at_k(n=200, c=15, k=k)
+    print(f"pass@{k}: {score:.4f}")
+# pass@1:   0.0750
+# pass@10:  0.5391
+# pass@100: 0.9999
+\end{lstlisting}
+\end{examplebox}
+
+\subsection{Exact Match 与 F1}
+\label{exact-match-and-f1}
+
+对于抽取式问答（例如 SQuAD），两个标准指标是：
+
+\begin{itemize}
+  \item \textbf{Exact Match（EM）：}二元指标，表示预测答案字符串经过归一化（小写化、移除冠词和标点）后，是否与任一黄金答案完全匹配。
+  \item \textbf{Token-level F1：}将预测答案和黄金答案视为 token 袋，并计算 F1 分数：
+\begin{equation}
+        F1 = \frac{2 \cdot |\text{pred} \cap \text{gold}|}{|\text{pred}| + |\text{gold}|}
+\end{equation}
+\end{itemize}
+
+在多答案场景中，报告所有黄金答案上的最大 F1。
+
+\begin{table}[ht!]
+\centering
+\caption{生成指标摘要：适用性和关键属性。}
+\begin{tabular}{@{}lp{3.5cm}p{3.5cm}p{6cm}@{}}
+\toprule
+\textbf{指标} & \textbf{任务} & \textbf{是否无参考} & \textbf{与人工相关性} \\
+\midrule
+BLEU & 翻译 & 否 & 低--中 \\
+ROUGE & 摘要 & 否 & 中 \\
+BERTScore & 通用 NLG & 否 & 高 \\
+METEOR & 翻译 & 否 & 中--高 \\
+Perplexity & LM 质量 & 是 & 低 \\
+Pass@k & 代码生成 & 否（测试） & 极高 \\
+Exact Match & 抽取式 QA & 否 & 极高 \\
+Token F1 & 抽取式 QA & 否 & 高 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{智能体式任务指标}
+\label{subsec:agentic-metrics}
+
+智能体式 LLM 在环境中运行，执行动作序列，并且必须完成多步任务。标准生成指标并不充分；智能体式评估需要能捕捉任务完成情况、效率以及中间步骤质量的指标。
+
+\subsection{任务成功率}
+\label{task-success-rate}
+
+智能体式任务的主要指标是任务成功率（task success rate，TSR）：智能体达成指定目标状态的任务比例：
+\begin{equation}
+    \text{TSR} = \frac{1}{|\mathcal{T}|} \sum_{\tau \in \mathcal{T}} \mathbf{1}[\text{goal}(\tau) \text{ achieved}]
+\end{equation}
+
+目标达成通常由确定性 oracle 验证（例如检查数据库状态、文件系统状态或测试用例执行）。对于有部分得分的任务，可以定义分级成功指标：
+\begin{equation}
+    \text{TSR}_{\text{graded}} = \frac{1}{|\mathcal{T}|} \sum_{\tau \in \mathcal{T}} \text{score}(\tau) \in [0, 1]
+\end{equation}
+
+\subsection{轨迹效率}
+\label{trajectory-efficiency}
+
+成功的智能体应当尽量少做不必要的动作来完成任务。轨迹效率衡量最优轨迹长度与智能体实际轨迹长度的比值：
+\begin{equation}
+    \eta = \frac{L^*}{L_{\text{agent}}}
+\end{equation}
+其中 $L^*$ 是最短成功轨迹的长度（由 oracle 或人类专家计算），$L_{\text{agent}}$ 是智能体采取的动作数量。$\eta \in (0, 1]$，其中 $\eta = 1$ 表示最优效率。对于失败轨迹，$\eta = 0$。
+
+一个互补指标是\emph{冗余率}：不出现在任何最优轨迹中的智能体动作比例。
+
+\subsection{工具使用准确率}
+\label{tool-use-accuracy}
+
+对于调用外部工具（API、代码解释器、搜索引擎）的智能体，工具使用准确率衡量工具调用的正确性：
+\begin{equation}
+    \text{TUA} = \frac{\text{\# correct tool calls}}{\text{\# total tool calls}}
+\end{equation}
+如果满足以下条件，则工具调用是正确的：（a）选择了正确工具，（b）参数有效，且（c）在轨迹中的适当位置发起调用。若工具选择正确但参数错误，可以给予部分得分。
+
+\subsection{多步推理准确率}
+\label{multi-step-reasoning-accuracy}
+
+对于需要推理链的任务（例如多跳问答、数学问题求解），步骤级准确率衡量正确推理步骤所占比例：
+\begin{equation}
+    \text{SRA} = \frac{1}{|\mathcal{T}|} \sum_{\tau \in \mathcal{T}} \frac{1}{|S_\tau|} \sum_{s \in S_\tau} \mathbf{1}[s \text{ is correct}]
+\end{equation}
+其中 $S_\tau$ 是轨迹 $\tau$ 中的推理步骤集合。步骤正确性可以由过程奖励模型（PRM）或人工标注验证。
+
+\subsection{SWE-bench 方法论}
+\label{swe-bench-methodology}
+
+SWE-bench~\cite{jimenez2024swebench} 在真实软件工程任务上评估 LLM：给定 GitHub issue 描述和代码库，模型必须生成能解决该 issue 的 patch。评估流程如下：
+
+\begin{enumerate}
+  \item 向模型提供 issue 描述和相关代码上下文。
+  \item 模型生成 patch（unified diff 格式）。
+  \item 将 patch 应用到代码库。
+  \item 执行代码库测试套件；如果所有测试通过，则任务成功。
+\end{enumerate}
+
+主要指标是 \textbf{\% Resolved}：生成 patch 通过所有测试的 issue 比例。SWE-bench Verified 是一个由人工标注者验证为可解决且无歧义的 500 题精选子集。SWE-bench Lite 是一个 300 题子集，用于更快评估。
+
+\begin{keybox}[SWE-bench 关键统计（截至 2024 年）]
+\begin{itemize}
+  \item \textbf{完整基准：}来自 12 个热门 Python 仓库的 2,294 个任务。
+  \item \textbf{最佳开源智能体：}$\sim$43\% 已解决（SWE-bench Verified）。
+  \item \textbf{人类表现：}$\sim$87\% 已解决（每个任务 15 分钟）。
+  \item \textbf{评估成本：}基于 API 的模型约为每个任务 $\sim$\$0.25。
+\end{itemize}
+\end{keybox}
+
+\subsection{WebArena 方法论}
+\label{webarena-methodology}
+
+WebArena~\cite{zhou2024webarena} 在沙盒浏览器环境中的真实网页导航任务上评估智能体。该基准包含跨五类 Web 应用（电子商务、社交论坛、协作开发、内容管理和地图）的 812 个任务。评估方式如下：
+
+\begin{itemize}
+  \item \textbf{功能评估：}通过检查应用状态验证任务结果（例如“商品是否已加入购物车？”、“帖子是否已创建？”）。
+  \item \textbf{基于 URL 的评估：}对于导航任务，将最终 URL 与期望 URL 比较。
+  \item \textbf{基于程序的评估：}自定义 evaluator 脚本检查复杂条件（例如“价格是否低于 \$50？”）。
+\end{itemize}
+
+主要指标是任务成功率。人类表现约为 78\%；最先进智能体约达到 35--45\%。
+
+\begin{table}[ht!]
+\centering
+\caption{智能体式评估基准比较。}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lp{3cm}p{3.2cm}p{3.2cm}p{3.5cm}@{}}
+\toprule
+\textbf{基准} & \textbf{领域} & \textbf{\# 任务} & \textbf{评估方法} & \textbf{SOTA（\%）} \\
+\midrule
+SWE-bench & 软件工程 & 2,294 & 测试执行 & $\sim$43 \\
+SWE-bench Lite & 软件工程 & 300 & 测试执行 & $\sim$50 \\
+WebArena & Web 导航 & 812 & 状态/URL/程序 & $\sim$40 \\
+ALFWorld~\cite{shridhar2021alfworld} & 家务任务 & 3,553 & 模拟器状态 & $\sim$90 \\
+AgentBench~\cite{liu2023agentbench} & 多领域 & 1,091 & 任务特定 & $\sim$45 \\
+\bottomrule
+\end{tabular}
+}
+\end{table}
+
+\section{LLM-as-Judge}
+\label{subsec:llm-as-judge}
+
+LLM-as-judge~\cite{zheng2023judging} 使用能力强的 LLM 来评估其他（或同一个）LLM 的输出。这种方法可以在没有人工标注的情况下扩展到大型评估集，并能为判断提供详细理由。
+
+\subsection{设置与 Prompt 模板}
+\label{setup-and-prompt-templates}
+
+向 judge 呈现一个 prompt、一个或多个模型响应，以及一套评估 rubric。常见格式有三种：
+
+\paragraph{逐点评分。}
+\label{pointwise-scoring.}
+
+judge 为单个响应分配绝对分数：
+
+\begin{examplebox}[逐点评分 Judge Prompt]
+\begin{lstlisting}[style=pythonstyle]
+POINTWISE_PROMPT = """
+You are an expert evaluator. Rate the following response on a scale
+of 1-10 for helpfulness, accuracy, and clarity.
+
+[Question]
+{question}
+
+[Response]
+{response}
+
+Provide your evaluation in the following format:
+Reasoning: <step-by-step analysis>
+Score: <integer from 1 to 10>
+"""
+\end{lstlisting}
+\end{examplebox}
+
+\paragraph{成对比较。}
+\label{pairwise-comparison.}
+
+judge 比较两个响应并选择更好的一个：
+
+\begin{examplebox}[成对比较 Judge Prompt]
+\begin{lstlisting}[style=pythonstyle]
+PAIRWISE_PROMPT = """
+You are an expert evaluator. Compare the two responses below and
+determine which is better. Consider helpfulness, accuracy, and
+depth of explanation.
+
+[Question]
+{question}
+
+[Response A]
+{response_a}
+
+[Response B]
+{response_b}
+
+Output exactly one of: [[A]], [[B]], or [[C]] (tie).
+Reasoning: <your analysis>
+Verdict: <[[A]], [[B]], or [[C]]>
+"""
+\end{lstlisting}
+\end{examplebox}
+
+\paragraph{参考答案引导评分。}
+\label{reference-guided-scoring.}
+
+向 judge 提供参考答案，并让它相对于参考答案为响应评分。这对于事实型任务尤其有用，因为 judge 可能并不具备可靠知识。
+
+\subsection{位置偏差缓解}
+\label{position-bias-mitigation}
+
+LLM judge 会表现出\emph{位置偏差}：系统性偏好出现在特定位置（第一个或最后一个）的响应。这种偏差可能高达 10--15 个百分点。缓解策略包括：
+
+\begin{enumerate}
+  \item \textbf{交换增强：}按两种顺序评估每一对响应（A vs.~B 和 B vs.~A）。接受一致判断；将不一致判断记录为平局。
+  \item \textbf{校准提示：}明确指示 judge：“Your evaluation should not be influenced by the order in which the responses are presented.”
+  \item \textbf{集成判断：}使用多个具有不同位置顺序的 judge，并聚合它们的判定。
+  \item \textbf{强制思维链：}要求 judge 在下判定前先给出详细理由，从而减少对位置这类表面线索的依赖。
+\end{enumerate}
+
+\begin{warningbox}[冗长偏差]
+LLM judge 也会表现出冗长偏差：即使额外内容无关或重复，也会系统性偏好更长响应。为缓解这一点，可以指示 judge 惩罚不必要的长度，并关注信息质量而非数量。另一种做法是在判断前将响应截断到固定长度。
+\end{warningbox}
+
+\subsection{多 Judge 小组}
+\label{multi-judge-panels}
+
+单个 judge 可能存在系统性偏差。由不同模型家族组成的 judge 小组可以提供更稳健的评估。给定 $J$ 个 judge，其判定为 $v_1, \ldots, v_J \in \{A, B, \text{tie}\}$，小组判定由多数投票确定。小组一致率为：
+\begin{equation}
+    \text{Agreement} = \frac{1}{\binom{J}{2}} \sum_{i < j} \mathbf{1}[v_i = v_j]
+\end{equation}
+
+对于三 judge 小组，一致判定（三者都同意）被视为高置信度；2--1 分歧视为中等置信度；三方平局视为低置信度。
+
+\subsection{LLM Judge 的一致性指标}
+\label{agreement-metrics-for-llm-judges}
+
+为验证 LLM judge，需要在留出集上将其判定与人工标注比较。关键指标包括：
+
+\begin{itemize}
+  \item \textbf{一致率：}judge 与人工一致的样本比例。
+  \item \textbf{Cohen's $\kappa$：}机会校正一致性（公式~\ref{eq:cohens-kappa}）。
+  \item \textbf{Spearman's $\rho$：}judge 分数与人工分数之间的秩相关，适用于有序评分。
+  \item \textbf{Kendall's $\tau$：}另一种秩相关指标，对平局更稳健。
+\end{itemize}
+
+如果一个 judge 在代表性样本上与人工标注者达到 $\kappa > 0.6$ 且一致率 $> 80\%$，通常认为它是可靠的。
+
+\subsection{G-Eval 框架}
+\label{g-eval-framework}
+
+G-Eval~\cite{liu2023geval} 是一个结构化的 LLM 评估框架，它使用思维链提示和 token 概率加权来产生更可靠的分数。该框架包括：
+
+\begin{enumerate}
+  \item \textbf{生成评估步骤：}提示 LLM 为评估任务生成详细 rubric（例如“List the steps you would take to evaluate the coherence of a summary”）。
+  \item \textbf{用概率加权评分：}对于每个分值 $s \in \{1, 2, 3, 4, 5\}$，从 judge 模型获得对应的对数概率：
+\[
+\log P_\theta(s \mid \text{prompt, steps, response})
+\]
+最终分数是概率加权平均：
+\begin{equation}
+        \text{G-Eval score} = \sum_{s=1}^{5} s \cdot \frac{e^{\log P_\theta(s)}}{\sum_{s'=1}^{5} e^{\log P_\theta(s')}}
+\end{equation}
+  \item \textbf{归一化：}通过除以最高分，将分数映射到 $[0, 1]$。
+\end{enumerate}
+
+相比直接提示，G-Eval 与人工判断的相关性更高，尤其适用于连贯性和一致性这类细粒度维度，因为概率加权会捕捉 judge 的不确定性，而不是强制离散选择。
+
+\begin{intuitionbox}[为什么 G-Eval 有效]
+标准提示要求 judge 输出单个 token（例如 “4”），这会丢弃模型的不确定性。G-Eval 读取所有评分 token 上的概率分布，相当于计算 judge 信念下的期望分数。这类似于使用后验分布的均值，而不是众数。
+\end{intuitionbox}
+
+\section{评估陷阱}
+\label{subsec:eval-pitfalls}
+
+即使精心设计的评估流程也可能产生误导性结果。本节整理最常见的失效模式。
+
+\subsection{基准污染}
+\label{benchmark-contamination}
+
+当评估数据出现在模型训练集中时，就会发生基准污染；这种出现可以是直接的（逐字包含），也可以是间接的（改写或语义相似内容）。受污染模型会获得虚高分数，无法反映真实泛化能力。
+
+\paragraph{检测方法：}
+\label{detection-methods}
+
+\begin{itemize}
+  \item \textbf{$n$-gram 重叠：}计算与训练语料存在高 $n$-gram 重叠（例如 ROUGE-L $> 0.8$）的评估样本比例。
+  \item \textbf{成员推断：}使用成员推断攻击估计每个评估样本是否在训练集中的概率。
+  \item \textbf{Canary 字符串：}在评估样本中嵌入唯一、随机生成的字符串，并检查模型是否能补全它们。
+  \item \textbf{时间留出：}使用模型训练截止日期之后创建的评估数据。
+\end{itemize}
+
+\paragraph{缓解：}
+\label{mitigation}
+
+\begin{itemize}
+  \item 维护一个从不公开发布的私有测试集。
+  \item 定期用新样本刷新基准。
+  \item 报告训练数据截止日期和去污染流程。
+\end{itemize}
+
+\subsection{对基准过拟合}
+\label{overfitting-to-benchmarks}
+
+即使没有直接污染，模型也可能通过反复评估和超参数调优而被隐式优化到特定基准上。这是一种\emph{自适应过拟合}：基准会把信息泄漏到模型开发决策中。
+
+\begin{warningbox}[基准生命周期]
+随着研究社区围绕某个基准不断优化，该基准的效用会随时间下降。MMLU~\cite{hendrycks2021measuring} 曾经是具有挑战性的世界知识测试，如今已有模型接近人类表现，但这些模型仍会在新颖知识任务上失败。新基准应被视为临时信号来源，而不是永久真值。
+\end{warningbox}
+
+\subsection{评估中的 Goodhart 定律}
+\label{goodharts-law-in-evaluation}
+
+Goodhart 定律指出：\emph{“当一项指标本身变成了目标，它便不再是一个好指标。”}（原文：\emph{“When a measure becomes a target, it ceases to be a good measure.”}）~\cite{goodhart1984problems} 在 LLM 评估中，这表现为几种形式：
+
+\begin{itemize}
+  \item \textbf{奖励黑客：}用 RLHF 训练的模型学会利用奖励模型，而不是真正改进。模型可能学会生成冗长、听起来很自信的响应，这类响应在奖励模型上得分很高，但事实上是错误的。
+  \item \textbf{指标钻空子：}为最大化 BLEU 或 ROUGE 而微调的模型，可能生成在这些指标上得分很高、却对人类不那么有用的输出。
+  \item \textbf{Judge 钻空子：}用 LLM-as-judge 反馈训练的模型，可能学到 judge 的偏差（例如冗长偏差），而不是真正提高质量。
+\end{itemize}
+
+\begin{keybox}[抵御 Goodhart 定律]
+\begin{enumerate}
+  \item \textbf{指标多样性：}使用来自不同家族的多个指标；能在某一个指标上钻空子的模型，通常不太可能同时钻所有指标的空子。
+  \item \textbf{留出评估：}保留一批专门的评估指标，既不用于训练，也不参与模型选择。
+  \item \textbf{人工抽查：}定期抽样模型输出进行人工审阅，且不依赖自动指标。
+  \item \textbf{对抗性评估：}主动探测自动指标遗漏的失效模式。
+  \item \textbf{外在验证：}定期用外在结果验证内在指标。
+\end{enumerate}
+\end{keybox}
+
+\subsection{其他陷阱}
+\label{additional-pitfalls}
+
+\paragraph{Prompt 敏感性。}
+\label{prompt-sensitivity.}
+
+LLM 表现可能会因为评估 prompt 的细小变化而剧烈波动（例如加入 “Think step by step”，或改变答案格式）。应始终报告使用的确切 prompt，并考虑在多个 prompt 变体上评估。
+
+\paragraph{聚合伪影。}
+\label{aggregation-artefacts.}
+
+对难度水平和分数分布不同的任务取平均，可能产生误导性的聚合指标。一个擅长简单任务但无法完成困难任务的模型，可能与一个表现均匀的模型拥有相同平均分。
+
+\paragraph{人工评估中的选择偏差。}
+\label{selection-bias-in-human-evaluation.}
+
+人工评估者并不是最终用户的随机样本。众包平台上的标注者与目标用户群体相比，可能具有不同偏好、文化背景和领域知识。
+
+\paragraph{评估--部署不匹配。}
+\label{evaluationdeployment-mismatch.}
+
+评估 prompt 通常比真实用户查询更短、更干净、格式更规范。一个在基准 prompt 上表现良好的模型，在生产中嘈杂、含糊、多轮的对话里可能显著退化。
+
+\begin{questionbox}[评估设计的关键问题]
+在部署评估流程前，先问：
+
+\begin{enumerate}
+  \item 评估指标是否与部署目标一致？
+  \item 评估数据是否能代表目标分布？
+  \item 是否已经评估污染和过拟合风险？
+  \item 是否为所有指标报告置信区间？
+  \item 评估是否可复现（固定随机种子、版本化 prompt、公开测试集）？
+  \item 是否已经用人工判断或外在结果验证评估？
+\end{enumerate}
+\end{questionbox}

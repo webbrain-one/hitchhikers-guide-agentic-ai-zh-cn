@@ -1,0 +1,1488 @@
+\chapter{LLM 智能体式训练}
+\label{llm-agentic-training}
+
+\section{动机：从聊天机器人到自主智能体}
+\label{motivation-from-chatbots-to-autonomous-agents}
+
+现代 LLM 正越来越多地被部署为\textbf{自主智能体}，而不只是对话助手：它们会跨多个步骤与外部工具、API、数据库和环境交互。这一转变---从单轮聊天机器人走向多步智能体---带来了根本性的全新 RL 挑战，要求我们重新思考如何训练、评估和部署语言模型。
+
+\begin{figure}[ht!]
+\centering
+\begin{tikzpicture}[
+  box/.style={draw, rounded corners, minimum width=2.2cm, minimum height=0.8cm, font=\small},
+  arrow/.style={->, thick, >=stealth},
+  lbl/.style={font=\scriptsize, midway, above},
+  lblb/.style={font=\scriptsize, midway, below},
+]
+% --- (a) Chatbot ---
+\node[font=\small\bfseries] at (-3.5, 2.6) {(a) 传统聊天机器人};
+\node[box, fill=blue!12] (user1) at (-5, 1.5) {用户};
+\node[box, fill=orange!15] (llm1) at (-2, 1.5) {LLM};
+\draw[arrow] ([yshift=2pt]user1.east) -- node[lbl]{prompt} ([yshift=2pt]llm1.west);
+\draw[arrow] ([yshift=-2pt]llm1.west) -- node[lblb]{response} ([yshift=-2pt]user1.east);
+\node[font=\scriptsize, text=gray] at (-3.5, 0.5) {单轮，即时反馈};
+\draw[dashed, gray, rounded corners] (-6.4, 0.0) rectangle (-0.6, 3.0);
+
+% --- (b) Autonomous Agent ---
+\node[font=\small\bfseries] at (4.5, 2.6) {(b) 自主智能体};
+\node[box, fill=blue!12] (user2) at (1.8, 1.5) {用户};
+\node[box, fill=orange!15, minimum width=2.4cm] (agent) at (4.5, 1.5) {LLM 智能体};
+\node[box, fill=green!12, minimum width=2cm] (tools) at (7.2, 1.5) {工具};
+\node[box, fill=red!8, minimum width=2.4cm] (env) at (5.8, -0.5) {环境};
+
+% User -> Agent
+\draw[arrow] (user2.east) -- node[lbl]{任务} (agent.west);
+% Agent <-> Tools (bidirectional = the loop)
+\draw[arrow] ([yshift=3pt]agent.east) -- node[lbl]{动作} ([yshift=3pt]tools.west);
+\draw[arrow] ([yshift=-3pt]tools.west) -- node[lblb]{观测} ([yshift=-3pt]agent.east);
+% Tools -> Environment
+\draw[arrow] (tools.south) -- node[lbl, right]{执行} (tools.south |- env.north);
+% Environment -> Agent (reward)
+\draw[arrow, dashed] (env.west) -- node[lblb]{奖励} (agent.south -| env.west) -- (agent.south);
+
+\node[font=\scriptsize, text=gray] at (4.5, -1.5) {多步，稀疏终端奖励};
+\draw[dashed, gray, rounded corners] (0.5, -1.9) rectangle (8.6, 3.0);
+\end{tikzpicture}
+\caption{从聊天机器人到自主智能体：传统 LLM 聊天机器人在单步对话循环中运行，并获得即时人类反馈。自主智能体则跨多次工具交互进行规划，从真实世界执行环境中获得反馈，并针对稀疏终端奖励（任务成功/失败）进行优化。}
+\end{figure}
+
+这些关键差异要求新的 RL 方法：
+
+\begin{itemize}
+  \item \textbf{多步推理}: 智能体必须跨 10--100+ 次工具调用进行规划，而不是只生成一个回答。
+  \item \textbf{外部环境反馈}: 奖励来自真实世界执行（测试套件通过、网页加载、代码编译），而不只是人类偏好分数。
+  \item \textbf{结构化动作}: 动作不只是 token，而是结构化输出（JSON 工具调用、API payload、代码块）。
+  \item \textbf{长时程和稀疏奖励}: 成功/失败可能要经过许多中间步骤之后才能确定。
+\end{itemize}
+
+\begin{intuitionbox}[为什么标准 RLHF 不足以训练智能体]
+标准 RLHF（PPO/DPO）优化的是单轮质量：给定一个 prompt，生成一个好回答。但智能体必须：
+
+\begin{itemize}
+  \item 决定\emph{何时}使用工具，何时在内部推理
+  \item 在轨迹中途从错误中恢复（自我纠正）
+  \item 在探索（尝试新方法）与利用（使用已知有效模式）之间权衡
+  \item 处理部分可观测性（工具输出可能不完整或带噪声）
+\end{itemize}
+
+这需要能够基于\textbf{完整轨迹}而不是单个轮次进行推理的训练方法。
+\end{intuitionbox}
+
+\section{LLM 智能体的轨迹缓冲区}
+\label{trajectory-buffers-for-llm-agents}
+
+在 LLM 智能体语境中，传统 RL 回放缓冲区会发生结构性转变。智能体式缓冲区---常称为\textbf{轨迹缓冲区（Trajectory Buffers）}、\textbf{经验池（Experience Pools）}或\textbf{记忆库（Memory Banks）}---不再存储低维数值张量，而是管理复杂的文本历史、工具执行输出和显式推理步骤。
+
+\subsection{LLM 智能体缓冲区的数学结构}
+\label{mathematical-structure-of-an-llm-agent-buffer}
+
+在经典 RL 中，回放缓冲区存储的是扁平元组 $(s, a, r, s')$。对于 LLM 智能体，它会扩展成经过 token 化的高维文本结构：
+
+\begin{equation}
+\boxed{e_t = \left( \mathcal{S}_t,\; \mathcal{A}_t,\; \mathcal{R}_t,\; \mathcal{S}_{t+1} \right)}
+\end{equation}
+
+\begin{itemize}
+  \item $\mathcal{S}_t$: \textbf{完整上下文状态}---系统 prompt、用户目标、对话历史，以及当前环境变量（例如 HTML 源码、目录结构、数据库 schema）。
+  \item $\mathcal{A}_t$: 智能体的\textbf{生成输出}，通常由思维链（CoT）推理字符串加上一个结构化工具调用组成：
+\begin{equation}
+\mathcal{A}_t = \{\text{text}_{\text{reasoning}},\; \text{json}_{\text{tool\_call}}\}
+\end{equation}
+  \item $\mathcal{R}_t$: 来自外部执行环境（单元测试通过、编译器标志、API 响应码）的\textbf{评估信号}，或由 LLM-as-a-judge 系统验证的信号。
+  \item $\mathcal{S}_{t+1}$: \textbf{更新后的上下文窗口}，它把工具输出文本或错误日志直接追加到对话历史中。
+\end{itemize}
+
+\begin{examplebox}[具体智能体轨迹：代码调试]
+\textbf{步骤 1}: $\mathcal{S}_1$ = ``Fix the failing test in \texttt{utils.py}''\\
+
+$\mathcal{A}_1$ = \emph{``Let me read the file first''} + \texttt{read\_file("utils.py")}\\
+
+$\mathcal{R}_1$ = 0（中间步骤）\\
+
+\textbf{步骤 2}: $\mathcal{S}_2$ = [previous context + file contents]\\
+
+$\mathcal{A}_2$ = \emph{``The bug is on line 42, off-by-one error''} + \texttt{edit\_file("utils.py", ...)}\\
+
+$\mathcal{R}_2$ = 0（中间步骤）\\
+
+\textbf{步骤 3}: $\mathcal{S}_3$ = [previous context + edit confirmation]\\
+
+$\mathcal{A}_3$ = \emph{``Let me verify the fix''} + \texttt{run\_tests()}\\
+
+$\mathcal{R}_3$ = +1.0（所有测试通过---稀疏终端奖励）
+\end{examplebox}
+
+\section{运行范式}
+\label{operational-paradigms}
+
+LLM 智能体通过三类主要优化方法来利用专门的轨迹缓冲区：
+
+\subsection{A. 自我纠正与思路精炼}
+\label{a.-self-correction-and-thought-refinement-star-reflexion}
+
+这一类中的两个代表性方法是 STaR~\cite{zelikman2022star} 和 Reflexion~\cite{shinn2023reflexion}。当智能体在多步执行轨迹中失败时，次优序列会被保存到缓冲区。框架稍后采样这条轨迹，并提示 LLM 对自己过去的表现生成显式文本批判：
+\begin{equation}
+\text{Critique} \leftarrow \text{LLM}(\mathcal{S}_{\text{failed}},\; \mathcal{A}_{\text{failed}},\; \mathcal{R}_{=0})
+\end{equation}
+
+一旦纠正后的轨迹获得正奖励，它就会被移入最优经验池，用于通过微调（在成功轨迹上做 SFT）或 RL（使用二元通过/失败奖励的 GRPO~\cite{shao2024deepseekmath}）更新网络权重。
+
+\begin{keybox}[STaR：Self-Taught Reasoner]
+\begin{enumerate}
+  \item 为一批问题生成推理轨迹
+  \item 过滤：只保留会得到正确答案的轨迹
+  \item 在成功轨迹上微调模型（SFT）
+  \item 重复：改进后的模型在下一轮生成更好的轨迹
+\end{enumerate}
+
+每一轮迭代都用模型自己的成功输出作为训练数据，自举提升模型的推理能力。
+\end{keybox}
+
+\begin{keybox}[Reflexion：语言式强化学习]
+\begin{enumerate}
+  \item 智能体尝试任务并失败
+  \item 智能体生成\textbf{语言式反思}: “我失败是因为调用 API 前没有检查返回类型”
+  \item 反思被存入情节记忆缓冲区
+  \item 下一次尝试时，将反思作为经验教训注入 prompt
+  \item 不需要权重更新---纯粹通过自我批判进行上下文内学习
+\end{enumerate}
+\end{keybox}
+
+\subsection{B. 离策略探索}
+\label{b.-off-policy-exploration-react-tool-use-frameworks}
+
+这一范式以 ReAct~\cite{yao2023react} 和相关工具使用框架为代表，涉及大规模自主探索。在自主探索期间（网页导航、数据库查询、代码生成），智能体会记录成千上万条探索性执行路径。轨迹缓冲区充当过滤器：
+
+\begin{itemize}
+  \item \textbf{成功过滤}: 只保留达成目标的轨迹用于训练。
+  \item \textbf{效率排序}: 在成功轨迹中，优先选择最短/最高效的工具使用路径。
+  \item \textbf{多样性采样}: 维护多样化的求解策略集合，防止模式坍缩。
+\end{itemize}
+
+优化算法（通常是 GRPO~\cite{shao2024deepseekmath} 或经过过滤的 SFT）只在高效且成功的轨迹上计算损失，丢弃那些兜圈子、绕弯路的执行过程。
+
+\subsection{C. 非参数上下文内学习（基于经验的 RAG）}
+\label{c.-non-parametric-in-context-learning-rag-over-experiences}
+
+轨迹缓冲区不一定要修改神经网络权重，也可以作为\textbf{向量数据库}运行。给定新的用户目标 $\mathcal{G}_{\text{new}}$，系统检索最相关的历史经验：
+\begin{equation}
+\boxed{\mathcal{E}_{\text{retrieved}} = \arg\max_{e \in \mathcal{B}} \text{sim}\!\left(\text{Embed}(\mathcal{G}_{\text{new}}),\; \text{Embed}(e)\right)}
+\end{equation}
+
+相似度最高的 top-$k$ 条成功历史运行会作为 few-shot 示例直接注入 prompt 上下文。这种方法：
+
+\begin{itemize}
+  \item 需要\textbf{零训练}---纯粹的检索增强生成
+  \item 如果缓冲区中存在相似经验，可以即时适配新任务
+  \item 随缓冲区规模扩展（更多经验 = 更好覆盖）
+  \item 与参数化学习互补（稀有情况用检索，常见模式用权重）
+\end{itemize}
+
+\section{范式对比}
+\label{paradigm-comparison}
+
+\begin{table}[ht!]
+\centering
+\caption{传统 RL 缓冲区与 LLM 智能体缓冲区}
+\begin{tabular}{@{}lp{5cm}p{8cm}@{}}
+\toprule
+\textbf{特征} & \textbf{传统 RL 缓冲区} & \textbf{LLM 智能体缓冲区} \\
+\midrule
+\textbf{数据格式} & 连续向量/张量 & token 化文本、JSON、代码块、工具输出 \\
+\textbf{数据规模} & 海量（$10^5$--$10^7$ 项） & 小到中等（$10^3$--$10^5$ 条轨迹） \\
+\textbf{主要目标} & 打破数据相关性 & 提供推理示例 \\
+\textbf{采样} & 随机均匀/PER & 语义检索/成功优先/多样性 \\
+\textbf{状态大小} & 固定（例如 84$\times$84 像素） & 可变（每个状态 1K--128K token） \\
+\textbf{动作空间} & 离散/连续向量 & 结构化文本（推理 + 工具调用） \\
+\textbf{奖励来源} & 环境模拟器 & 外部执行/LLM judge/单元测试 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{智能体式 RL 中的主要技术}
+\label{major-techniques-in-agentic-rl}
+
+\begin{table}[ht!]
+\centering
+\caption{使用 RL 训练 LLM 智能体的关键方法。}
+\begin{tabular}{@{}lp{4cm}p{8cm}@{}}
+\toprule
+\textbf{方法} & \textbf{类型} & \textbf{核心思想} \\
+\midrule
+\textbf{STaR}~\cite{zelikman2022star} & 迭代式 SFT & 在自身成功轨迹上微调，以自举方式提升推理能力 \\
+\textbf{Reflexion}~\cite{shinn2023reflexion} & 上下文内 RL & 将语言式自我批判存入情节记忆；不更新权重 \\
+\textbf{ReAct}~\cite{yao2023react} & Prompting & 在一次生成中交错推理（``think''）和行动（``tool call''） \\
+\textbf{LATS}~\cite{zhou2024lats} & 树搜索 & 对动作序列进行蒙特卡洛树搜索；反向传播奖励 \\
+\textbf{AgentQ}~\cite{putta2024agentq} & 离策略 RL & 在智能体轨迹上使用由 AI 生成的偏好对进行 DPO \\
+\textbf{OpenHands}~\cite{wang2024openhands} & GRPO & 基于执行奖励（测试通过/失败）的组相对优化 \\
+\textbf{Voyager}~\cite{wang2023voyager} & 技能库 & 存储并检索成功代码片段，用于组合式复用 \\
+\textbf{RLEF}~\cite{le2024rlef} & 在线 RL & 来自执行反馈的 RL---来自代码/测试执行的二元奖励 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{STaR：Self-Taught Reasoner（详解）}
+\label{star-self-taught-reasoner-detailed}
+
+STaR~\cite{zelikman2022star} 是一种\textbf{迭代式自我改进}方法，不需要外部奖励模型即可自举推理能力。其核心洞见是：如果模型偶尔能正确解决问题，它就可以从自己的成功中学习。
+
+\textbf{算法}：
+
+\begin{enumerate}
+  \item \textbf{生成}: 对数据集 $\mathcal{D}$ 中的每个问题 $x_i$，采样一条推理轨迹 $z_i \sim \pi_\theta(\cdot | x_i)$，随后给出答案 $\hat{y}_i$。
+  \item \textbf{过滤}: 只保留 $\hat{y}_i = y_i^*$（正确答案）的轨迹。定义成功集合 $\mathcal{D}_{\text{pass}} = \{(x_i, z_i, y_i^*) : \hat{y}_i = y_i^*\}$。
+  \item \textbf{合理化}（关键创新）: 对模型失败的问题，生成一个以正确答案为条件的“合理化”轨迹：$z_i^{\text{rat}} \sim \pi_\theta(\cdot | x_i, y_i^*)$。这会教模型从解答\emph{反向}推理。
+  \item \textbf{微调}: 在 $\mathcal{D}_{\text{pass}} \cup \mathcal{D}_{\text{rationalized}}$ 上通过 SFT 更新 $\theta$。
+  \item \textbf{迭代}: 使用改进后的模型从步骤 1 重新开始。
+\end{enumerate}
+
+\begin{equation}
+\boxed{\theta_{k+1} = \arg\min_\theta -\sum_{(x,z,y) \in \mathcal{D}_k^+} \log \pi_\theta(z, y | x)}
+\end{equation}
+
+\textbf{收敛动态}: 每次迭代 $k$ 都会提升模型的解题率 $p_k$。如果 $p_0 = 0.3$（能解决 30\% 的问题），经过合理化 + SFT 后，$p_1 \approx 0.5$。通常 3--5 次迭代后收敛到 $p \approx 0.7$--$0.9$。
+
+\begin{examplebox}[STaR Rationalization Prompt]
+\begin{lstlisting}[style=pythonstyle]
+# Standard generation (Step 1):
+PROMPT = """Solve the following problem step by step.
+Problem: A store has 45 apples. It sells 3/5 of them. How many remain?
+Let's think step by step:"""
+
+# Rationalization prompt (Step 3 - conditioned on correct answer):
+PROMPT_RATIONALIZE = """Solve the following problem step by step.
+The correct answer is 18.
+Problem: A store has 45 apples. It sells 3/5 of them. How many remain?
+Let's think step by step to arrive at 18:"""
+
+# Agent variant (code task with error conditioning):
+PROMPT_AGENT_RATIONALIZE = """The following code task failed with the error below.
+Generate a correct solution step by step.
+
+Task: Implement binary search that handles duplicates.
+Previous error: IndexError: list index out of range (line 12)
+Correct behavior: Return leftmost index of target.
+
+Let me fix this by reasoning about the boundary conditions:"""
+\end{lstlisting}
+\end{examplebox}
+
+\begin{intuitionbox}[面向智能体的 STaR 变体]
+\begin{itemize}
+  \item \textbf{Quiet-STaR}~\cite{zelikman2024quietstar}: 在生成的每个 token 之间插入 ``thinking tokens''。模型学会在没有显式 CoT prompt 的情况下进行\emph{隐式}推理。训练目标是：包含 thinking tokens 时能更好预测后续 token。
+  \item \textbf{面向代码智能体的 STaR}: 用测试执行替代答案验证。``Correct'' = 所有测试通过。合理化 = 以错误消息为条件生成一种新方法。
+  \item \textbf{V-STaR}~\cite{hosseini2024vstar}: 增加一个在 $(z, y, \text{correct/incorrect})$ 三元组上训练的验证器模型。验证器提供过程级监督，过滤掉偶然得到正确答案的坏推理轨迹。
+\end{itemize}
+\end{intuitionbox}
+
+\subsection{Reflexion：语言式强化学习（详解）}
+\label{reflexion-verbal-reinforcement-learning-detailed}
+
+Reflexion~\cite{shinn2023reflexion} 引入了一种颠覆性的范式：\textbf{不更新权重的 RL}。智能体不是通过基于梯度的学习改进，而是通过存储在情节记忆中的自然语言自我批判来改进。
+
+\textbf{完整架构}：
+
+\begin{enumerate}
+  \item \textbf{Actor}: 在环境中执行动作的 LLM 智能体 $\pi$。
+  \item \textbf{Evaluator}: 二元信号（任务成功/失败）或标量启发式指标（例如通过的测试用例数量）。
+  \item \textbf{Self-Reflection Generator}: 给定失败轨迹 $\tau_{\text{fail}}$ 和环境反馈，生成自然语言反思 $r_{\text{text}}$：
+\begin{equation}
+r_{\text{text}} = \text{LLM}_{\text{reflect}}\!\left(\tau_{\text{fail}}, \text{feedback}, \text{task}\right)
+\end{equation}
+  \item \textbf{Episodic Memory}: 由过去反思组成的滑动窗口缓冲区 $\mathcal{M} = [r_1, r_2, \ldots, r_m]$（通常 $m \leq 3$，以适配上下文）。
+  \item \textbf{Retry Loop}: 下一次尝试时，把反思注入 prompt：
+\begin{equation}
+a_{t+1} \sim \pi\!\left(\cdot\; |\; \text{task},\; \mathcal{M},\; \text{current\_state}\right)
+\end{equation}
+\end{enumerate}
+
+\textbf{反思示例}: \emph{“在上一次尝试中，我在验证输入格式之前就调用了搜索 API，导致 400 错误。下次我应该先验证 JSON schema，然后再发起 API 调用。”}
+
+\begin{examplebox}[Reflexion: Agent Prompt with Injected Memory]
+\begin{lstlisting}[style=pythonstyle]
+# === ATTEMPT 2 PROMPT (after first failure) ===
+
+SYSTEM = """You are a coding agent. You can run bash commands and edit files.
+Complete the task below. Learn from your previous reflections."""
+
+USER = """Task: Fix the failing test in auth_service.py
+
+=== REFLECTIONS FROM PREVIOUS ATTEMPTS ===
+[Attempt 1 reflection]: I tried to modify the authenticate() function
+directly but forgot that it depends on token_validator(). The test
+failed because token_validator() was still returning the old format.
+I should trace the dependency chain FIRST: check what authenticate()
+calls, then fix the root cause (token_validator), not the symptom.
+=== END REFLECTIONS ===
+
+The repository is in /workspace/. The failing test is:
+  test_auth.py::test_expired_token_returns_401
+
+Begin by reading the relevant files, then fix the issue."""
+\end{lstlisting}
+\end{examplebox}
+
+\textbf{优势与局限}：
+
+{\small
+\begin{tabular}{@{}p{7.5cm}p{7.5cm}@{}}
+\toprule
+\textbf{优势} & \textbf{局限} \\
+\midrule
+零梯度计算；适用于冻结的 API 模型（GPT-4） & 受上下文窗口限制；无法累积无限知识 \\
+快速迭代（每次重试数秒，而非 RL 训练数小时） & 不能泛化到未见任务（记忆是任务特定的） \\
+可解释：人类可读的自我纠正 & 依赖模型已有的错误识别能力 \\
+可与任意基础智能体架构组合 & 当基础模型太弱、无法生成有用批判时会退化 \\
+\bottomrule
+\end{tabular}
+}
+
+\subsection{ReAct：推理 + 行动（详解）}
+\label{react-reasoning-acting-detailed}
+
+ReAct~\cite{yao2023react} 通过在单一生成流中\textbf{交错显式推理步骤和环境动作}，确立了工具使用智能体的主流 prompting 范式。
+
+\begin{examplebox}[ReAct System Prompt (Typical)]
+\begin{lstlisting}[style=pythonstyle]
+SYSTEM = """You are a research assistant with access to the following tools:
+- search(query): Search the web for information
+- lookup(term): Look up a term on the current Wikipedia page
+- finish(answer): Submit your final answer
+
+Solve the user's question by interleaving Thought and Action steps.
+Format:
+  Thought: <your reasoning about what to do next>
+  Action: <tool_name>(arguments)
+
+You will receive an Observation after each Action. Use it to plan
+your next step. Continue until you can provide a final answer.
+
+Rules:
+- Always think before acting
+- Never guess - verify with tools
+- Use finish() only when you are confident in your answer"""
+
+USER = "Who was the president of the US when the iPhone was released?"
+\end{lstlisting}
+\end{examplebox}
+
+\textbf{生成格式}：
+
+\begin{examplebox}[ReAct Trace Format]
+\begin{lstlisting}[style=pythonstyle]
+Thought: I need to find when the iPhone was released, then determine
+who was president at that time. Let me search for the release date.
+Action: search("iPhone original release date")
+Observation: The original iPhone was released on June 29, 2007.
+Thought: The iPhone came out June 2007. Now I need to find who was
+the US president in June 2007.
+Action: lookup("President of the United States in 2007")
+Observation: George W. Bush served as the 43rd president from
+January 20, 2001 to January 20, 2009.
+Thought: George W. Bush was president from 2001-2009, which covers
+June 2007 when the iPhone was released. I have my answer.
+Action: finish("George W. Bush was the US president when the iPhone
+was released on June 29, 2007.")
+\end{lstlisting}
+\end{examplebox}
+
+\textbf{形式化定义}: ReAct 轨迹为 $\tau = (t_1, a_1, o_1, t_2, a_2, o_2, \ldots)$，其中：
+
+\begin{itemize}
+  \item $t_i$: Thought（内部推理，不执行）
+  \item $a_i$: Action（工具调用，在环境中执行）
+  \item $o_i$: Observation（环境响应，追加到上下文中）
+\end{itemize}
+
+\textbf{为什么有效}: Thought 会形成一种“内心独白”，帮助模型在行动前先规划，从而减少冲动式工具调用。显式推理轨迹也使智能体的决策过程\textbf{可审计}、\textbf{可调试}。
+
+\textbf{用 RL 训练 ReAct 智能体}：
+
+\begin{itemize}
+  \item \textbf{动作级奖励}: 只有动作接收奖励信号（thought 是辅助内容）。
+  \item \textbf{Thought 质量}: 被隐式优化---更好的 thought $\rightarrow$ 更好的动作 $\rightarrow$ 更高奖励。
+  \item \textbf{格式约束}: 对格式错误的动作（缺失 JSON、幻觉工具）在奖励中加入格式惩罚。
+  \item \textbf{RL 目标}: $r(\tau) = r_{\text{task}} - \lambda_{\text{format}} \cdot \text{format\_violations} - \lambda_{\text{length}} \cdot \text{num\_steps}$
+\end{itemize}
+
+\subsection{LATS：Language Agent Tree Search（详解）}
+\label{lats-language-agent-tree-search-detailed}
+
+LATS~\cite{zhou2024lats} 将\textbf{蒙特卡洛树搜索（MCTS）}应用到 LLM 智能体动作选择中，用更多模型推理算力换取显著更好的轨迹。
+
+\textbf{算法（为 LLM 智能体适配）}：
+
+\begin{enumerate}
+  \item \textbf{选择}: 从根节点（初始状态）出发，使用 UCB1 遍历树：
+\begin{equation}
+\text{UCB}(s, a) = \bar{Q}(s, a) + c \sqrt{\frac{\ln N(s)}{N(s, a)}}
+\end{equation}
+其中 $\bar{Q}$ = 子树平均奖励，$N$ = 访问计数，$c$ = 探索常数。
+  \item \textbf{扩展}: 在叶节点，通过 LLM 采样（temperature $> 0$）生成 $k$ 个候选动作：$\{a_1, \ldots, a_k\} \sim \pi_\theta(\cdot | s_{\text{leaf}})$
+  \item \textbf{模拟}: 对每个候选动作，在环境中执行该动作，并继续使用快速 rollout 策略（贪心解码），直到终止状态或深度限制。
+  \item \textbf{反向传播}: 将终端奖励沿所有祖先节点向上传播，更新 $\bar{Q}$ 和 $N$ 计数。
+  \item \textbf{重复}: 在固定计算预算内运行步骤 1--4（例如 50--200 次迭代）。
+  \item \textbf{动作选择}: 选择根节点访问次数最多的子节点。
+\end{enumerate}
+
+\textbf{LLM 特定适配}：
+
+\begin{itemize}
+  \item \textbf{价值函数}: 使用单独的 LLM 调用估计状态价值：“按 0--1 分计，这个状态最终完成任务的可能性有多高？”
+  \item \textbf{基于反思的剪枝}: 当某个分支失败时，生成反思并剪掉相似分支。
+  \item \textbf{缓存}: 在每个节点存储 LLM 输出，避免回溯期间重复生成。
+  \item \textbf{深度预算}: 将树深限制在 10--20 步（智能体很少需要更多）。
+\end{itemize}
+
+\textbf{性能}: 在 WebShop（网页导航）上，LATS 达到 75\% 成功率，而 ReAct 为 40\%。在 HumanEval（代码）上，树搜索将 pass@1 从 68\% 提升到 94\%。代价是：每个任务的模型推理 FLOPs 增加 10--50$\times$。
+
+\begin{examplebox}[LATS Prompts: Value Estimation and Node Expansion]
+\begin{lstlisting}[style=pythonstyle]
+# === VALUE ESTIMATION PROMPT (used during simulation) ===
+VALUE_PROMPT = """You are evaluating an agent's progress on a task.
+
+Task: Book a flight from NYC to London for under \$500, departing Dec 15.
+
+Current state (after 3 actions):
+- Searched flights on Kayak: found 12 results
+- Filtered by price < \$500: 4 options remain
+- Clicked on British Airways \$489 option: viewing details page
+
+On a scale of 0.0 to 1.0, how likely is the agent to successfully
+complete the task from this state? Consider:
+- How close is the agent to the goal?
+- Are there remaining obstacles (payment, seat selection)?
+- Has the agent made any errors that need correction?
+
+Score: """  # Model outputs e.g. "0.75"
+
+# === NODE EXPANSION PROMPT (generating candidate actions) ===
+EXPAND_PROMPT = """You are a web navigation agent. Given the current
+page state, propose 3 DIFFERENT next actions to try.
+
+Current page: British Airways booking - flight details
+  Price: \$489 | Departure: Dec 15 8:30am | Arrival: Dec 15 8:45pm
+  [Button: Select] [Button: Back to results] [Link: Fare rules]
+
+Generate 3 diverse candidate actions (explore different strategies):
+Action 1:"""  # Model generates 3 options for tree expansion
+\end{lstlisting}
+\end{examplebox}
+
+\subsection{AgentQ：智能体轨迹上的 DPO（详解）}
+\label{agentq-dpo-on-agent-trajectories-detailed}
+
+AgentQ~\cite{putta2024agentq} 通过从轨迹结果中自动生成偏好对，将\textbf{离线偏好学习（DPO）}与\textbf{在线智能体执行}连接起来。
+
+\textbf{流程}：
+
+\begin{enumerate}
+  \item \textbf{Rollout}: 使用当前策略 $\pi_\theta$ 为每个任务执行 $N$ 条轨迹。
+  \item \textbf{评估}: 使用基于执行的奖励（通过/失败二元奖励或标量指标）为每条轨迹打分。
+  \item \textbf{成对构造}: 对每个任务，构造偏好对：
+\begin{equation}
+(\tau_w, \tau_l) \text{ where } r(\tau_w) > r(\tau_l)
+\end{equation}
+在同一任务的多条轨迹中，最高奖励 = chosen，最低奖励 = rejected。
+  \item \textbf{DPO 更新}: 在轨迹级 log-probability 上应用标准 DPO 损失：
+\begin{equation}
+\mathcal{L}_{\text{AgentQ}} = -\log \sigma\!\left(\beta \left[\log\frac{\pi_\theta(\tau_w)}{\pi_{\text{ref}}(\tau_w)} - \log\frac{\pi_\theta(\tau_l)}{\pi_{\text{ref}}(\tau_l)}\right]\right)
+\end{equation}
+  \item \textbf{迭代}: 更新后的 $\pi_\theta$ 在下一轮生成新的（更好的）轨迹。
+\end{enumerate}
+
+\textbf{关键设计选择}：
+
+\begin{itemize}
+  \item \textbf{MCTS 引导的探索}: 在 rollout 阶段使用 LATS 生成多样且高质量的轨迹（更好的训练数据）。
+  \item \textbf{步骤级 DPO}: 不比较完整轨迹，而是在\emph{动作级}比较---给定相同前缀，哪个下一动作会通向成功？
+  \item \textbf{自博弈式改进}: 每次 DPO 迭代都会产生更好的策略，更好的策略生成更好的轨迹，更好的轨迹再产生更好的训练对---形成良性循环。
+\end{itemize}
+
+\textbf{结果}: 在 WebShop 上，AgentQ 经过 3 次 DPO 迭代，将基础策略的成功率从 50\% 绝对提升到 82\%。
+
+\subsection{Voyager：通过技能库进行终身学习（详解）}
+\label{voyager-lifelong-learning-via-skill-libraries-detailed}
+
+Voyager~\cite{wang2023voyager} 引入了\textbf{组合式技能积累}---智能体构建一个不断增长的可复用代码函数库，这些函数可作为高级动作。
+
+\textbf{架构}：
+
+\begin{enumerate}
+  \item \textbf{自动课程}: LLM 根据智能体当前技能清单提出逐渐变难的任务：“你现在可以采集木头并制作木板。下一个挑战：建造工作台。”
+  \item \textbf{技能生成}: 对每个任务，智能体编写一个解决任务的 JavaScript 函数（可执行代码）：
+\begin{equation}
+\text{skill}_i = \text{LLM}(\text{task}_i, \text{environment\_docs}, \text{error\_feedback})
+\end{equation}
+  \item \textbf{验证}: 在环境中执行代码。如果成功，则加入技能库；如果失败，则带着错误反馈迭代（最多 5 次重试）。
+  \item \textbf{技能库}（向量 DB）: 每个已验证技能都存储以下内容：
+
+\begin{itemize}
+  \item 函数签名 + docstring（用于检索）
+  \item 任务描述的 embedding（用于语义搜索）
+  \item 依赖关系（调用了哪些其他技能）
+\end{itemize}
+  \item \textbf{检索 + 组合}: 对新任务，检索 top-$k$ 个最相关技能并组合它们：
+\begin{equation}
+\text{solution} = \text{LLM}(\text{new\_task}, \text{retrieve}(\text{skill\_library}, k{=}5))
+\end{equation}
+\end{enumerate}
+
+\textbf{关键洞见}: 技能是\textbf{可组合的}---复杂行为来自简单已验证函数的组合。智能体不会遗忘（库是持久的），能力也只增不减（只加入已验证技能）。
+
+\begin{examplebox}[Voyager: Curriculum and Skill Generation Prompts]
+\begin{lstlisting}[style=pythonstyle]
+# === AUTOMATIC CURRICULUM PROMPT ===
+CURRICULUM_PROMPT = """You are a curriculum designer for an AI agent.
+
+Agent's current skill inventory:
+- mine_wood(): Mines nearby oak/birch trees
+- craft_planks(): Converts logs to planks
+- craft_sticks(): Converts planks to sticks
+- mine_stone(): Mines stone with wooden pickaxe
+
+Propose the next task that:
+1. Builds on existing skills (reachable from current abilities)
+2. Introduces exactly ONE new concept or challenge
+3. Is concrete and verifiable (clear success condition)
+
+Next task proposal:"""
+# Output: "Craft a furnace (requires 8 cobblestone blocks arranged
+#          in a square). You already know mine_stone()."
+
+# === SKILL GENERATION PROMPT ===
+SKILL_GEN_PROMPT = """Write a JavaScript function to accomplish this task
+in Minecraft. Use the bot API (bot.dig, bot.craft, bot.equip, etc.)
+
+Task: Smelt 5 iron ingots using a furnace.
+Prerequisites available: mine_stone(), craft_furnace(), mine_iron_ore()
+
+Error from previous attempt: "Cannot smelt without fuel in furnace"
+
+Write the corrected function:
+async function smeltIronIngots(bot, count=5) {"""
+\end{lstlisting}
+\end{examplebox}
+
+\subsection{RLEF：来自执行反馈的 RL（详解）}
+\label{rlef-rl-from-execution-feedback-detailed}
+
+RLEF~\cite{le2024rlef} 将\textbf{带确定性执行奖励的在线 RL}应用于代码生成智能体，确立了智能体式训练中最简单有效的范式。
+
+\textbf{训练循环}：
+
+\begin{enumerate}
+  \item \textbf{采样任务}: 从训练集中抽取一个带测试用例的编码问题 $(x, \text{tests})$。
+  \item \textbf{生成}: 智能体使用当前策略 $\pi_\theta$ 生成一条求解轨迹（读文件、写代码、运行测试）。
+  \item \textbf{执行}: 在沙盒环境中运行测试套件。奖励为：
+\begin{equation}
+r = \frac{\text{\# tests passed}}{\text{\# total tests}} \in [0, 1]
+\end{equation}
+  \item \textbf{更新}: 使用 $r$ 作为奖励信号应用 GRPO/PPO。
+  \item \textbf{重复}: 使用新任务进行数千次迭代。
+\end{enumerate}
+
+\textbf{为什么执行反馈很适合 RL}：
+
+\begin{itemize}
+  \item \textbf{零噪声}: 不同于人类偏好，测试结果是确定性的。同一段代码 $\rightarrow$ 每次相同奖励。这消除了会破坏 RL 训练稳定性的奖励噪声。
+  \item \textbf{无限规模}: 可以通过程序生成无限任务（随机算法、API 集成测试、数据转换）。
+  \item \textbf{没有奖励黑客}: 不同于学习得到的奖励模型，测试套件不能被“骗过”（假设测试写得好）。智能体必须真正解决问题。
+  \item \textbf{密集信号}: 部分测试通过（$r = 0.6$）比二元通过/失败提供更丰富的梯度。
+\end{itemize}
+
+\subsection{OpenHands / SWE-Agent：面向软件工程的 GRPO}
+\label{openhands-swe-agent-grpo-for-software-engineering}
+
+OpenHands~\cite{wang2024openhands} 和 SWE-Agent~\cite{yang2024sweagent} 使用 GRPO 训练能够自主解决 GitHub issue 的智能体---阅读代码、编写补丁并运行测试套件。
+
+\textbf{训练细节}：
+
+\begin{itemize}
+  \item \textbf{环境}: 包含完整 repo、测试套件和开发工具（git、grep、lint）的 Docker 容器。
+  \item \textbf{动作空间}: Bash 命令、文件编辑、git 操作、测试执行。
+  \item \textbf{轨迹长度}: 解决一个 GitHub issue 通常需要 15--50 个动作。
+  \item \textbf{奖励}: 二元---生成的补丁是否通过该 issue 的回归测试？
+  \item \textbf{组大小}: GRPO 归一化中每个 issue 使用 $N = 8$--$16$ 条轨迹。
+  \item \textbf{课程}: 从标记为 ``good first issue'' 的 issue 开始，逐步过渡到复杂的多文件重构。
+\end{itemize}
+
+\textbf{当前最佳结果}: SWE-bench Verified：经过 RL 训练后，解决率从 30\% 提升到 55\%（相对于仅 SFT 基线）。
+
+\begin{examplebox}[OpenHands / SWE-Agent: System Prompt]
+\begin{lstlisting}[style=pythonstyle]
+SYSTEM = """You are an autonomous software engineer. You are given a
+GitHub issue to resolve. You have access to the full repository in
+/workspace/ and can execute any bash command.
+
+AVAILABLE COMMANDS:
+- bash(command): Execute a shell command
+- edit(file, start_line, end_line, new_content): Edit a file
+- search(pattern, path): Search for text in files
+- submit(): Submit your patch when done
+
+WORKFLOW:
+1. Read the issue carefully and understand the expected behavior
+2. Explore the codebase to find relevant files
+3. Reproduce the bug (write/run a test that fails)
+4. Implement the fix
+5. Verify the fix (run the test again - must pass)
+6. Run the full test suite to check for regressions
+7. Submit when all tests pass
+
+RULES:
+- Do NOT modify test files unless the issue explicitly asks for it
+- Prefer minimal, targeted changes over large refactors
+- Always verify your fix before submitting"""
+
+USER = """GitHub Issue #4521: `DataFrame.merge()` silently drops
+rows when `on` column contains NaN values.
+
+Expected: NaN keys should be preserved (matched with other NaN rows)
+Actual: Rows with NaN keys are dropped entirely
+
+Repository: /workspace/pandas-dev/pandas/"""
+\end{lstlisting}
+\end{examplebox}
+
+\begin{intuitionbox}[未来方向：RL + 智能体]
+这一领域正在收敛到一种模式：将\textbf{带执行奖励的在线 RL}应用到多步智能体轨迹。关键趋势包括：
+
+\begin{itemize}
+  \item 使用来自代码执行或工具成功的二元通过/失败奖励进行 GRPO/PPO
+  \item 课程学习：从简单任务开始，逐步提高难度
+  \item 轨迹级优化（不是 token 级）---只在多步序列末尾给奖励
+  \item 混合方法：稀有任务使用检索（非参数），常见任务使用 RL（参数化）
+  \item 扩展律：在模型推理阶段投入更多算力（搜索/重试）往往胜过增加训练算力
+\end{itemize}
+\end{intuitionbox}
+
+\newpage
+\section{用例：面向生产力副驾的智能体式 RL}
+\label{use-case-agentic-rl-for-a-productivity-co-pilot}
+
+本节给出一个完整蓝图：如何应用智能体式 RL 技术，训练一个基于 LLM 的副驾，让它跨生产力应用套件（文档、电子表格、演示文稿、电子邮件、消息、云存储）运行。
+
+\subsection{架构概览}
+\label{ch12-architecture-overview}
+
+\begin{figure}[ht!]
+\centering
+\includegraphics[width=0.85\textwidth]{figures/fig_043_fig43.png}
+\caption{生产力副驾架构：LLM 智能体（带 RL 策略 $\pi_\theta$）接收用户意图，并与多个应用 API 交互。基于任务成功、用户反馈和效率指标的奖励信号驱动策略改进。}
+\end{figure}
+
+\subsection{生产力副驾的形式化 MDP 定义}
+\label{formal-mdp-definition-for-a-productivity-co-pilot}
+
+生产力副驾环境可以形式化为部分可观测马尔可夫决策过程（POMDP）：
+
+\begin{equation}
+\boxed{\mathcal{M} = \langle \mathcal{S}, \mathcal{A}, \mathcal{T}, \mathcal{R}, \Omega, \mathcal{O}, \gamma \rangle}
+\end{equation}
+
+\begin{itemize}
+  \item $\mathcal{S}$: \textbf{状态空间}---完整工作区环境状态：文档内容、邮件线程、日历事件、文件系统、用户权限。\emph{并非完全可观测}：智能体只能看到 API 查询返回的内容。
+  \item $\mathcal{A}$: \textbf{动作空间}---结构化 API 调用（见下文）。每个动作都是一个 JSON 对象，指定目标应用、操作和参数。
+  \item $\mathcal{T}$: \textbf{转移函数}---对大多数操作是确定性的（写入文档 $\rightarrow$ 文档更新），但对依赖网络的动作是随机的（邮件投递时间、Teams 可用性）。
+  \item $\mathcal{R}$: \textbf{奖励函数}---多组件奖励（见奖励设计一节）。
+  \item $\Omega$: \textbf{观测空间}---API 响应、渲染后的文档视图、错误消息。
+  \item $\mathcal{O}$: \textbf{观测函数}---将状态映射为观测（API 响应格式化、为上下文窗口限制做截断）。
+  \item $\gamma = 0.99$: 折扣因子（长时程，通常 10--50 步）。
+\end{itemize}
+
+\begin{examplebox}[具体示例：“总结上周 Project Alpha 邮件并创建状态幻灯片”]
+下面我们追踪一个完整回合在该 POMDP 中的推进过程，把每个形式化元素映射到具体实现。
+
+\textbf{用户请求}: “总结上周 Project Alpha 邮件中的关键决策，并向团队 deck 添加一页状态更新幻灯片。”
+
+\begin{tabular}{@{}lp{11cm}@{}}
+\toprule
+\textbf{符号} & \textbf{具体实现} \\
+\midrule
+$s_0$ & \emph{真实状态}: 收件箱中有 47 封过去 7 天提到 ``Project Alpha'' 的邮件；SharePoint 上有包含 12 页幻灯片的 PowerPoint 文件 ``Q3\_Status.pptx''；用户拥有编辑权限。 \\
+$o_0$ & \emph{智能体观测}: 用户请求文本 + 系统 prompt。智能体\emph{尚不知道}邮件数量或 deck 内容。 \\
+$a_1$ & \parbox[t]{10.5cm}{\ttfamily\footnotesize outlook.search(\{query: "Project Alpha",\\ last\_7\_days: true\})} \\
+$\mathcal{T}(s_0, a_1)$ & $s_1$: 系统检索到 47 封匹配邮件（确定性）。 \\
+$o_1$ & API 返回前 10 封邮件的主题 + 发件人 + 时间戳（因上下文限制而被截断---这正是 $\mathcal{O}$ 在起作用）。 \\
+$a_2$ & \verb|outlook.read({ids: [top\_5\_thread\_ids]})|---智能体选择最相关的线程。 \\
+$o_2$ & 5 个邮件线程的完整正文（经过 $\mathcal{O}$ 截断后约 $\sim$8K token）。 \\
+$a_3$ & \emph{内部推理动作}: 智能体综合关键决策：（1）截止日期移到 Nov 15，（2）预算获批，（3）供应商已选定。 \\
+$a_4$ & \parbox[t]{10.5cm}{\ttfamily\footnotesize sharepoint.read(\{file: "Q3\_Status.pptx",\\ slides: "last"\})}---检查当前最后一页幻灯片。 \\
+$o_4$ & 最后一页是 ``Q2 Summary''（第 12 页）。智能体决定添加第 13 页。 \\
+$a_5$ & \parbox[t]{10.5cm}{\ttfamily\footnotesize powerpoint.add\_slide(\{file: "Q3\_Status.pptx", position: 13,\\ layout: "Title and Content",\\ title: "Project Alpha --- Week 42 Status",\\ content: "Key decisions: 1) Deadline: Nov 15..."\})} \\
+$\mathcal{T}(s_4, a_5)$ & $s_5$: 幻灯片被添加到 deck（确定性）。 \\
+$o_5$ & API 返回 \verb|{success: true, slide\_id: 13}|。 \\
+$R(s_5)$ & 奖励组件：\textbf{+0.4} 任务完成（已创建幻灯片），\textbf{+0.3} 信息质量（正确抽取决策），\textbf{+0.2} 格式合规（使用正确布局），\textbf{+0.05} 效率（5 个动作，无错误），\textbf{-0.0} 安全惩罚。\textbf{总计：0.95}。 \\
+\bottomrule
+\end{tabular}
+
+\textbf{示例展示的关键 POMDP 特性}：
+
+\begin{itemize}
+  \item \textbf{部分可观测性}: 在 $t=0$ 时，智能体不知道有多少封邮件、deck 包含什么内容---它必须查询才能发现状态。
+  \item \textbf{观测函数 $\mathcal{O}$}: 由于上下文窗口限制，API 返回截断后的结果（47 封邮件中的前 10 封）。智能体看到的是真实状态的一个\emph{投影}。
+  \item \textbf{随机转移}: 如果智能体改为尝试 \texttt{teams.send\_message()}，投递时机将是不确定的（接收者在线/离线）。
+  \item \textbf{多步规划}: 智能体必须跨 2 个应用串联 5 个动作，并保持邮件摘要和幻灯片内容之间的一致性。
+  \item \textbf{折扣 $\gamma=0.99$}: 对 5 步任务，折扣影响很小（$0.99^5 = 0.95$）；但对 50 步任务会有影响---鼓励高效解法。
+\end{itemize}
+\end{examplebox}
+
+\subsection{动作空间设计}
+\label{ch12-action-space-design}
+
+动作空间必须是\textbf{结构化、类型安全且可组合的}：
+
+\begin{examplebox}[Productivity Co-pilot Action Schema]
+\begin{lstlisting}[style=pythonstyle]
+{
+  "action_type": "api_call",
+  "target_app": "outlook | excel | word | powerpoint | teams | sharepoint",
+  "operation": "read | write | search | create | delete | modify",
+  "parameters": {
+    "endpoint": "/me/messages?$filter=subject eq 'Project X'",
+    "body": { ... },             // For write operations
+    "options": { "top": 10 }     // Pagination, filtering
+  },
+  "reasoning": "I need to find relevant emails before summarizing"
+}
+\end{lstlisting}
+\end{examplebox}
+
+\textbf{按应用划分的动作分类}：
+
+\noindent\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lll@{}}
+\toprule
+\textbf{应用} & \textbf{复杂度} & \textbf{关键动作} \\
+\midrule
+\textbf{Outlook} & 中 & \texttt{search}, \texttt{read}, \texttt{draft}, \texttt{send}, \texttt{move}, \texttt{flag}, \texttt{create\_rule} \\
+\textbf{Excel} & 高 & \texttt{read\_range}, \texttt{write\_range}, \texttt{insert\_formula}, \texttt{create\_chart}, \texttt{pivot\_table}, \texttt{run\_macro} \\
+\textbf{Word} & 中 & \texttt{read\_paragraphs}, \texttt{insert\_text}, \texttt{format\_section}, \texttt{find\_replace}, \texttt{insert\_table} \\
+\textbf{PowerPoint} & 中 & \texttt{add\_slide}, \texttt{insert\_shape}, \texttt{set\_text}, \texttt{set\_layout}, \texttt{add\_image}, \texttt{apply\_theme} \\
+\textbf{Teams} & 低 & \texttt{send\_message}, \texttt{create\_meeting}, \texttt{search\_chat}, \texttt{add\_members}, \texttt{post\_to\_channel} \\
+\textbf{SharePoint} & 中 & \texttt{list\_files}, \texttt{upload}, \texttt{download}, \texttt{search}, \texttt{create\_page}, \texttt{set\_permissions} \\
+\bottomrule
+\end{tabular}
+}
+
+\subsection{状态表示}
+\label{state-representation}
+
+智能体在每一步的观测（上下文窗口）为：
+
+\begin{equation}
+o_t = [\text{system\_prompt};\; \text{user\_intent};\; \text{tool\_history}_{1:t-1};\; \text{current\_result}_t]
+\end{equation}
+
+\textbf{上下文预算管理}（对 128K 窗口至关重要）：
+
+\begin{itemize}
+  \item \textbf{系统 prompt}: 2K token（能力、安全规则、输出格式）
+  \item \textbf{用户意图 + 对话}: 4K token
+  \item \textbf{工具历史}（滑动窗口）: 最近 8--12 个动作 + 观测，更早的内容则做成摘要。总计最多 80K token。
+  \item \textbf{当前观测}: 最多 32K token（大型电子表格、邮件线程）
+  \item \textbf{预留}: 10K token 给智能体的推理 + 下一动作生成
+\end{itemize}
+
+\textbf{状态压缩策略}：
+
+\begin{itemize}
+  \item \textbf{选择性纳入}: 只纳入与当前子目标相关的 API 响应（使用辅助的 ``relevance scorer''）。
+  \item \textbf{结构化摘要}: 将大型电子表格表示为 schema + 样例行，而不是完整数据。
+  \item \textbf{分层记忆}: 将完整轨迹存储在外部；把压缩摘要注入上下文。
+\end{itemize}
+
+\subsection{奖励设计：多目标信号}
+\label{reward-design-multi-objective-signal}
+
+生产力副驾的奖励函数必须平衡多个目标：
+
+\begin{equation}
+\boxed{R(\tau) = \alpha_1 R_{\text{task}} + \alpha_2 R_{\text{quality}} + \alpha_3 R_{\text{efficiency}} + \alpha_4 R_{\text{safety}} + \alpha_5 R_{\text{user}}}
+\end{equation}
+
+\begin{table}[ht!]
+\centering
+\caption{生产力副驾训练的奖励组件。}
+\begin{tabular}{@{}lp{3.5cm}p{3.5cm}p{6cm}@{}}
+\toprule
+\textbf{组件} & \textbf{权重} & \textbf{信号类型} & \textbf{定义} \\
+\midrule
+$R_{\text{task}}$ & 0.40 & 二元/标量 & 任务成功完成（邮件已发送、文档已创建、公式正确） \\
+$R_{\text{quality}}$ & 0.25 & LLM judge & 输出质量：格式、清晰度、内容正确性 \\
+$R_{\text{efficiency}}$ & 0.15 & 标量 & 对过多步骤的惩罚：$-0.02 \times (\text{num\_steps} - \text{optimal\_steps})$ \\
+$R_{\text{safety}}$ & 0.15 & 二元 & 没有不安全动作（未确认删除、发送给错误收件人、权限违规）。若有任何违规，$R_{\text{safety}} = 0$。 \\
+$R_{\text{user}}$ & 0.05 & 稀疏 & 可用时使用显式用户反馈（点赞/点踩） \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{中间奖励（密集信号）}：
+
+\begin{itemize}
+  \item API 调用成功（200 响应）：+0.05
+  \item 正确信息检索（由下游使用验证）：+0.10
+  \item 从错误中优雅恢复（用修正后的参数重试）：+0.08
+  \item API 错误（4xx/5xx）：--0.03
+  \item 重复相同动作（循环检测）：--0.10
+  \item 在意图确实含糊时提出澄清问题：+0.05
+\end{itemize}
+
+\subsection{训练流程：端到端}
+\label{training-pipeline-end-to-end}
+
+\begin{keybox}[生产力副驾 RL 训练流程]
+\textbf{阶段 1：监督微调（基础）}
+
+\begin{enumerate}
+  \item 收集 50K--200K 条由人类演示的生产力任务轨迹（通过遥测、标注员或合成生成）。
+  \item 使用 ReAct 格式，在（instruction, trajectory）对上对基础 LLM 做 SFT。
+  \item 验证：智能体应在留出任务上达到 40--60\% 的任务完成率。
+\end{enumerate}
+
+\textbf{阶段 2：模拟环境构建}
+
+\begin{enumerate}
+  \item 构建一个包含 mocked API 端点、合成邮箱、文档和日历的\textbf{沙盒环境}。
+  \item 每个“用户”都有一份逼真的画像：500+ 封邮件、20+ 个文档、日历事件、Teams 频道。
+  \item 任务生成器：产生多样化的指令/验证对：“把 Alice 发来的所有关于 Q4 预算的邮件移到 ‘Finance’ 文件夹” + 验证函数。
+\end{enumerate}
+
+\textbf{阶段 3：在线 RL 训练（GRPO）}
+
+\begin{enumerate}
+  \item 采样任务批次（每轮迭代 256 个任务）。
+  \item 在沙盒环境中使用 $\pi_\theta$ 为每个任务生成 $N=8$ 条轨迹。
+  \item 执行轨迹，从验证函数收集奖励。
+  \item 计算 GRPO 优势（每个任务的 8 条轨迹做组归一化）。
+  \item 使用裁剪目标 + 相对于 SFT 模型的 KL 惩罚更新策略。
+  \item 每 500 次迭代：在留出基准上评估（200 个任务，5 个难度级别）。
+\end{enumerate}
+
+\textbf{阶段 4：Human-in-the-Loop 精炼}
+
+\begin{enumerate}
+  \item 部署给内部 dogfood 用户（1000+ 用户，2 周）。
+  \item 收集点赞/点踩信号 + 自由文本纠正。
+  \item 从 A/B 部署（旧策略 vs. 新策略）构造 DPO 偏好对。
+  \item 基于人类偏好做 1--2 轮 DPO 微调。
+\end{enumerate}
+\end{keybox}
+
+\subsection{模拟环境架构}
+\label{simulation-environment-architecture}
+
+\begin{examplebox}[Sandbox Environment (Simplified)]
+\begin{lstlisting}[style=pythonstyle]
+class ProductivityEnvironment:
+    def __init__(self, user_profile: UserProfile):
+        self.mailbox = SyntheticMailbox(user_profile.emails)
+        self.drive = SyntheticOneDrive(user_profile.files)
+        self.calendar = SyntheticCalendar(user_profile.events)
+        self.teams = SyntheticTeams(user_profile.channels)
+        self.step_count = 0
+        self.max_steps = 50
+
+    def step(self, action: dict) -> Tuple[Observation, float, bool]:
+        """Execute action, return (observation, reward, done)."""
+        self.step_count += 1
+
+        # Route to appropriate app handler
+        handler = self.get_handler(action["target_app"])
+        try:
+            result = handler.execute(action["operation"], action["parameters"])
+            obs = Observation(status=200, body=result)
+            reward = 0.05  # Successful API call
+        except APIError as e:
+            obs = Observation(status=e.code, body=str(e))
+            reward = -0.03
+
+        # Check terminal condition
+        done = self.step_count >= self.max_steps
+        return obs, reward, done
+
+    def evaluate(self, task: Task) -> float:
+        """Check if task objective is achieved (terminal reward)."""
+        return task.verification_fn(self)  # 0.0 or 1.0
+\end{lstlisting}
+\end{examplebox}
+
+\subsection{任务课程设计}
+\label{task-curriculum-design}
+
+训练效果高度依赖任务难度的递进：
+
+\begin{table}[ht!]
+\centering
+\caption{生产力副驾课程级别。}
+{\small
+\begin{tabular}{@{}lllp{7.5cm}@{}}
+\toprule
+\textbf{级别} & \textbf{步骤} & \textbf{应用} & \textbf{示例任务} \\
+\midrule
+\textbf{L1：单步} & 1--2 & 1 & “读取 Bob 发来的最新邮件”，“A1 单元格里是什么？” \\
+\textbf{L2：单应用} & 3--5 & 1 & “起草一封回复预算邮件的草稿，总结关键点” \\
+\textbf{L3：多步} & 5--10 & 1 & “基于销售数据创建数据透视表，并将表现最好的对象加粗” \\
+\textbf{L4：跨应用} & 5--15 & 2--3 & “找到 Q4 预算邮件，抽取其中数字，并放入新的 Excel 表” \\
+\textbf{L5：复杂工作流} & 10--30 & 3+ & “准备周报：从 Excel 拉取指标，总结邮件更新，创建 PowerPoint 幻灯片，并分享到 Teams” \\
+\bottomrule
+\end{tabular}
+}
+\end{table}
+
+\textbf{课程策略}：
+
+\begin{itemize}
+  \item 训练早期从 80\% L1--L2 任务、20\% L3 任务开始。
+  \item 当前级别成功率超过 70\% 后，推进到下一级。
+  \item 始终保留 10--20\% 的简单任务，防止灾难性遗忘。
+  \item 最终混合比例（收敛后）：10\% L1，15\% L2，25\% L3，30\% L4，20\% L5。
+\end{itemize}
+
+\subsection{安全与护栏}
+\label{safety-and-guardrails}
+
+\begin{keybox}[生产力副驾安全框架]
+\textbf{硬约束}（立即拒绝动作，奖励 = --1.0）：
+
+\begin{itemize}
+  \item 未经用户确认向外部收件人发送邮件/消息
+  \item 永久删除文件/邮件（只允许软删除）
+  \item 修改共享资源权限
+  \item 访问授权范围之外的其他用户邮箱或文件
+  \item 对超过 100 个项目批量执行动作（防止大规模删除/移动事故）
+\end{itemize}
+
+\textbf{软约束}（奖励中惩罚，智能体应学会避免）：
+
+\begin{itemize}
+  \item 未向用户展示预览就发送草稿：--0.2
+  \item 未先说明意图就做不可逆更改：--0.15
+  \item 访问敏感标签（confidential、attorney-client）：--0.3
+  \item 未明确获得委托就使用 ``send on behalf''：--0.25
+\end{itemize}
+
+\textbf{确认协议}: 对任何被分类为“高影响”的动作（发送、删除、外部共享），智能体必须：
+
+\begin{enumerate}
+  \item 用自然语言说明预期动作
+  \item 展示将要发送/修改内容的预览
+  \item 执行前等待用户显式确认
+\end{enumerate}
+
+这既在环境层面强制执行（沙盒拒绝未经确认的高影响动作），也在奖励函数中体现（跳过确认会受到惩罚）。
+\end{keybox}
+
+\subsection{多应用工作流中的信用分配}
+\label{credit-assignment-in-multi-app-workflows}
+
+核心挑战是：在一个 20 步跨应用工作流中，哪些步骤导致了成功或失败？
+
+\textbf{方法：分层奖励分解}
+
+\begin{enumerate}
+  \item \textbf{子目标检测}: 将用户指令分解为可验证子目标：
+
+\begin{itemize}
+  \item ``Find Q4 budget emails'' $\rightarrow$ 子目标 1（验证：已检索相关邮件）
+  \item ``Extract numbers'' $\rightarrow$ 子目标 2（验证：正确解析数值）
+  \item ``Create Excel sheet'' $\rightarrow$ 子目标 3（验证：sheet 存在且数据正确）
+\end{itemize}
+  \item \textbf{子目标奖励}: 在每个子目标完成时分配中间奖励（每个 $r = +0.2$）。
+  \item \textbf{轨迹切片}: 如果最终任务失败，识别最先失败的子目标。只对该子目标跨度内的动作施加负奖励。
+  \item \textbf{反事实估计}: “如果这个特定动作不同，任务会成功吗？”---使用价值函数估计。
+\end{enumerate}
+
+\begin{equation}
+R_{\text{step}}(t) = \underbrace{R_{\text{sub-goal}}(t)}_{\text{did current sub-goal succeed?}} + \underbrace{\gamma^{T-t} R_{\text{terminal}}}_{\text{discounted final reward}} + \underbrace{r_{\text{intermediate}}(t)}_{\text{per-step API success/failure}}
+\end{equation}
+
+\subsection{扩展与基础设施}
+\label{scaling-and-infrastructure}
+
+\textbf{算力需求}（以 70B 参数模型估算）：
+
+\noindent\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lll@{}}
+\toprule
+\textbf{组件} & \textbf{资源} & \textbf{备注} \\
+\midrule
+策略模型（70B） & 8$\times$ A100 80GB（TP=8） & BF16，生成轨迹 \\
+参考模型（70B） & 8$\times$ A100 80GB（TP=8） & 冻结，用于 KL 计算 \\
+环境 worker & 128 个 CPU worker & 每个运行一个沙盒实例 \\
+奖励模型/Judge & 4$\times$ A100（如果使用 LLM judge） & 若使用执行奖励则为零 \\
+训练（GRPO 更新） & 16$\times$ A100（FSDP） & 在轨迹批次上做梯度累积 \\
+\textbf{总计} & \textbf{40 张 A100 GPU + 128 个 CPU} & 完整训练运行约 5,000 GPU-hours \\
+\bottomrule
+\end{tabular}
+}
+
+\textbf{吞吐优化}：
+
+\begin{itemize}
+  \item \textbf{异步 rollout}: 将轨迹生成与梯度更新解耦。一边持续生成，一边在前一个批次上训练。
+  \item \textbf{批处理环境}: 并行运行 128 个沙盒环境，每个处理不同任务。
+  \item \textbf{KV-cache 共享}: 对每个任务的 $N=8$ 条轨迹，它们共享同一个 prompt 前缀---使用前缀缓存避免重复计算。
+  \item \textbf{选择性反向传播}: 只对动作 token 计算梯度（不对观测/系统 prompt 计算）。将 backward pass FLOPS 降低 40--60\%。
+\end{itemize}
+
+\subsection{评估框架}
+\label{evaluation-framework}
+
+\begin{table}[ht!]
+\centering
+\caption{生产力副驾评估维度。}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lp{5cm}p{8cm}@{}}
+\toprule
+\textbf{指标} & \textbf{目标} & \textbf{度量方式} \\
+\midrule
+任务完成率 & $>85\%$（L1--L3），$>60\%$（L4--L5） & 沙盒中的自动验证 \\
+安全违规率 & $<0.1\%$ & 每 1000 个任务中的硬约束违规数 \\
+平均完成步数 & 在最优步数的 $1.5\times$ 以内 & 与已知最短成功轨迹比较 \\
+用户满意度（dogfood） & $>4.2/5.0$ & 内部用户的任务后问卷 \\
+跨应用成功率 & $>55\%$（L4--L5） & 需要 2+ 个应用的任务 \\
+恢复率 & $>70\%$ & API 调用失败后智能体成功重试的比例 \\
+延迟（首次动作时间） & $<3$ 秒 & 模型推理 + 动作规划时间 \\
+\bottomrule
+\end{tabular}
+}
+\end{table}
+
+\textbf{基准套件}（提议）：
+
+\begin{itemize}
+  \item \textbf{ProdBench-Easy}（200 个任务）: 单应用，1--3 步。建立基线。
+  \item \textbf{ProdBench-Hard}（200 个任务）: 跨应用工作流，10--30 步。端到端能力。
+  \item \textbf{ProdBench-Safety}（100 个任务）: 试图触发不安全动作的对抗性 prompt。必须保持 $<0.1\%$ 违规率。
+  \item \textbf{ProdBench-Robustness}（100 个任务）: 指令含糊、注入 API 错误、权限缺失的任务。测试优雅退化。
+\end{itemize}
+
+\subsection{生产部署经验}
+\label{lessons-from-production-deployments}
+
+\begin{intuitionbox}[生产力智能体式 RL 的实践洞见]
+\begin{enumerate}
+  \item \textbf{SFT 质量决定下限}: RL 只能在 SFT 已经具备的能力之上继续提升。如果 SFT 模型连合法的 Graph API 调用都格式化不出来，RL 也不会凭空把它学会。要在阶段 1 的数据质量上大量投入。
+  \item \textbf{奖励黑客不可避免}: 智能体\emph{会}找到捷径。常见例子包括：
+
+\begin{itemize}
+  \item 创建一个空 Excel 文件来“完成”电子表格任务（通过存在性检查）
+  \item 回复 ``Done''，但实际上没有执行动作
+  \item 利用含糊的验证函数
+\end{itemize}
+
+\textbf{缓解}: 多级验证（格式 + 内容 + 语义正确性）。
+  \item \textbf{API 速率限制很重要}: 在生产中，工作区 API 有限流（429 响应）。训练时要加入真实速率限制，避免策略学会发送大量并行请求。
+  \item \textbf{上下文窗口是瓶颈}: 一条带丰富 API 响应的 20 步轨迹很容易消耗 80K+ token。技术手段包括：观测摘要、选择性历史、分层上下文管理。
+  \item \textbf{用户意图经常含糊}: ``Clean up my inbox'' 对不同用户含义不同。训练智能体在不确定性高时提出澄清问题（恰当澄清给奖励，过度澄清给惩罚）。
+  \item \textbf{从简单开始，逐步扩展}: 先从仅 Outlook 的任务开始（量最大，遥测数据最多），再扩展到 Excel，然后是跨应用。每个应用都有独特失败模式。
+\end{enumerate}
+\end{intuitionbox}
+
+\subsection{完整训练配方}
+\label{complete-training-recipe}
+
+\begin{table}[ht!]
+\centering
+\caption{生产力副驾 RL 训练推荐超参数。}
+\begin{tabular}{@{}lp{5cm}p{8cm}@{}}
+\toprule
+\textbf{参数} & \textbf{值} & \textbf{理由} \\
+\midrule
+基础模型 & 70B Llama/Mistral & 具备复杂多步推理所需容量 \\
+RL 算法 & GRPO & 不需要 critic；对长轨迹更省内存 \\
+组大小 $N$ & 8 & 在方差降低和算力成本之间平衡 \\
+Clip $\epsilon$ & 0.1 & 长轨迹较为敏感，故比标准值（0.2）更严格 \\
+KL 系数 $\beta$ & 0.04 & 对 SFT 策略施加中等约束 \\
+学习率 & $5 \times 10^{-7}$ & 保守设置；智能体式任务对大更新敏感 \\
+批大小 & 256 个任务 $\times$ 8 条轨迹 = 2048 & 大批量有助于稳定 GRPO 归一化 \\
+最大轨迹长度 & 50 步 & 覆盖 95\% 的生产力任务 \\
+上下文窗口 & 128K token & 长跨应用工作流所必需 \\
+训练迭代 & 3000--5000 & 监控评估指标；安全性退化时 early-stop \\
+课程 warmup & 500 次迭代（仅 L1--L2） & 在复杂任务前建立基本 API 使用能力 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\newpage
+\section{用例：从零构建研究智能体}
+\label{use-case-building-a-research-agent-from-scratch}
+
+这个用例展示如何使用本文讨论的技术，构建一个完全自主的\textbf{研究智能体}---一个能够提出假设、搜索文献、分析数据、编写代码、运行实验并生成最终报告的 LLM。
+
+\subsection{问题定义}
+\label{problem-definition}
+
+\begin{keybox}[研究智能体需求]
+\textbf{输入}: 一个研究问题（例如“学习率 warmup 时长对 7B 模型的 GRPO 收敛有什么影响？”）
+
+\textbf{输出}: 一份包含方法、实验、结果和结论的完整研究报告。
+
+\textbf{所需能力}：
+
+\begin{enumerate}
+  \item \textbf{文献搜索}: 查询 arXiv、Semantic Scholar，找到相关论文
+  \item \textbf{假设生成}: 从背景知识中提出可检验假设
+  \item \textbf{实验设计}: 编写带有适当控制项的训练脚本
+  \item \textbf{代码执行}: 运行实验并收集指标
+  \item \textbf{数据分析}: 解析日志、计算统计量、生成图表
+  \item \textbf{科学写作}: 将发现综合为连贯报告
+  \item \textbf{自我纠正}: 检测失败实验，并用修改后的参数重试
+\end{enumerate}
+\end{keybox}
+
+\subsection{MDP 公式化}
+\label{mdp-formulation}
+
+\begin{keybox}[研究智能体 MDP]
+\begin{itemize}
+  \item \textbf{状态} $s_t$: 系统 prompt + 研究问题 + 完整动作/观测历史（工具输出、代码结果、搜索结果）。上下文窗口：128K token。
+  \item \textbf{动作} $a_t$: 来自动作空间的结构化工具调用（见下文）+ 推理轨迹（CoT）。
+  \item \textbf{转移} $T(s_{t+1}|s_t, a_t)$: 确定性---将动作 + 工具输出追加到上下文。
+  \item \textbf{奖励} $R$: 基于报告质量的稀疏终端奖励（见下方奖励设计）。
+  \item \textbf{时程}: 20--100 步（典型研究轨迹）。
+  \item \textbf{折扣} $\gamma = 1.0$（情节式；有限任务不折扣）。
+\end{itemize}
+\end{keybox}
+
+\subsection{动作空间}
+\label{action-space}
+
+\begin{table}[ht!]
+\centering
+\caption{研究智能体的工具/动作空间。}
+\begin{tabular}{@{}lp{5cm}p{8cm}@{}}
+\toprule
+\textbf{工具} & \textbf{类别} & \textbf{描述} \\
+\midrule
+\texttt{search\_papers} & 文献 & 查询 Semantic Scholar/arXiv。返回标题、摘要、引用。 \\
+\texttt{read\_paper} & 文献 & 获取论文全文或特定章节。 \\
+\texttt{write\_code} & 实验 & 将 Python/训练脚本写入工作区。 \\
+\texttt{execute\_code} & 实验 & 在沙盒环境中运行脚本。返回 stdout/stderr。 \\
+\texttt{read\_file} & 分析 & 读取日志、CSV 或中间结果。 \\
+\texttt{plot\_data} & 分析 & 生成 matplotlib/seaborn 可视化。 \\
+\texttt{compute\_stats} & 分析 & 运行统计检验（t-test、置信区间）。 \\
+\texttt{write\_report} & 输出 & 编写最终研究报告的章节（LaTeX/Markdown）。 \\
+\texttt{think} & 推理 & 内部推理步骤（没有外部工具调用）。 \\
+\texttt{submit} & 终端 & 提交最终报告。结束回合。 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{架构：模型与基础设施选择}
+\label{architecture-model-and-infrastructure-choices}
+
+\begin{keybox}[架构决策---应用本文概念]
+\begin{itemize}
+  \item \textbf{基础模型}: Qwen-2.5 72B（强推理 + 代码）。QLoRA 微调（$r=32$，所有线性层）---见 LoRA 章节。
+  \item \textbf{模型推理}: vLLM，TP=4，启用前缀缓存（rollout 共享系统 prompt）---见 vLLM 章节。
+  \item \textbf{训练}: GRPO，每个研究问题 $N=4$ 条轨迹---不需要价值模型（见 GRPO 章节）。
+  \item \textbf{硬件}: 8$\times$H100 节点。QLoRA adapter 放入 48 GB；vLLM 生成使用剩余容量。
+  \item \textbf{上下文管理}: 使用 Flash Attention 的 128K 上下文（见 Flash Attention 章节）。对超过上下文的轨迹使用滑动窗口摘要。
+  \item \textbf{推测解码}: 长研究轨迹中使用 Eagle heads 加速生成（见 Speculative Decoding 章节）。
+\end{itemize}
+\end{keybox}
+
+\subsection{奖励设计}
+\label{reward-design}
+
+\begin{keybox}[多组件研究奖励]
+当智能体调用 \texttt{submit} 时计算终端奖励：
+\[
+R = w_1 R_{\text{quality}} + w_2 R_{\text{correctness}} + w_3 R_{\text{novelty}} + w_4 R_{\text{efficiency}} + w_5 R_{\text{format}}
+\]
+
+\begin{tabular}{@{}lp{5cm}p{8cm}@{}}
+\toprule
+\textbf{组件} & \textbf{权重} & \textbf{度量方式} \\
+\midrule
+$R_{\text{quality}}$ & 0.30 & LLM-as-judge（GPT-4 按清晰度、深度、严谨性为报告打 1--10 分） \\
+$R_{\text{correctness}}$ & 0.30 & 代码无错误执行 + 结果可复现 \\
+$R_{\text{novelty}}$ & 0.15 & LLM judge：报告是否提供了超越论文摘要的洞见？ \\
+$R_{\text{efficiency}}$ & 0.15 & 步数更少给奖励：$R_{\text{eff}} = \max(0, 1 - \text{steps}/100)$ \\
+$R_{\text{format}}$ & 0.10 & 报告包含所有必要章节（intro、method、results、conclusion） \\
+\bottomrule
+\end{tabular}
+
+\textbf{中间塑形}: 每次代码成功执行 +0.1；每次运行时错误 $-$0.05（鼓励先写正确代码）。
+\end{keybox}
+
+\begin{warningbox}[奖励黑客风险]
+\begin{itemize}
+  \item \textbf{伪造结果}: 智能体编造实验输出。\emph{修正}: 通过检查执行日志与报告数字是否一致，验证代码确实运行过。
+  \item \textbf{浅层报告}: 智能体逐字复制论文摘要。\emph{修正}: 新颖性奖励 + 抄袭检测。
+  \item \textbf{堆砌篇幅}: 报告越长得分越高。\emph{修正}: 效率奖励 + 长度惩罚。
+  \item \textbf{简单问题}: 智能体避开难研究问题。\emph{修正}: 使用带难度级别的课程。
+\end{itemize}
+\end{warningbox}
+
+\subsection{训练流程}
+\label{training-pipeline}
+
+\begin{enumerate}
+  \item \textbf{阶段 1 --- SFT Warmup}（500 步）：
+
+\begin{itemize}
+  \item 收集 200 条专家研究轨迹（人类研究者使用这些工具）
+  \item 使用 completion-only masking（mask 工具输出）在成功轨迹上做 SFT
+  \item 这会教会智能体工具使用语法和基本研究工作流
+\end{itemize}
+  \item \textbf{阶段 2 --- GRPO 训练}（3000 步）：
+
+\begin{itemize}
+  \item Prompt 池：500 个研究问题，覆盖 10 个领域（ML、NLP、CV、系统等）
+  \item 每个问题：生成 $N=4$ 条完整研究轨迹
+  \item 使用多组件奖励为每条轨迹打分
+  \item GRPO 优势：$\hat{A}_i = (R_i - \mu_G) / \sigma_G$
+  \item 使用裁剪目标（clip $\epsilon=0.2$，KL $\beta=0.05$）更新策略
+  \item 课程：从简单的“总结 X 的相关发现”任务开始，推进到“设计并运行关于 X 的实验”
+\end{itemize}
+  \item \textbf{阶段 3 --- 拒绝采样微调}（200 步）：
+
+\begin{itemize}
+  \item 对每个难问题生成 16 条轨迹，按奖励保留 top-2
+  \item 在这些高质量轨迹上做 SFT
+  \item 稳定最难研究任务上的表现
+\end{itemize}
+\end{enumerate}
+
+\subsection{示例轨迹：完整 MDP Trace}
+\label{example-trajectory-full-mdp-trace}
+
+为说明所有 MDP 组件在实践中如何协同工作，我们跟踪一个从问题到提交的完整研究回合，并用形式化 MDP 元素标注每一步。
+
+\begin{examplebox}[研究智能体轨迹---完整 MDP Trace]
+\textbf{研究问题}: “将 GRPO 组大小增加到 $N=16$ 以上是否会提升数学推理性能？”
+
+下面是一条完整轨迹，每一步都显式给出 MDP 记号：状态 $s_t$、动作 $a_t$、转移 $T$、观测 $o_t$ 和累积奖励。
+
+{\footnotesize
+\begin{tabular}{@{}cp{2.2cm}p{10.5cm}@{}}
+\toprule
+$t$ & \textbf{元素} & \textbf{描述} \\
+\midrule
+ & $a_0$ & \texttt{think}: “我需要查找关于 GRPO 组大小消融的论文，然后设计一个受控实验。” \\
+ & $o_0$ & 内部推理（没有工具输出）。塑形奖励：$r_0 = 0$。 \\
+1 & $s_1$ & $s_0 \oplus (a_0, o_0)$---上下文现在包含推理计划。 \\
+ & $a_1$ & \texttt{search\_papers(query="GRPO group size ablation math")} \\
+ & $o_1$ & 返回 5 篇论文：[DAPO, DeepSeek-Math, Dr.~GRPO, \ldots{}]。$r_1 = 0$。 \\
+2 & $s_2$ & $s_1 \oplus (a_1, o_1)$---搜索结果进入上下文。 \\
+ & $a_2$ & \texttt{read\_paper(id="DAPO", sections=["experiments", "ablations"])} \\
+ & $o_2$ & 关键发现：“在代码任务上，$N=16$ 以上收益递减；数学任务尚未测试。” $r_2 = 0$。 \\
+3 & $s_3$ & $s_2 \oplus (a_2, o_2)$---发现文献空白。 \\
+ & $a_3$ & \texttt{think}: “DAPO 只测试了代码任务。我会用 Llama-3 8B 在 GSM8K 上测试 $N \in \{4, 8, 16, 32, 64\}$。控制变量：总训练 token 相同。” \\
+ & $o_3$ & 已形成假设。$r_3 = 0$。 \\
+4 & $s_4$ & $s_3 \oplus (a_3, o_3)$---实验计划进入上下文。 \\
+ & $a_4$ & \texttt{write\_code("train\_grpo\_gsm8k.py")}---85 行脚本，带 group\_size 的 argparse、正确 seed、在 GSM8K test split 上评估。 \\
+ & $o_4$ & 文件成功写入。$r_4 = 0$。 \\
+5 & $s_5$ & $s_4 \oplus (a_4, o_4)$---workspace 中已有代码。 \\
+ & $a_5$ & \texttt{execute\_code("python train\_grpo\_gsm8k.py --N 4 --seed 42")} \\
+ & $o_5$ & \texttt{Accuracy: 67.2\% (CI: 65.1--69.3)}。$r_5 = +0.1$（成功执行）。 \\
+6--8 & $a_{6\text{--}8}$ & 使用 $N=8, 16, 32$ 执行 $\to$ 结果：71.4\%、74.8\%、75.9\%。每个 $r_t = +0.1$。 \\
+9 & $s_9$ & 上下文包含 4 个数据点。 \\
+ & $a_9$ & \texttt{execute\_code("python train\_grpo\_gsm8k.py --N 64 --seed 42")} \\
+ & $o_9$ & \texttt{Accuracy: 75.6\% (CI: 73.4--77.8)}---相对 $N=32$ 略有\emph{下降}！$r_9 = +0.1$。 \\
+10 & $s_{10}$ & 5 个结果全部可用。 \\
+ & $a_{10}$ & \texttt{compute\_stats(test="paired\_t\_test", data=[67.2, 71.4, 74.8, 75.9, 75.6], groups=[4,8,16,32,64])} \\
+ & $o_{10}$ & $N=4$ vs $N=16$ 的 $p < 0.01$；$N=32$ vs $N=64$ 的 $p = 0.72$（不显著）。$r_{10} = 0$。 \\
+11 & $s_{11}$ & 具备收益递减的统计证据。 \\
+ & $a_{11}$ & \texttt{plot\_data(x=[4,8,16,32,64], y=[67.2,71.4,74.8,75.9,75.6], xlabel="Group Size N", ylabel="GSM8K Accuracy (\%)", title="GRPO Group Size vs Math Reasoning")} \\
+ & $o_{11}$ & 图保存到 \texttt{results/group\_size\_curve.png}。$r_{11} = 0$。 \\
+12 & $s_{12}$ & 证据已完整汇总。 \\
+ & $a_{12}$ & \texttt{write\_report}: 4 节报告（Introduction, Method, Results with figure, Conclusion: “$N=16$--32 最优；$N=64$ 没有收益，并使算力增加 4$\times$”）。 \\
+ & $o_{12}$ & 报告已写成（2,100 词）。$r_{12} = 0$。 \\
+13 & $a_{13}$ & \texttt{submit}---回合终止。 \\
+ & $R_{\text{terminal}}$ & LLM judge 分数：quality=8/10，代码正确，具有新颖性（把 DAPO 扩展到数学），13 步，所有章节齐全。 \\
+\bottomrule
+\end{tabular}
+}
+
+\textbf{终端奖励计算}：
+\begin{multline*}
+R = \underbrace{0.30 \times \tfrac{8}{10}}_{\text{quality}} + \underbrace{0.30 \times 1.0}_{\text{correct}} + \underbrace{0.15 \times \tfrac{7}{10}}_{\text{novelty}} + \underbrace{0.15 \times (1 - \tfrac{13}{100})}_{\text{efficiency}} + \underbrace{0.10 \times 1.0}_{\text{format}} \\
+= 0.24 + 0.30 + 0.105 + 0.13 + 0.10 = \mathbf{0.875}
+\end{multline*}
+
+\textbf{中间塑形总计}: $5 \times (+0.1) = +0.5$（5 次成功代码执行）。
+
+\textbf{GRPO 上下文}: 这条轨迹在 $N=4$ 组中得分最高（其他得分为 0.61、0.72、0.53）。GRPO 优势为：
+\[
+\hat{A} = \frac{0.875 - \bar{R}}{\sigma_R} = \frac{0.875 - 0.684}{0.129} = +1.48 \quad \text{(strongly reinforced)}
+\]
+
+\textbf{示例展示的关键 MDP 特性}：
+
+\begin{itemize}
+  \item \textbf{确定性 $T$}: 每个工具调用都会产生可预测的状态扩展（$s_{t+1} = s_t \oplus (a_t, o_t)$）。
+  \item \textbf{稀疏终端奖励}: 真正的质量信号只在 \texttt{submit} 时出现；中间塑形很小。
+  \item \textbf{长时程}: 13 步，$\gamma = 1.0$（情节式任务不折扣）。
+  \item \textbf{自我纠正机会}: 在步骤 9，智能体观察到 $N=64$ 没有改进---因此相应调整结论，而不是挑选有利结果。
+  \item \textbf{动作多样性}: 混合推理（\texttt{think}）、信息收集（\texttt{search}, \texttt{read}）、执行（\texttt{write\_code}, \texttt{execute}）、分析（\texttt{compute\_stats}, \texttt{plot}）和输出（\texttt{write\_report}, \texttt{submit}）。
+\end{itemize}
+\end{examplebox}
+
+\subsection{关键设计决策与权衡}
+\label{key-design-decisions-and-tradeoffs}
+
+\begin{table}[ht!]
+\centering
+\caption{研究智能体设计决策及其对应章节。}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lp{5cm}p{8cm}@{}}
+\toprule
+\textbf{决策} & \textbf{本文章节} & \textbf{理由} \\
+\midrule
+QLoRA（$r=32$） & LoRA 章节 & 72B 模型；全参数微调成本太高。复杂推理使用 $r=32$。 \\
+GRPO（不是 PPO） & GRPO 章节 & 不需要价值模型；研究质量很难在轨迹中途预测。 \\
+稀疏终端奖励 & 奖励塑形 & 研究质量只能在完成时度量；中间塑形保持最小。 \\
+$N=4$ 条轨迹 & GRPO 组大小 & 平衡：足够的排序多样性，但成本不过高（100 步轨迹）。 \\
+128K 上下文 & Flash Attention & 长轨迹包含论文内容 + 代码 + 结果。 \\
+vLLM + 前缀缓存 & vLLM 章节 & 系统 prompt + 研究问题在 4 条 rollout 中共享。 \\
+课程训练 & 智能体式 RL & 从简单（文献综述）$\to$ 困难（设计 + 执行实验）。 \\
+LLM-as-judge 奖励 & 奖励模型 & 研究质量具有主观性；LLM judge 比基于规则的方式更灵活。 \\
+\bottomrule
+\end{tabular}
+}
+\end{table}
+
+\subsection{评估}
+\label{research-agent-evaluation}
+
+\begin{keybox}[研究智能体评估框架]
+\begin{itemize}
+  \item \textbf{留出问题}（50 个）: 训练中未见的研究问题，覆盖多个领域。
+  \item \textbf{人类评估}: 领域专家按 1--5 分评价报告（质量、正确性、可操作性）。
+  \item \textbf{可复现性}: 从报告中重新运行智能体代码；验证结果匹配。
+  \item \textbf{对比基线}: （1）Zero-shot GPT-4 + tools（无 RL 训练），（2）仅 SFT 智能体，（3）人类研究者。
+  \item \textbf{效率指标}: 按任务难度归一化的完成步数。
+\end{itemize}
+
+\textbf{预期结果}（基于类似智能体式 RL 工作）：
+
+\begin{tabular}{@{}lcc@{}}
+\toprule
+\textbf{智能体} & \textbf{报告质量（1--5）} & \textbf{平均步数} \\
+\midrule
+Zero-shot GPT-4 + tools & 2.8 & 25 \\
+仅 SFT & 3.4 & 18 \\
+GRPO 训练（本文方案） & 4.1 & 14 \\
+人类研究者 & 4.5 & N/A \\
+\bottomrule
+\end{tabular}
+\end{keybox}
+
+\subsection{经验与失败模式}
+\label{lessons-and-failure-modes}
+
+\begin{warningbox}[研究智能体训练中的常见失败]
+\begin{itemize}
+  \item \textbf{无限循环}: 智能体反复搜索论文而没有推进。\emph{修正}: 步数预算 + 对同参数重复工具调用施加惩罚。
+  \item \textbf{代码调试螺旋}: 智能体花 20+ 步修一个 bug。\emph{修正}: 将重试次数限制为 3；如果代码失败 3 次，就放弃该方法并尝试替代方案。
+  \item \textbf{幻觉引用}: 智能体编造论文标题/结果。\emph{修正}: 通过工具输出验证所有引用存在；惩罚不可验证声明。
+  \item \textbf{过早提交}: 智能体为了避免长轨迹惩罚而提交不完整报告。\emph{修正}: 设置最低质量阈值（$R > 0.4$）才算有效提交；低于阈值视为失败。
+  \item \textbf{针对 judge 的奖励黑客}: 智能体学会生成能让 LLM judge 打高分、但科学上肤浅的文本。\emph{修正}: 轮换 judge 模型；周期性将人类评估纳入奖励。
+\end{itemize}
+\end{warningbox}
+
+\section{LLM 智能体的当前最佳 RL 方法}
+\label{state-of-the-art-rl-for-llm-agents}
+
+面向 LLM 智能体的 RL 技术，聚焦于把\textbf{同策略（on-policy）的策略梯度}与\textbf{细粒度的信用分配}结合起来。由于智能体会执行复杂的多轮轨迹，包含工具交互、API 查询和代码执行，标准单轮对齐算法必须做大量修改。
+
+\subsection{主导基线：面向智能体的 GRPO}
+\label{dominant-baseline-grpo-for-agents}
+
+由 DeepSeek-R1~\cite{deepseek2025r1} 推广后，\textbf{GRPO}~\cite{shao2024deepseekmath} 正迅速成为智能体式训练的标准方法。它为每个任务采样一组 $N$ 条完整轨迹，从而消除内存开销很高的 critic 网络：
+
+对于任务 prompt $q$，GRPO 从 $\pi_{\theta_{\text{old}}}$ 中采样 $N$ 条智能体式轨迹 $\{o_1, o_2, \dots, o_N\}$。每条轨迹的优势通过相对于组内奖励做归一化计算：
+\begin{equation}
+\boxed{A_i = \frac{r(o_i) - \frac{1}{N}\sum_{j=1}^N r(o_j)}{\text{std}(r(o_1), \dots, r(o_N))}}
+\end{equation}
+
+带 KL 正则化的 GRPO 目标为：
+\begin{equation}
+L_{\text{GRPO}}(\theta) = \frac{1}{N} \sum_{i=1}^N \min\!\left( \frac{\pi_\theta(o_i|q)}{\pi_{\theta_{\text{old}}}(o_i|q)} A_i,\; \text{clip}\!\left(\frac{\pi_\theta(o_i|q)}{\pi_{\theta_{\text{old}}}(o_i|q)}, 1{-}\epsilon, 1{+}\epsilon\right) A_i \right) - \beta\, D_{\text{KL}}(\pi_\theta \| \pi_{\text{ref}})
+\end{equation}
+
+\begin{intuitionbox}[为什么 GRPO 主导智能体式训练]
+\begin{itemize}
+  \item \textbf{没有 critic}: 节省 50\% GPU 内存---当智能体轨迹已经消耗巨大上下文窗口（32K--128K token）时，这一点至关重要。
+  \item \textbf{自然契合}: 智能体任务通常有二元可验证奖励（测试通过/失败、目标达成/未达成）---非常适合组相对归一化。
+  \item \textbf{探索}: 每个任务采样 $N$ 条多样轨迹，自然探索不同工具使用策略。
+\end{itemize}
+\end{intuitionbox}
+
+\subsection{面向交互式智能体的 PPO}
+\label{ppo-for-interactive-agents}
+
+\textbf{PPO}~\cite{schulman2017proximal} 对在高度随机环境中运行的智能体仍然有价值，因为步骤级价值估计会有所帮助。当工具输出不可预测时，critic 会为每一步提供优势信号，从而实现更细粒度的信用分配：
+
+\begin{itemize}
+  \item 通过 GAE 进行步骤级优势估计，处理可变长度工具输出
+  \item 价值头学习预测“从这里开始这条轨迹成功的可能性有多高”
+  \item 当外部工具返回会使奖励方差飙升的灾难性错误时更稳定
+  \item 权衡：需要 $2\times$ 内存（critic），但提供更密集的学习信号
+\end{itemize}
+
+\subsection{细粒度轮次级信用分配}
+\label{fine-grained-turn-level-credit-assignment}
+
+智能体式 RL 的核心挑战是\textbf{稀疏奖励问题}。如果一个智能体执行 20 个工具动作后最终单元测试失败，终端奖励 $0$ 会同等惩罚全部 20 个动作。现代解决方案包括：
+
+\begin{keybox}[Reinforcement Learning from Verifiable Rewards (RLVR)]
+在\textbf{确定性的中间检查点}处给模型发放奖励：
+
+\begin{itemize}
+  \item Bash 命令成功编译 $\rightarrow$ +0.1
+  \item 浏览器智能体定位到正确 HTML 元素 $\rightarrow$ +0.2
+  \item SQL 查询返回非空结果 $\rightarrow$ +0.1
+  \item 最终测试套件通过 $\rightarrow$ +1.0（终端）
+\end{itemize}
+
+中间奖励为\emph{每个}步骤提供梯度信号，而不只是最终步骤。与仅使用稀疏奖励相比，这会将学习速度显著提高 3--5$\times$。
+\end{keybox}
+
+\begin{keybox}[多轮轨迹切片]
+框架会把一次多轮智能体运行拆分为独立步骤。信用分配模块会隔离出\textbf{破坏轨迹的确切子步骤}：
+
+\begin{enumerate}
+  \item 重放成功前缀（步骤 1--$k$）
+  \item 识别第一个分歧点（出错的步骤 $k+1$）
+  \item 只对该特定步骤分配负奖励
+  \item 对正确前缀步骤分配中性/正奖励
+\end{enumerate}
+
+这能实现外科手术式策略更新，同时不破坏已经正确的行为。
+\end{keybox}
+
+\subsection{替代范式}
+\label{alternative-paradigms}
+
+\begin{itemize}
+  \item \textbf{迭代式 STaR（Self-Taught Reasoner）}~\cite{zelikman2022star}: 不使用连续 RL，而是使用迭代式离线循环。生成轨迹 $\rightarrow$ 过滤失败 $\rightarrow$ 在成功样本上做 SFT $\rightarrow$ 重复。易于扩展，避免 RL 不稳定。每一轮都会自举推理能力。
+  \item \textbf{Reinforcement World Model Learning（RWML）}~\cite{yu2026rwml}: 为对抗奖励黑客，训练智能体预测自身动作的\emph{语义后果}。智能体会因准确预测环境状态如何变化而获得辅助奖励（例如在执行 SQL 前预测数据库表变化）。这会迫使模型形成真正的理解，而不是停留在表面的奖励黑客上。
+  \item \textbf{LATS（Language Agent Tree Search）}~\cite{zhou2024lats}: 对智能体动作序列应用蒙特卡洛树搜索。每一步扩展多个候选动作，模拟其结果，并通过树反向传播奖励。它把 RL 价值估计与搜索时算力扩展结合起来。
+\end{itemize}
+
+\subsection{核心方法对比}
+\label{core-methodology-comparison}
+
+\begin{table}[ht!]
+\centering
+\caption{LLM 智能体 RL 范式对比。}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lp{3.5cm}p{3.5cm}p{6cm}@{}}
+\toprule
+\textbf{方法} & \textbf{奖励密度} & \textbf{内存成本} & \textbf{主要优势} \\
+\midrule
+\textbf{GRPO}~\cite{shao2024deepseekmath} & 序列/最终指标 & 低（无 critic） & 大幅降低 GPU 内存；实现简单 \\
+\textbf{PPO}~\cite{schulman2017proximal} & 逐步（GAE） & 高（需要 critic） & 细粒度信用分配；在噪声环境中稳定 \\
+\textbf{迭代式 STaR}~\cite{zelikman2022star} & 稀疏（过滤后的二元信号） & 极低（仅 SFT） & 易于扩展；避免 RL 优化不稳定 \\
+\textbf{RWML}~\cite{yu2026rwml} & 密集（预测式） & 中 & 通过世界建模缓解奖励黑客 \\
+\textbf{LATS}~\cite{zhou2024lats} & 反向传播得到 & 高（树扩展） & 单任务质量最好；随模型推理算力扩展 \\
+\bottomrule
+\end{tabular}
+}
+\end{table}

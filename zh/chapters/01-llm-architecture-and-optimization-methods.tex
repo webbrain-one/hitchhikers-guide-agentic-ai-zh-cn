@@ -1,0 +1,227 @@
+\chapter{LLM 架构与优化方法}
+\label{llm-architecture-and-optimization-methods}
+
+本章介绍大语言模型的基础架构，以及让训练和模型推理变得高效的关键优化技术。各主题按课程式的递进顺序编排：我们先从 Transformer 本身讲起，再依次介绍如何高效训练、如何低成本适配、如何压缩、如何扩展，以及如何加速模型推理。
+
+\section{LLM 如何工作：直觉概览}
+\label{how-llms-work-an-intuitive-overview}
+
+在深入架构细节之前，我们先从直觉上理解大语言模型是如何把文本变成文本的。整个过程遵循一条简单的流程：\textbf{文本 $\to$ token $\to$ 表征 $\to$ token $\to$ 文本}。
+
+\begin{figure}[ht!]
+\centering
+\resizebox{\textwidth}{!}{%
+\begin{tikzpicture}[
+  node distance=0.4cm,
+  box/.style={draw, rounded corners=3pt, minimum height=0.9cm, minimum width=1.8cm, align=center, font=\small},
+  arr/.style={->, thick, >=stealth},
+  darr/.style={->, thick, >=stealth, dashed}
+]
+% Nodes
+\node[box, fill=gray!15] (text) {原始\\文本};
+\node[box, fill=blue!12, right=of text] (tok) {分词器};
+\node[box, fill=green!12, right=of tok] (ids) {Token\\ID};
+\node[box, fill=orange!12, right=of ids] (emb) {嵌入\\层};
+\node[box, fill=red!10, right=of emb] (tf) {Transformer\\层 ($\times L$)};
+\node[box, fill=purple!10, right=of tf] (logits) {词表\\Logits};
+\node[box, fill=cyan!12, right=of logits] (dec) {解码};
+\node[box, fill=gray!15, right=of dec] (out) {输出\\文本};
+
+% Forward arrows
+\draw[arr] (text) -- (tok);
+\draw[arr] (tok) -- (ids);
+\draw[arr] (ids) -- (emb);
+\draw[arr] (emb) -- (tf);
+\draw[arr] (tf) -- (logits);
+\draw[arr] (logits) -- (dec);
+\draw[arr] (dec) -- (out);
+
+% Autoregressive loop
+\draw[darr, rounded corners=6pt] (out.south) -- ++(0,-0.7) -| node[below, pos=0.25, font=\scriptsize\itshape] {自回归循环（将 token 追加到输入）} (text.south);
+\end{tikzpicture}
+}
+\caption{LLM 流程：文本先被分词为子词单元，再转换为整数 ID，嵌入为稠密向量，经 Transformer 层处理后投影为词表 logits，并解码回文本。虚线循环表示自回归生成---每个输出 token 都会被追加到输入中，用于下一次前向传播。}
+\label{fig:llm-pipeline}
+\end{figure}
+
+\begin{keybox}[四个关键阶段]
+\begin{enumerate}
+  \item \textbf{分词}: 分词器会依据训练得到的词表，把原始文本切分成子词片段（既不是单个字符，也不是完整的单词）。``unhappiness'' 可能变成 [``un'', ``happiness'']，也可能变成 [``unhapp'', ``iness'']。
+  \item \textbf{嵌入}: 每个 token ID 都会在一张训练得到的嵌入表中查到对应的稠密向量（位于 $\mathbb{R}^d$，通常 $d = 4096$）。这些向量编码了语义---含义相近的词，向量也相近。
+  \item \textbf{上下文处理}: Transformer 各层会并行处理所有嵌入向量，并借助自注意力，让每个位置都能“读取”其他所有位置的信息。经过 $L$ 层之后，每个位置的隐藏状态都编码了丰富的上下文信息。
+  \item \textbf{预测}: 模型会把最终的隐藏状态投影到整个词表上，得到一个概率分布，再由某种解码策略从中选出下一个 token。
+\end{enumerate}
+\end{keybox}
+
+\section{分词}
+\label{sec:tokenization}
+
+分词是关键的第一步，它把原始文本转换为语言模型能够操作的离散符号。分词器的选择会直接影响模型质量、多语言能力和计算效率。
+
+\begin{intuitionbox}[为什么使用子词？]
+字符级模型需要非常长的序列（注意力成本很高）。词级模型无法处理罕见词或新词。子词分词在二者之间取得了理想平衡：常见词是单个 token（``the'' $\to$ [the]），罕见词会分解为已知片段（``cryptocurrency'' $\to$ [``crypt'', ``ocur'', ``rency'']），而词表规模也保持在可控范围（32K--128K 个 token）。
+\end{intuitionbox}
+
+\subsection{为什么不用字符或单词？}
+\label{why-not-characters-or-words}
+
+\begin{table}[ht!]
+\centering
+\caption{不同分词粒度的权衡。}
+\begin{tabular}{@{}llll@{}}
+\toprule
+\textbf{粒度} & \textbf{词表大小} & \textbf{序列长度} & \textbf{问题} \\
+\midrule
+字符 & $\sim$256 & 很长 & 注意力成本 $O(n^2)$；难以学习长程语义 \\
+单词 & $\sim$500K+ & 短 & 无法处理罕见词/新词；嵌入表巨大 \\
+子词 & 32K--128K & 中等 & 最佳权衡：序列较短，开放词表 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{字节对编码（BPE）}
+\label{byte-pair-encoding-bpe}
+
+BPE~\cite{sennrich2016bpe} 是 GPT、Llama、Mistral 以及大多数现代 LLM 使用的主流分词算法。
+
+\begin{keybox}[BPE 算法]
+\begin{enumerate}
+  \item 从单个字符（字节）构成的词表开始
+  \item 统计训练语料中所有相邻符号对
+  \item 将出现频率最高的符号对合并为一个新符号
+  \item 重复步骤 2--3，共执行 $k$ 轮（直到达到目标词表大小）
+\end{enumerate}
+\end{keybox}
+
+\begin{figure}[ht!]
+\centering
+\includegraphics[width=0.65\textwidth]{figures/fig_003_fig3.png}
+\caption{BPE 分词示例：从字符开始，算法会迭代合并出现频率最高的相邻符号对，直到该词成为单个 token，或词表预算耗尽。}
+\end{figure}
+
+\newpage
+\subsection{其他分词方法}
+\label{other-tokenization-methods}
+
+\begin{table}[ht!]
+\centering
+\caption{子词分词算法比较。}
+\begin{tabular}{@{}lp{4cm}p{7cm}@{}}
+\toprule
+\textbf{方法} & \textbf{使用者} & \textbf{核心思想} \\
+\midrule
+BPE & GPT-4~\cite{openai2023gpt4}, Llama-3~\cite{grattafiori2024llama3}, Mistral~\cite{jiang2023mistral} & 自底向上合并高频符号对；确定性 \\
+WordPiece & BERT~\cite{devlin2019bert}, DistilBERT~\cite{sanh2019distilbert} & 类似 BPE，但最大化训练数据似然 \\
+Unigram LM & SentencePiece (T5~\cite{raffel2020t5}, XLNet~\cite{yang2019xlnet}) & 自顶向下：从大词表开始，按对似然的影响逐步剪枝 \\
+Byte-level BPE & GPT-2~\cite{radford2019gpt2}+ & 在原始字节上执行 BPE（不会出现未知 token）；256 个基础词表项 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{分词最佳实践}
+\label{tokenization-best-practices}
+
+\begin{enumerate}
+  \item \textbf{词表大小很重要}: 32K 是最低限度；128K 可以带来更好的多语言覆盖和代码处理能力。Llama-3 使用 128K 个 token。
+  \item \textbf{特殊 token}: 始终包含 \texttt{<bos>}、\texttt{<eos>}、\texttt{<pad>}、\texttt{<unk>}。对于指令微调模型，还要添加角色标记（\texttt{<|user|>}、\texttt{<|assistant|>}）。
+  \item \textbf{分词膨胀率}: 它衡量在不同语言中平均每个词会被切成多少个 token。膨胀率高（一个词对应很多 token），说明分词器对该语言的覆盖较差。
+  \item \textbf{不要跨边界分词}: 对空格、标点和数字都应采取一致的处理方式。多数现代分词器会在词前加上空格标记（``the''），以区分词首 token 和延续 token。
+  \item \textbf{数字}: 对算术任务，可以考虑按数字位分词。将 ``2024'' 表示为 [``2'',``0'',``2'',``4'']，可以支持逐位推理。
+  \item \textbf{代码}: 要确保空白字符（缩进）的分词足够高效。Llama-3 会把连续的空格编码为单个 token。
+\end{enumerate}
+
+\subsection{实践中的分词：HuggingFace 示例}
+\label{tokenization-in-practice-huggingface-example}
+
+\texttt{transformers} 库为所有分词器提供了统一接口。下面演示如何用一个现代 LLM 分词器来编码和解码：
+
+\begin{lstlisting}[style=pythonstyle, caption={使用 HuggingFace Transformers 进行分词编码/解码。}]
+from transformers import AutoTokenizer
+
+# Load Llama-3 tokenizer (128K vocabulary, byte-level BPE)
+tokenizer = AutoTokenizer.from_pretrained("meta-llama/Meta-Llama-3-8B")
+
+text = "Reinforcement learning optimizes long-term rewards."
+
+# Encode: text -> token IDs
+token_ids = tokenizer.encode(text)
+print(token_ids)
+# [128000, 29934, 262, 11008, 4815, 6900, 1317, 9860, 21845, 13]
+
+# Decode individual tokens to see subword splits
+tokens = tokenizer.convert_ids_to_tokens(token_ids)
+print(tokens)
+# ['<|begin_of_text|>', 'Re', 'inforce', 'ment', ' learning',
+#  ' optimizes', ' long', '-term', ' rewards', '.']
+
+# Decode back to text (round-trip)
+reconstructed = tokenizer.decode(token_ids, skip_special_tokens=True)
+assert reconstructed == text  # Perfect reconstruction
+
+# Tokenize with attention mask (for batched inputs with padding)
+batch = tokenizer(
+    ["Short text.", "A much longer input sentence for comparison."],
+    padding=True, return_tensors="pt"
+)
+print(batch.keys())  # dict_keys(['input_ids', 'attention_mask'])
+\end{lstlisting}
+
+\subsection{特殊 token 与结构化提示}
+\label{special-tokens-and-structured-prompts}
+
+特殊 token 是词表中的保留条目，承载的是结构含义，而不是语言内容。它们对于控制模型行为至关重要。
+
+\begin{table}[ht!]
+\centering
+\caption{LLM 家族中的常见特殊 token。}
+\begin{tabular}{@{}lll@{}}
+\toprule
+\textbf{Token} & \textbf{别名} & \textbf{用途} \\
+\midrule
+\texttt{<bos>} / \texttt{<|begin\_of\_text|>} & BOS & 标记序列开始 \\
+\texttt{<eos>} / \texttt{<|end\_of\_text|>} & EOS & 标记序列结束；停止生成 \\
+\texttt{<|user|>} & --- & 标记聊天中用户轮次的开始 \\
+\texttt{<|assistant|>} & --- & 标记聊天中助手轮次的开始 \\
+\texttt{<pad>} & PAD & 将批量填充到统一长度；在注意力中被遮蔽 \\
+\texttt{<unk>} & UNK & 词表外占位符（使用 BPE 时很少出现） \\
+\texttt{[SEP]} & SEP & 分隔片段（BERT 风格） \\
+\texttt{[CLS]} & CLS & 分类 token（BERT） \\
+\texttt{[MASK]} & MASK & MLM 预训练中的遮蔽 token \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{指令微调模型的角色标记。}
+\label{role-markers-for-instruction-tuned-models.}
+
+现代聊天模型使用特殊 token 来划分对话结构。这些 token \textbf{不是}为了携带语义含义而训练的---它们是结构分隔符，模型会学习解析它们：
+
+\begin{lstlisting}[style=pythonstyle, caption={带特殊 token 的聊天模板（Llama-3 格式）。}]
+# Llama-3 chat template
+messages = [
+    {"role": "system", "content": "You are a helpful assistant."},
+    {"role": "user", "content": "Explain PPO in one sentence."},
+]
+
+# apply_chat_template handles all special token insertion
+prompt = tokenizer.apply_chat_template(messages, tokenize=False)
+print(prompt)
+# <|begin_of_text|><|start_header_id|>system<|end_header_id|>
+#
+# You are a helpful assistant.<|eot_id|><|start_header_id|>user<|end_header_id|>
+#
+# Explain PPO in one sentence.<|eot_id|><|start_header_id|>assistant<|end_header_id|>
+#
+#
+\end{lstlisting}
+
+\begin{keybox}[特殊 token 最佳实践]
+\begin{itemize}
+  \item \textbf{不要拆分特殊 token}: 它们必须是原子性的---要确保分词器把它们当作一个整体来处理，而不是拆成字符序列。
+  \item \textbf{屏蔽特殊 token 上的损失}: 在 SFT 期间，不要在结构 token（角色标记、分隔符）上计算损失。模型不应该“学习”预测格式。
+  \item \textbf{使用模板表达结构}: 通过特殊 token 编码任务语义，而不是使用自然语言指令。例如，\texttt{<|tool\_call|>} 比 ``Now I will call a tool:'' 更可靠。
+  \item \textbf{工具/函数调用}: 定义专用 token，例如 \texttt{<|function|>}、\texttt{<|result|>}，在推理过程和动作之间建立明确边界。
+  \item \textbf{在 RL 中保持一致处理}: 在 PPO/GRPO 期间，要确保参考模型和策略模型使用完全相同的分词方式和特殊 token 处理方式---不一致会破坏 KL 计算。
+  \item \textbf{EOS 处理}: 生成期间，要确保 EOS 包含在动作空间中。如果模型不能发出 EOS，响应会无限增长（常见的 RL 失败模式）。
+\end{itemize}
+\end{keybox}

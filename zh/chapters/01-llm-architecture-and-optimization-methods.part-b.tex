@@ -1,0 +1,906 @@
+\section{Transformer 架构}
+\label{the-transformer-architecture}
+
+Transformer~\cite{vaswani2017attention} 是所有现代 LLM 的基础。理解它的组成部分，是掌握本指南中各种优化方法和训练方法的前提。
+
+\subsection{高层结构}
+\label{high-level-structure}
+
+仅解码器 Transformer 会按顺序处理 token：先经过嵌入层，再通过重复的 attention+FFN 模块，最后投影为词表 logits。图~\ref{fig:decoder-only} 展示了完整架构。
+
+\begin{figure}[ht!]
+\centering
+\includegraphics[width=0.55\textwidth]{figures/fig_004_decoder-only.png}
+\caption{仅解码器 Transformer 模块（GPT 风格，Pre-Norm 变体）。每个子层（attention、FFN）之前先经过 LayerNorm，之后接残差加法：$\mathbf{x} + \text{SubLayer}(\text{LN}(\mathbf{x}))$。这种 Pre-Norm 顺序（Llama、GPT-3、Mistral 使用）无需 warmup 也能稳定训练；不同于原始 Post-Norm，后者在残差加法之后应用 LayerNorm。堆叠 $L$ 个相同模块后，再经过最终 LayerNorm 和线性投影得到词表 logits。}
+\label{fig:decoder-only}
+\end{figure}
+
+\subsection{原始 Encoder-Decoder Transformer}
+\label{the-original-encoder-decoder-transformer}
+
+Transformer 最初作为一种用于序列到序列任务（机器翻译、摘要）的 \textbf{encoder-decoder} 架构提出~\cite{vaswani2017attention}。虽然现代 LLM 主要使用仅解码器变体（GPT 风格），但理解完整架构仍然很重要，因为交叉注意力和带遮蔽的自注意力都起源于这里，并且仍是基本构件。
+
+\begin{figure}[ht!]
+\centering
+\includegraphics[width=0.85\textwidth]{figures/fig_005_transformer-original.png}
+\caption{原始 Transformer 架构（Vaswani 等，2017）。编码器（左）使用双向自注意力处理完整输入。解码器（右）使用带遮蔽的自注意力，并对编码器表征执行交叉注意力，以自回归方式生成 token。虚线框表示重复的层模块（$\times N$）；灰色线表示绕过每个子层的残差连接。注意：原始工作使用 \textbf{Post-Norm}（在残差加法 \emph{之后} 应用 LayerNorm：$\text{LN}(\mathbf{x} + \text{SubLayer}(\mathbf{x}))$），不同于现代 LLM 使用的 Pre-Norm。}
+\label{fig:transformer-original}
+\end{figure}
+
+\paragraph{编码器。}
+\label{encoder.}
+
+编码器会以 \emph{双向} 方式处理整个输入序列：每个 token 都能关注其他所有 token（没有因果掩码）。这会生成丰富的上下文表征 $\mathbf{H}^{\text{enc}} \in \mathbb{R}^{n \times d}$，其中每个位置都编码了完整输入的信息：
+
+\begin{itemize}
+  \item \textbf{输入}: Token 嵌入 + 正弦位置编码
+  \item \textbf{每一层}: Multi-Head Self-Attention $\to$ Add \& Norm $\to$ FFN $\to$ Add \& Norm
+  \item \textbf{无因果掩码}: 位置 $i$ 可以关注所有位置 $1, \ldots, n$
+  \item \textbf{输出}: 完整输入序列的上下文表征
+\end{itemize}
+
+\paragraph{解码器 --- 带遮蔽的多头自注意力。}
+\label{decoder-masked-multi-head-self-attention.}
+
+解码器一次生成一个输出 token（自回归生成）。为了防止模型“看到未来”，解码器中的自注意力使用 \textbf{因果掩码}：
+
+\begin{equation}
+  \text{MaskedAttn}(Q, K, V) = \text{softmax}\!\left(\frac{QK^T}{\sqrt{d_k}} + M\right) V
+\end{equation}
+
+其中掩码 $M$ 为：
+\[
+M_{ij} = \begin{cases} 0 & \text{if } i \geq j \text{ (can attend)} \\ -\infty & \text{if } i < j \text{ (future token --- blocked)} \end{cases}
+\]
+
+\begin{intuitionbox}[为什么遮蔽很重要]
+训练期间，解码器会并行处理整个目标序列（teacher forcing），但每个位置只能关注之前的位置，才能保持自回归性质。掩码确保生成 token $t$ 时只使用来自 token $1, \ldots, t{-}1$ 的信息。模型推理时，token 是逐个生成的，所以掩码是隐含的；但在训练期间，掩码让我们既能并行计算，又能保留因果性。
+\end{intuitionbox}
+
+\paragraph{解码器 --- 交叉注意力。}
+\label{decoder-cross-attention.}
+
+在带遮蔽的自注意力之后，每个解码器层会应用 \textbf{交叉注意力}，也就是让解码器关注编码器输出表征。这是解码器“读取”输入的机制：
+
+\begin{equation}
+  \text{CrossAttn}(Q_{\text{dec}}, K_{\text{enc}}, V_{\text{enc}}) = \text{softmax}\!\left(\frac{Q_{\text{dec}} K_{\text{enc}}^T}{\sqrt{d_k}}\right) V_{\text{enc}}
+\end{equation}
+
+\begin{itemize}
+  \item \textbf{查询（Queries）} 来自解码器上一子层（带遮蔽自注意力的输出）
+  \item \textbf{键与值（Keys/Values）} 来自编码器的最终输出 $\mathbf{H}^{\text{enc}}$
+  \item \textbf{不应用掩码}：每个解码器位置都可以关注每个编码器位置
+  \item 这让解码器能在每个生成步骤动态关注输入的不同部分（例如英译西时，在生成 ``gato'' 时关注 ``cat''）
+\end{itemize}
+
+\paragraph{完整解码器层。}
+\label{full-decoder-layer.}
+
+每个解码器层包含三个子层（而编码器包含两个）：
+
+\begin{enumerate}
+  \item \textbf{Masked Multi-Head Self-Attention} + Residual + LayerNorm
+  \item \textbf{Multi-Head Cross-Attention}（连接到编码器输出）+ Residual + LayerNorm
+  \item \textbf{Feed-Forward Network} + Residual + LayerNorm
+\end{enumerate}
+
+\paragraph{从 Encoder-Decoder 到 Decoder-Only。}
+\label{from-encoder-decoder-to-decoder-only.}
+
+现代 LLM（GPT、Llama、Qwen）只使用解码器，完全移除了编码器和交叉注意力层。关键洞见是：对于生成式语言建模，一个因果（带遮蔽）自注意力堆栈已经足够，模型可以在一次前向传播中学会编码上下文并生成续写。这简化了架构、训练和模型推理，同时也更容易高效扩展。Encoder-decoder 模型（T5、BART）在输入/输出结构明确分离的任务（翻译、摘要）中仍然有价值；在多模态模型中，交叉注意力也会再次出现，由视觉编码器向语言解码器提供键/值。
+
+\subsection{Decoder-Only 与 Encoder-Decoder}
+\label{decoder-only-vs-encoder-decoder}
+
+现代 LLM 几乎都使用 decoder-only 架构，但理解它与 encoder-decoder 设计之间的权衡，有助于解释为什么会这样。
+
+\begin{tabular}{@{}lp{5cm}p{6.5cm}@{}}
+\toprule
+\textbf{架构} & \textbf{示例} & \textbf{使用场景} \\
+\midrule
+Decoder-only & GPT-4~\cite{openai2023gpt4}, Llama~\cite{grattafiori2024llama3}, Mistral~\cite{jiang2023mistral}, Qwen~\cite{qwen2024qwen25} & 自回归生成；聊天/推理能力的主流选择 \\
+Encoder-decoder & T5~\cite{raffel2020t5}, BART~\cite{lewis2020bart}, Flan-T5~\cite{chung2022flan} & Seq2seq（翻译、摘要）；现在较少见 \\
+Encoder-only & BERT~\cite{devlin2019bert}, RoBERTa~\cite{liu2019roberta} & 分类/嵌入；不用于生成 \\
+\bottomrule
+\end{tabular}
+
+\begin{warningbox}[为什么 Decoder-Only 胜出]
+Decoder-only 模型更简单（一个模型、一个损失），扩展性更好（所有参数都参与生成），并且支持统一训练（预训练 = 下一个 token 预测 = 微调目标）。对于纯生成任务，encoder-decoder 模型会把一部分容量消耗在编码器上。
+\end{warningbox}
+
+\subsection{嵌入：从离散 Token 到连续空间}
+\label{embeddings-from-discrete-tokens-to-continuous-space}
+
+在进行任何注意力或其他计算之前，Transformer 必须先把离散的 token ID 转换为神经网络能够处理的连续向量。这就是 \textbf{嵌入层} 的作用。
+
+\paragraph{什么是嵌入？}
+\label{what-is-an-embedding}
+
+嵌入是离散符号的一种学得的稠密向量表征。我们不是把单词 ``king'' 表示成一个大小为 $|\mathcal{V}| = 128{,}000$ 的 one-hot 向量（大部分为零），而是把它表示为 $\mathbb{R}^d$ 中的紧凑向量（例如 $d = 4096$），用来捕获它的 \emph{含义}。
+
+关键洞见是：\textbf{相似概念会得到相近向量}。在训练良好的嵌入空间中：
+
+\begin{itemize}
+  \item ``king'' 和 ``queen'' 距离很近（都表示王室概念）
+  \item ``king'' 和 ``bicycle'' 距离很远（无关）
+  \item 向量算术可以捕获关系：$\vec{\text{king}} - \vec{\text{man}} + \vec{\text{woman}} \approx \vec{\text{queen}}$
+\end{itemize}
+
+\begin{figure}[ht!]
+\centering
+\includegraphics[width=0.85\textwidth]{figures/fig_006_fig6.png}
+\caption{嵌入空间可视化（二维投影）：语义相似的词会聚集在一起。嵌入表在预训练期间学习这些位置，仅从文本共现模式中捕获含义。}
+\end{figure}
+
+\paragraph{嵌入表。}
+\label{the-embedding-table.}
+
+实践中，嵌入层就是一个矩阵 $\mathbf{E} \in \mathbb{R}^{|\mathcal{V}| \times d}$，第 $i$ 行存储 token $i$ 的嵌入向量：
+
+\begin{equation}
+\text{embed}(x_t) = \mathbf{E}[x_t] \in \mathbb{R}^d
+\end{equation}
+
+对于 token ID 序列 $[x_1, x_2, \ldots, x_n]$，嵌入只是一次简单的查表（索引）操作：
+\[
+\mathbf{H}_0 = [\mathbf{E}[x_1];\; \mathbf{E}[x_2];\; \ldots;\; \mathbf{E}[x_n]] \in \mathbb{R}^{n \times d}
+\]
+
+\begin{keybox}[Transformer 中的嵌入表]
+\begin{itemize}
+  \item \textbf{大小}: $|\mathcal{V}| \times d$。以 Llama-3 为例：$128{,}256 \times 4{,}096 = 525$M 参数（8B 模型的 6.5\%）。
+  \item \textbf{初始化}: 随机初始化（Xavier/normal），然后通过反向传播学习。
+  \item \textbf{权重绑定}: 很多模型会把嵌入矩阵与输出投影头 \emph{共享}：$W_{\text{head}} = \mathbf{E}^T$。这可以节省参数，并形成对称的编码-解码结构。
+  \item \textbf{输入}: Token ID（整数）$\to$ \textbf{输出}: $\mathbb{R}^d$ 中的稠密向量。
+  \item \textbf{梯度流}: 训练期间，只有当前 batch 中 token 对应的行会接收梯度更新（稀疏更新）。
+\end{itemize}
+\end{keybox}
+
+\begin{intuitionbox}[为什么嵌入有效]
+嵌入表会和模型其余部分端到端地一起学习。由于模型的训练目标是预测下一个 token，它必须学习一种表征，使得在相似上下文中出现的 token 具有相似向量。这就是分布假说：“要了解一个词，就看它周围的词”~\cite{firth1957synopsis}。嵌入层把这种统计结构压缩为稠密的几何结构。
+\end{intuitionbox}
+
+\paragraph{各向异性问题。}
+\label{the-anisotropy-problem.}
+
+当把预训练嵌入（例如来自 BERT 或 GPT-2）用于检索（RAG）、冷启动推荐系统等下游任务时，就会出现一个关键问题：学得的表征往往高度 \textbf{各向异性}，也就是它们占据嵌入空间中的一个狭窄锥体，而不是均匀分布在所有方向上~\cite{ethayarajh2019contextual}。
+
+\begin{figure}[ht!]
+\centering
+\includegraphics[width=0.85\textwidth]{figures/fig_007_fig7.png}
+\caption{嵌入空间中的各向同性与各向异性。左：各向同性嵌入均匀分布，使余弦相似度能可靠衡量语义相关性。右：各向异性嵌入（如 BERT 中发现的情况）聚集在狭窄锥体中，导致所有样本对都具有较高余弦相似度，而不管语义内容是否相关。白化变换可以恢复空间的各向同性。}
+\end{figure}
+
+\textbf{为什么这对应用很重要：}
+
+\begin{itemize}
+  \item \textbf{RAG / 检索}: 如果所有嵌入无论内容如何都有 $>0.7$ 的余弦相似度，检索排序就会接近随机，系统无法区分相关段落和无关段落。
+  \item \textbf{推荐系统}: 用预训练 LLM 嵌入表示物品/用户，只有在几何结构保留了有意义的相似性时才有效。
+  \item \textbf{聚类}: 各向异性嵌入会让簇坍缩，使自然分组无法被发现。
+\end{itemize}
+
+\paragraph{解决方案：白化。}
+\label{resolution-whitening.}
+
+一种简单有效的修复方法是 \textbf{白化}~\cite{su2021whitening}：使用线性变换让嵌入分布变为各向同性（零均值、单位协方差）：
+
+\begin{equation}
+\tilde{\mathbf{h}} = \mathbf{D}^{-1/2} \mathbf{U}^T (\mathbf{h} - \boldsymbol{\mu})
+\end{equation}
+
+其中 $\boldsymbol{\mu}$ 是平均嵌入，$\mathbf{U}\mathbf{D}\mathbf{U}^T$ 是协方差矩阵 $\Sigma = \frac{1}{N}\sum_i (\mathbf{h}_i - \boldsymbol{\mu})(\mathbf{h}_i - \boldsymbol{\mu})^T$ 的特征分解。
+
+\begin{keybox}[实践中的白化]
+\begin{itemize}
+  \item \textbf{作用}: 旋转并缩放嵌入空间，使所有方向具有相同方差（单位协方差）。
+  \item \textbf{效果}: 余弦相似度变得有意义：语义相似的样本对得分高，不相似的样本对得分低。
+  \item \textbf{额外收益}: 可以只保留前 $k$ 个特征向量来同时降维（类似 PCA），从而加快检索。
+  \item \textbf{成本}: 需要在代表性语料上计算协方差矩阵（一次性，$O(N \cdot d^2)$）。模型推理时，变换本身只是一次简单的矩阵乘法。
+  \item \textbf{替代方法}: 对比式微调（SimCSE）、基于 flow 的归一化，或使用促进各向同性的正则项进行训练。
+\end{itemize}
+\end{keybox}
+
+\subsection{自注意力机制}
+\label{self-attention-mechanism}
+
+自注意力是核心操作，它让序列中的每个 token 都能关注其他所有 token，并基于相关性计算加权组合。
+
+\begin{keybox}[缩放点积注意力]
+给定输入序列 $X \in \mathbb{R}^{n \times d}$，我们计算：
+\[
+Q = XW_Q, \quad K = XW_K, \quad V = XW_V \quad (W_Q, W_K, W_V \in \mathbb{R}^{d \times d_k})
+\]
+
+\[
+\text{Attention}(Q, K, V) = \text{softmax}\!\left(\frac{QK^T}{\sqrt{d_k}} + M\right) V
+\]
+其中 $M$ 是（自回归模型使用的）\textbf{因果掩码}：如果 $i \geq j$，则 $M_{ij} = 0$，否则为 $-\infty$。
+
+\textbf{直觉}: 每个 token 都会“关注”之前的所有 token，并根据 query-key 相似度对它们的 value 做加权平均。
+\end{keybox}
+
+\paragraph{计算复杂度。}
+\label{computational-complexity.}
+
+朴素注意力计算对序列长度具有 \textbf{二次成本}：
+
+\begin{itemize}
+  \item \textbf{时间}: $O(n^2 \cdot d)$ --- 计算 $QK^T$ 需要 $n^2$ 个点积，每个点积维度为 $d_k$。
+  \item \textbf{内存}: $O(n^2)$ --- 必须物化完整注意力矩阵才能应用 softmax。
+\end{itemize}
+
+对于 128K-token 上下文且 $d = 4096$ 的情况，仅注意力矩阵就有 $128\text{K} \times 128\text{K} = 16.4$ billion 个条目（FP32 中为 64 GB）。这种二次扩展是长上下文 LLM 的根本瓶颈。
+
+\vspace{6pt}
+\begin{table}[ht!]
+\centering
+\caption{注意力成本扩展：为什么朴素实现对长序列不可承受。}
+\begin{tabular}{@{}lllll@{}}
+\toprule
+\textbf{序列长度} & \textbf{注意力操作} & \textbf{矩阵大小} & \textbf{实际影响} \\
+\midrule
+2K & 4M & 16 MB & 快；可放入 SRAM \\
+8K & 64M & 256 MB & 配合 FlashAttention 可管理 \\
+32K & 1B & 4 GB & 需要内存高效 kernel \\
+128K & 16B & 64 GB & 超过单 GPU HBM \\
+1M & 1T & 4 TB & 没有次二次方法时不可行 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{驯服注意力成本的方法。}
+\label{approaches-to-taming-attention-cost.}
+
+有几类方案可以处理这个二次瓶颈：
+
+\begin{enumerate}
+  \item \textbf{具有 IO 感知的精确注意力（FlashAttention~\cite{dao2022flashattention}）}: 它不降低计算复杂度，但通过以适合 SRAM 的 tile 计算注意力，避免在 HBM 中物化 $n \times n$ 矩阵。关键是，FlashAttention 与下面的稀疏模式 \textbf{正交}：它是执行引擎，而不是注意力模式。生产系统经常把 FlashAttention 与滑动窗口或块稀疏掩码结合，同时获得 IO 效率和更少 FLOPs。我们会在第~\ref{flash-attention-algorithm-and-hardware-awareness} 节详细介绍该算法。
+  \item \textbf{滑动窗口 / 局部注意力}: 每个 token 只关注最近的 $w$ 个 token（例如 $w = 4096$）。成本变为 $O(n \cdot w)$，对 $n$ 线性。Mistral~\cite{jiang2023mistral}（窗口 $= 4096$）和 Longformer~\cite{beltagy2020longformer} 使用这种方式。它用全局上下文换取效率；实践中效果很好，因为多数注意力本来就是局部的。在现代栈中，滑动窗口掩码会在 FlashAttention kernel \emph{内部} 执行。
+  \item \textbf{稀疏注意力模式}: 将局部窗口与周期性全局 token 结合（例如每第 512 个 token 关注所有 token）。BigBird~\cite{zaheer2020bigbird} 和 LongT5~\cite{guo2022longt5} 使用这种方式。它以 $O(n\sqrt{n})$ 成本保留部分长程连通性。同样，FlashAttention 作为底层 kernel 处理非零注意力块。
+  \item \textbf{线性注意力 / 状态空间模型}: 使用结合律，把 $\text{softmax}(QK^T)V$ 替换为 $\phi(Q)(\phi(K)^T V)$，或重写为递归形式（Mamba~\cite{gu2023mamba}, RWKV~\cite{peng2023rwkv}）。理论总成本为 $O(n \cdot d^2)$。不同于上面的第 2--3 类，这些是会改变模型表达能力的 \emph{架构替代品}：无 softmax 注意力本质上表达能力更弱，而且经验上，这类模型在需要精确长程检索或复杂推理能力的任务上仍落后于 Transformer。
+  \item \textbf{KV cache 压缩}: 在模型推理时，压缩或逐出旧 KV 对来约束内存。相关技术包括：H$_2$O~\cite{zhang2023h2o}（heavy-hitter oracle，只保留高注意力 key）、StreamingLLM~\cite{xiao2024streamingllm}（保留初始 ``attention sink'' token + 最近窗口）以及量化 KV cache~\cite{liu2024kivi}。
+\end{enumerate}
+
+\begin{intuitionbox}[FlashAttention + 稀疏模式 = 两全其美]
+一个常见误解是 FlashAttention 是稀疏注意力的 \emph{替代方案}。并非如此。它是注意力 kernel 的 IO 优化，可以与任何注意力掩码自由组合。现代生产系统（例如 Mistral、DeepSeek）会把 FlashAttention 作为执行引擎，放在滑动窗口或块稀疏掩码 \emph{底层}。这样既能从稀疏性中减少 FLOPs，又能从 tiling 中获得最优内存访问模式。RingAttention~\cite{liu2023ringattention} 进一步把这一点扩展到多设备设置，沿序列维度把 tiled computation 分布到多个 GPU 上。
+
+线性注意力和状态空间模型（Mamba、RWKV）是真正不同的架构选择：它们牺牲完整成对交互，换取 $O(n)$ 计算。尽管理论上很优雅，但它们还没有在知识密集型或长程推理任务上达到 Transformer 的质量，前沿实验室仍继续使用精确注意力（配合 FlashAttention + 稀疏性）作为骨干。
+\end{intuitionbox}
+
+\subsection{多头注意力}
+\label{multi-head-attention}
+
+多头注意力不是计算单个注意力函数，而是并行运行多个注意力操作，每个头学习关注输入的不同方面（语法、语义、位置等）。
+
+\begin{keybox}[多头注意力]
+与其使用单个带 $d$ 维键/值的注意力函数，不如改用 $H$ 个并行头，每个头维度为 $d_k = d/H$：
+\[
+\text{MultiHead}(X) = \text{Concat}(\text{head}_1, \ldots, \text{head}_H) W_O
+\]
+每个头都可以学习不同的注意力模式（例如一个头关注语法，另一个关注语义，还有一个关注位置邻近性）。
+
+\textbf{Grouped Query Attention（GQA）}: Llama-3~\cite{grattafiori2024llama3} 使用比 Q 头更少的 K,V 头（例如 32 个 Q 头共享 8 个 KV 头）。这可以把 KV cache 大小降低 $4\times$，而质量损失很小。
+\end{keybox}
+
+\subsection{位置编码}
+\label{positional-encodings}
+
+Transformer 在结构上具有置换等变性；如果没有位置信息，模型无法区分 ``the cat sat on the mat'' 和 ``mat the on sat cat the''。位置编码注入序列顺序信号，使注意力能够推理 token 距离和方向。
+
+\begin{table}[ht!]
+\centering
+\caption{现代 LLM 中的位置编码方法。}
+\begin{tabular}{@{}lp{5cm}p{6.5cm}@{}}
+\toprule
+\textbf{方法} & \textbf{使用者} & \textbf{核心思想} \\
+\midrule
+Sinusoidal & Original Transformer & 在不同频率上使用固定 $\sin/\cos$。不学习。 \\
+Learned Absolute & GPT-2~\cite{radford2019gpt2}, BERT~\cite{devlin2019bert} & 为每个位置学习一个嵌入。受限于训练长度。 \\
+RoPE (Rotary) & Llama~\cite{grattafiori2024llama3}, Qwen~\cite{qwen2024qwen25}, Mistral~\cite{jiang2023mistral} & 按与位置相关的角度旋转 Q,K 向量。通过 NTK-aware scaling 外推。 \\
+ALiBi & BLOOM~\cite{workshop2023bloom}, MPT~\cite{mosaicml2023mpt} & 不使用位置嵌入；向注意力分数添加线性偏置 $-m|i-j|$。简单，外推效果好。 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{正弦（固定）位置编码。}
+\label{sinusoidal-fixed-positional-encoding.}
+
+这种方法在原始 Transformer~\cite{vaswani2017attention} 中提出，使用按几何间隔排列频率的固定正弦函数：
+\[
+\text{PE}(pos, 2i) = \sin\!\Bigl(\frac{pos}{10000^{2i/d}}\Bigr), \qquad
+  \text{PE}(pos, 2i{+}1) = \cos\!\Bigl(\frac{pos}{10000^{2i/d}}\Bigr)
+\]
+其中 $pos$ 是 token 位置，$i$ 是维度索引，$d$ 是模型维度。
+
+\textbf{动机：} 每个频率都以不同尺度编码位置（类似二进制计数）。作者假设模型可以学会关注相对位置，因为 $\text{PE}(pos+k)$ 可以表示为 $\text{PE}(pos)$ 的线性函数。
+
+\textbf{优点：} 无需学习参数；确定性；理论上支持任意长度。\\
+
+\textbf{缺点：} 实践中，在训练长度之外外推效果不好；模型必须间接地从绝对信号中学习解码相对位置；现在基本已被取代。
+
+\paragraph{学得的绝对位置嵌入。}
+\label{learned-absolute-positional-embedding.}
+
+GPT-2~\cite{radford2019gpt2} 和 BERT~\cite{devlin2019bert} 使用这种方法：一个可学习嵌入矩阵 $\mathbf{E}_{\text{pos}} \in \mathbb{R}^{L_{\max} \times d}$ 会被加到 token 嵌入上：
+\[
+h_0^{(pos)} = \text{TokenEmbed}(x_{pos}) + \mathbf{E}_{\text{pos}}[pos]
+\]
+
+\textbf{动机：} 让模型学习对任务最优的位置表征，而不是强加固定结构。
+
+\textbf{优点：} 灵活性最高；实现简单；在短序列上通常优于正弦位置编码。\\
+
+\textbf{缺点：} 最大长度 $L_{\max}$ 被写死；无法泛化到该长度之外；靠近 $L_{\max}$ 末尾的位置嵌入训练不足；额外增加 $L_{\max} \times d$ 个参数。
+
+\paragraph{旋转位置嵌入（RoPE）。}
+\label{rotary-position-embedding-rope.}
+
+RoPE~\cite{su2024roformer} 通过在二维子空间中 \emph{旋转} query 和 key 向量来编码位置：
+\[
+\text{RoPE}(x_m, m) = \begin{pmatrix} x_m^{(1)} \\ x_m^{(2)} \\ \vdots \\ x_m^{(d-1)} \\ x_m^{(d)} \end{pmatrix}
+  \odot
+  \begin{pmatrix} \cos m\theta_1 \\ \cos m\theta_1 \\ \vdots \\ \cos m\theta_{d/2} \\ \cos m\theta_{d/2} \end{pmatrix}
+  +
+  \begin{pmatrix} -x_m^{(2)} \\ x_m^{(1)} \\ \vdots \\ -x_m^{(d)} \\ x_m^{(d-1)} \end{pmatrix}
+  \odot
+  \begin{pmatrix} \sin m\theta_1 \\ \sin m\theta_1 \\ \vdots \\ \sin m\theta_{d/2} \\ \sin m\theta_{d/2} \end{pmatrix}
+\]
+其中 $\theta_i = 10000^{-2i/d}$，$m$ 是位置索引。关键性质是，旋转后的 query 与 key 之间的点积只依赖相对位置：
+\[
+\langle \text{RoPE}(q_m, m),\; \text{RoPE}(k_n, n) \rangle = f(q_m, k_n, m-n)
+\]
+
+\textbf{动机：} 在不使用显式偏置项的情况下实现相对位置编码，同时保持与线性注意力和 KV-caching 的兼容性。
+
+\textbf{优点：} 天然相对；不增加参数；兼容高效模型推理；可以通过 NTK-aware scaling~\cite{peng2023yarn} 或 YaRN（调整 $\theta$ base 或插值频率）扩展到更长上下文。\\
+
+\textbf{缺点：} 每次注意力操作略有额外计算（旋转 + 交错）；外推需要显式缩放策略；二维子空间中的旋转会施加结构，对所有任务未必最优。
+
+\begin{intuitionbox}[RoPE 长度扩展]
+要把在 $L$ 上训练的 RoPE 模型扩展到上下文长度 $L' > L$：
+
+\begin{itemize}
+  \item \textbf{位置插值}: 按 $L/L'$ 缩放位置，使所有位置都落入 $[0, L]$。简单，但会压缩分辨率。
+  \item \textbf{NTK-aware scaling}: 增大 $\theta$ base（例如 $10000 \to 10000 \cdot (L'/L)^{d/(d-2)}$），相当于拉伸高频成分，同时保留低频成分。
+  \item \textbf{YaRN}~\cite{peng2023yarn}: 将 NTK scaling 与注意力温度校正 $t = 0.1 \ln(s) + 1$ 结合，以补偿长距离下增加的熵。
+\end{itemize}
+\end{intuitionbox}
+
+\paragraph{ALiBi（Attention with Linear Biases）。}
+\label{alibi-attention-with-linear-biases.}
+
+ALiBi~\cite{press2022train} 采用完全不同的方法：\emph{不使用任何位置嵌入}。它从注意力分数中减去一个静态线性惩罚：
+\[
+\text{Attention}(Q, K, V) = \text{softmax}\!\left(\frac{QK^T}{\sqrt{d_k}} - m \cdot \bigl[|i-j|\bigr]_{i,j}\right) V
+\]
+其中 $m$ 是特定于 head 的斜率（按几何方式设置：对于总共 $H$ 个 head 中的 head $h$，$m_h = 2^{-8h/H}$）。偏置 $-m|i-j|$ 会形成一个软局部注意力窗口，其宽度随 head 而变化。
+
+\textbf{动机：} 位置应该让注意力偏向近邻 token（近因先验），但不应该干扰嵌入空间。ALiBi 完全在注意力分数空间中操作，避免用位置信号污染 token 表征。
+
+\textbf{优点：} 长度外推极好（在 1k 训练，能在 8k+ 工作）；零参数；实现很简单；每个 head 的斜率不同，带来多尺度局部性。\\
+
+\textbf{缺点：} 对需要精确长程位置推理的任务表达能力较弱（例如“第 5 个词是什么？”）；线性衰减是一种很强的归纳偏置，未必适合所有领域；由于 RoPE 在短上下文上表现更好，近年基本被 RoPE 取代。
+
+\begin{table}[ht!]
+\centering
+\caption{位置编码比较：实践权衡。}
+\begin{tabular}{@{}lp{2.5cm}p{2.8cm}p{2.8cm}p{2.8cm}@{}}
+\toprule
+ & \textbf{Sinusoidal} & \textbf{Learned Abs.} & \textbf{RoPE} & \textbf{ALiBi} \\
+\midrule
+额外参数 & 无 & $L_{\max} \times d$ & 无 & 无 \\
+位置类型 & 绝对 & 绝对 & 相对 & 相对（隐式） \\
+长度外推 & 差 & 无 & 好（配合缩放） & 极好 \\
+计算开销 & 可忽略 & 可忽略 & 小 & 可忽略 \\
+主导时期 & 2017--19 & 2018--20 & 2022--至今 & 2022--23 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{扩展到超长上下文（100K--1M+ Token）。}
+\label{scaling-to-extremely-long-contexts-100k1m-tokens.}
+
+现代前沿模型（Claude~\cite{anthropic2024claude3} 支持 200K--1M 上下文，Gemini 1.5~\cite{geminiteam2024gemini15} 支持 1M+，GPT-4~\cite{openai2023gpt4} 支持 128K）需要位置编码在远超训练长度后仍保持可靠。当前主流方案包括：
+
+\begin{enumerate}
+  \item \textbf{使用频率缩放的 RoPE}: 这是把 RoPE 扩展到训练长度之外的标准方法。不是重新训练，而是重新缩放基础频率 $\theta$：
+\[
+\theta'_i = \theta_i \cdot \left(\frac{L_{\text{target}}}{L_{\text{train}}}\right)^{2i/d}
+\]
+变体包括：
+
+\begin{itemize}
+  \item \textbf{线性缩放}（Position Interpolation）~\cite{chen2023extending}: 直接把位置索引除以因子 $s$。成本低，但在高扩展比例下质量下降。
+  \item \textbf{NTK-aware scaling}~\cite{peng2023yarn}: 缩放基础频率 $\theta = 10000 \to 10000 \cdot s^{d/(d-2)}$。在扩展低频（全局）范围的同时，保留高频（局部）信息。
+  \item \textbf{YaRN}~\cite{peng2023yarn}（Yet another RoPE extensioN）: 将 NTK scaling、注意力温度校正，以及少量长上下文语料上的微调结合起来。Llama-3 使用它从 8K 训练长度扩展到 128K 部署长度。
+  \item \textbf{Dynamic NTK}~\cite{peng2023yarn}: 在模型推理时，根据实际序列长度动态调整缩放因子。无需固定扩展比例，模型会随着上下文增长而适配。
+\end{itemize}
+  \item \textbf{在长数据上继续预训练}: 即使采用了 RoPE scaling，模型仍会受益于在长文档上进行一个短暂的继续预训练阶段（1--5B token）。这会教模型真正去 \emph{使用} 远距离上下文，而不只是在位置上容忍它的存在。Llama-3.1 采用了渐进式方案：8K $\to$ 64K $\to$ 128K。
+  \item \textbf{Ring Attention / Blockwise Parallel}~\cite{liu2023ringattention}: 对超过单 GPU 内存的序列（1M+ token），Ring Attention 会把序列按环形拓扑分布到多个 GPU。每个 GPU 持有一个块，并沿环传递 KV 块，计算局部注意力 tile。这能在保留精确注意力的同时，使内存随 GPU 数量线性扩展。
+  \item \textbf{混合架构}: 一些系统在大多数层中使用局部滑动窗口（例如 4K），只在选定层（例如每第 4 层）使用全注意力。这让大部分计算具有 $O(n \cdot w)$ 成本，同时保持全局信息流。
+\end{enumerate}
+
+\begin{warningbox}[长上下文 $\neq$ 长上下文使用]
+拥有 1M 上下文长度的模型并不一定能有效使用全部 1M token。“lost in the middle” 现象~\cite{liu2024lost} 表明，模型往往关注长上下文的开头和结尾，而低效利用中间信息。有效的长上下文利用既需要位置编码支持，也需要在奖励长程检索的任务上训练。
+\end{warningbox}
+
+\subsection{前馈网络（MLP）}
+\label{feed-forward-network-mlp}
+
+每个 Transformer 模块都包含一个独立应用于每个位置的 MLP：
+\[
+\text{FFN}(x) = W_2 \cdot \sigma(W_1 x + b_1) + b_2
+\]
+其中 $W_1 \in \mathbb{R}^{d \times 4d}$，$W_2 \in \mathbb{R}^{4d \times d}$。现代 LLM 使用：
+
+\begin{itemize}
+  \item \textbf{SwiGLU 激活}: $\text{FFN}(x) = W_2 (\text{Swish}(W_1 x) \odot W_3 x)$，Llama~\cite{grattafiori2024llama3}、Mistral~\cite{jiang2023mistral} 使用这种方式。它需要 3 个权重矩阵，但性能更好。
+  \item 隐藏维度通常是 $8/3 \times d$（为了 Tensor Core 效率，会四舍五入到 256 的倍数）。
+\end{itemize}
+
+\begin{intuitionbox}[把 FFN 看作记忆]
+近期工作~\cite{geva2021transformer} 表明，FFN 层像一种 \emph{键值（key-value）记忆}：$W_1$ 的行是键（要匹配的模式），$W_2$ 的列是值（要输出的信息）。FFN 会根据当前隐藏状态“检索”存储的知识。
+\end{intuitionbox}
+
+\subsection{层归一化}
+\label{layer-normalization}
+
+层归一化通过在特征维度上归一化激活来稳定训练。它相对于 attention/FFN 子层的位置会显著影响训练动态。
+
+\paragraph{LayerNorm 如何工作。}
+\label{how-layernorm-works.}
+
+给定隐藏状态向量 $\mathbf{x} \in \mathbb{R}^d$（单个 token 的表征），LayerNorm~\cite{ba2016layernorm} 计算：
+
+\begin{equation}
+\text{LayerNorm}(\mathbf{x}) = \gamma \odot \frac{\mathbf{x} - \mu}{\sqrt{\sigma^2 + \epsilon}} + \beta
+\end{equation}
+
+其中：
+
+\begin{itemize}
+  \item $\mu = \frac{1}{d}\sum_{i=1}^{d} x_i$（在 $d$ 个特征维度上求均值）
+  \item $\sigma^2 = \frac{1}{d}\sum_{i=1}^{d} (x_i - \mu)^2$（在特征上求方差）
+  \item $\gamma, \beta \in \mathbb{R}^d$ 是 \textbf{学得的} 缩放和平移参数（逐维）
+  \item $\epsilon \approx 10^{-5}$ 防止除零
+\end{itemize}
+
+\textbf{与 BatchNorm 的关键区别}: LayerNorm 对单个样本的 \emph{特征维度} 做归一化，而不是跨 batch 做归一化。这使它与 batch size 无关，并且在训练和模型推理时行为一致。
+
+\paragraph{RMSNorm --- 现代简化。}
+\label{rmsnorm-the-modern-simplification.}
+
+RMSNorm~\cite{zhang2019rmsnorm} 去掉了均值居中步骤，只用均方根做归一化：
+
+\begin{equation}
+\text{RMSNorm}(\mathbf{x}) = \gamma \odot \frac{\mathbf{x}}{\text{RMS}(\mathbf{x})}, \qquad \text{RMS}(\mathbf{x}) = \sqrt{\frac{1}{d}\sum_{i=1}^{d} x_i^2}
+\end{equation}
+
+没有 $\beta$（平移）参数，也没有减均值，只有缩放。这样每个 token 少一次 reduction 操作，在 GPU 上约快 $\sim$5--10\%，同时模型质量相当。所有现代 LLM（Llama、Mistral、Qwen）都使用 RMSNorm。
+
+\begin{keybox}[Pre-LN 与 Post-LN]
+\begin{itemize}
+  \item \textbf{Post-LN}（原始 Transformer）: $h + \text{LayerNorm}(\text{Attn}(h))$。需要谨慎 warmup；训练可能不稳定。
+  \item \textbf{Pre-LN}（GPT-2+、所有现代 LLM）: $h + \text{Attn}(\text{LayerNorm}(h))$。稳定训练；允许更高学习率。
+  \item \textbf{RMSNorm}（Llama~\cite{grattafiori2024llama3}, Mistral~\cite{jiang2023mistral}）: 不做均值居中的简化 LayerNorm：$\text{RMSNorm}(x) = x / \text{RMS}(x) \cdot \gamma$。略快，质量相同。
+\end{itemize}
+\end{keybox}
+
+\begin{intuitionbox}[为什么归一化对深层网络很重要]
+如果没有归一化，激活会在逐层传播时呈指数级增长或缩小（激活爆炸/消失）。一个没有 LayerNorm 的 128 层 Transformer，第一层和最后一层之间的幅值可能相差 $10^{30}\times$。归一化把每层输出约束在可预测范围内，使梯度流稳定，也让优化器可以在整个网络中使用一致的学习率。
+\end{intuitionbox}
+
+\subsection{模型大小参考}
+\label{model-size-reference}
+
+下表汇总了常用开放权重模型的关键架构参数（截至 2025 年的最新版本），为理解规模和设计选择提供快速参考。
+
+\begin{table}[ht!]
+\centering
+\caption{流行开放权重 LLM 的架构参数（2024--2025 代）。}
+\footnotesize
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{2.9cm}>{\raggedright\arraybackslash}X>{\centering\arraybackslash}p{1.05cm}>{\centering\arraybackslash}p{1.2cm}>{\centering\arraybackslash}p{1.15cm}>{\centering\arraybackslash}p{1.25cm}>{\centering\arraybackslash}p{1.25cm}@{}}
+\toprule
+\textbf{模型} & \textbf{参数量} & \textbf{层数} & \textbf{$d$} & \textbf{Heads} & \textbf{KV Heads} & \textbf{上下文} \\
+\midrule
+Llama-3.1 8B~\cite{grattafiori2024llama3} & 8B & 32 & 4096 & 32 & 8 & 128K \\
+Llama-3.1 405B~\cite{grattafiori2024llama3} & 405B & 126 & 16384 & 128 & 8 & 128K \\
+Llama-4 Maverick~\cite{meta2025llama4} & 400B (17B active) & 48 & 5120 & 40 & 8 & 1M \\
+Mistral Large 2~\cite{jiang2024mistrallarge2} & 123B & 88 & 12288 & 96 & 8 & 128K \\
+Qwen-2.5 72B~\cite{qwen2024qwen25} & 72B & 80 & 8192 & 64 & 8 & 128K \\
+DeepSeek-V3~\cite{deepseekv3} & 671B (37B active) & 61 & 7168 & 128 & MLA & 128K \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\emph{注}: 标记为 ``active'' 参数的模型使用专家混合模型（MoE）架构：总参数量表示模型容量，active 参数表示每 token 计算成本。DeepSeek-V3 使用 Multi-head Latent Attention（MLA），而不是标准 GQA，将 KV 压缩到低秩潜空间中。
+
+\subsection{注意力病态现象}
+\label{attention-pathologies}
+
+虽然注意力机制很强大，但它也表现出系统性的失效模式，实践者必须理解这些问题，尤其是在扩展到长上下文或解释模型行为时。
+
+\subsubsection{Attention Sink}
+\label{attention-sink}
+
+\paragraph{现象。}
+\label{the-phenomenon.}
+
+Xiao 等人~\cite{xiao2024efficient} 发现，Transformer 模型会把异常高的注意力分数分配给序列中的 \emph{第一个 token}，而不管它的语义内容是什么。即使第一个 token 是没有意义的 \texttt{<BOS>} 标记，各层注意力头也会持续关注它，有时占总注意力质量的 20--50\%。
+
+\paragraph{为什么会发生。}
+\label{why-it-happens.}
+
+Softmax 注意力必须生成有效概率分布（$\sum_j \alpha_j = 1$）。当没有任何 key 对 query 特别相关时，模型需要一个“倾倒”位置来吸收未使用的注意力质量。训练期间，第一个 token 总是存在，且位置可预测，因此会成为默认 sink。它相当于一个 \emph{no-op 注意力目标}：模型学会把无关注意力路由到这里，而不是不可预测地分散到其他位置。
+
+\[
+\alpha_{\text{sink}} = \frac{\exp(q^\top k_0 / \sqrt{d})}{\sum_{j} \exp(q^\top k_j / \sqrt{d})} \gg \frac{1}{n} \quad \text{(even when } k_0 \text{ is semantically irrelevant)}
+\]
+
+\paragraph{后果。}
+\label{consequences.}
+
+\begin{itemize}
+  \item \textbf{流式模型推理失败}: 使用滑动窗口 KV cache 时，如果逐出第一个 token，困惑度会灾难性飙升，因为模型失去了 attention sink。
+  \item \textbf{误导性的可解释性}: 朴素注意力可视化会显示第一个 token 很“重要”，但它只是一个数学伪象。
+  \item \textbf{上下文窗口浪费}: sink token 占据一个 KV cache 槽位，但不携带有用信息。
+\end{itemize}
+
+\paragraph{解决方案。}
+\label{solutions.}
+
+\begin{itemize}
+  \item \textbf{StreamingLLM}~\cite{xiao2024efficient}: 在 KV cache 中始终保留前 $k$ 个 token（``attention sinks''）以及最近滑动窗口。这样可以用有界内存实现无限长度生成。
+  \item \textbf{设计上的 sink token}: 一些模型（例如 Mistral）在训练期间会前置专用 sink token，明确用来吸收残余注意力。
+  \item \textbf{Softmax 替代方案}: 用 ReLU attention 或 sigmoid gating 替换 softmax，使零注意力可以被表达，而不需要倾倒目标。
+\end{itemize}
+
+\subsubsection{注意力稀释}
+\label{attention-dilution}
+
+\paragraph{现象。}
+\label{the-phenomenon.-1}
+
+随着序列长度 $n$ 增长，每个 query 必须把注意力预算分配给更多的键。每个 token 的平均注意力权重会按 $O(1/n)$ 下降，使模型越来越难集中到少数真正相关的位置上。这个问题被称为 \emph{注意力稀释} 或 \emph{注意力扩散}~\cite{liu2024lost}。
+
+\paragraph{“Lost in the Middle” 效应。}
+\label{the-lost-in-the-middle-effect.}
+
+Liu 等人~\cite{liu2024lost} 表明，LLM 会表现出 U 形检索曲线：放在长上下文 \emph{开头} 或 \emph{结尾} 的信息能被可靠检索，但 \emph{中间} 的信息经常被忽略。这是注意力稀释与 RoPE/ALiBi 位置偏置叠加后的直接结果：
+
+\paragraph{为什么会发生。}
+\label{why-it-happens.-1}
+
+\begin{itemize}
+  \item \textbf{Softmax 饱和}: 当 key 很多时，softmax 温度实际上会降低，使分布更均匀（熵更高）。
+  \item \textbf{位置衰减}: RoPE 的相对位置编码会随距离引入自然衰减，抑制对中间位置的注意力，因为这些位置既远离开头也远离结尾。
+  \item \textbf{训练分布}: 在较短序列上训练的模型会形成偏向近邻上下文的注意力模式。
+\end{itemize}
+
+\paragraph{缓解策略。}
+\label{mitigation-strategies.}
+
+\begin{itemize}
+  \item \textbf{显式检索}: 把相关上下文放在 prompt 的开头或结尾；使用 RAG，避免依赖中间位置。
+  \item \textbf{长上下文训练}: 在长文档上训练，并让关键信息出现在不同位置~\cite{fu2024data}。
+  \item \textbf{层次化注意力}: 使用 Mamba~\cite{gu2024mamba} 或 RWKV 等架构，完全避开 $O(n^2)$ 注意力瓶颈。
+  \item \textbf{Landmark tokens}: 在上下文中插入可检索标记，作为注意力“路标”。
+  \item \textbf{温度缩放}: 一些实现会按 $\log n$ 缩放注意力 logits，以抵消长序列中的稀释。
+\end{itemize}
+
+\subsubsection{其他注意力现象}
+\label{other-attention-phenomena}
+
+\begin{table}[ht!]
+\centering
+\caption{大型 Transformer 中观察到的其他注意力模式。}
+\small
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{3.2cm}>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}X@{}}
+\toprule
+\textbf{模式} & \textbf{描述} & \textbf{影响} \\
+\midrule
+\textbf{注意力头专门化} & 不同 head 学到不同角色：语法 head、共指 head、位置 head~\cite{voita2019analyzing} & 并非所有 head 都同等重要；很多可以剪枝 \\
+\textbf{归纳头} & 实现 [A][B]...[A] $\to$ [B] 复制的 head~\cite{olsson2022context} & 对上下文内学习至关重要；会在 2 层以上模型中出现 \\
+\textbf{注意力坍缩} & 在深层网络中，注意力分布可能收敛（所有 head 关注相同位置） & 损害表达能力；可通过注意力多样性损失处理 \\
+\textbf{检索头} & 特定 head 专门从上下文中检索事实信息~\cite{wu2024retrieval} & 解释了为什么剪掉某些 head 会导致幻觉激增 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{用于可解释性的注意力可视化}
+\label{visualizing-attention-for-explainability}
+
+注意力权重提供了观察模型推理过程的窗口，但必须谨慎解读。
+
+\subsubsection{注意力可视化方法}
+\label{attention-visualization-methods}
+
+\paragraph{原始注意力图。}
+\label{raw-attention-maps.}
+
+最简单的方法是：把每个 head 和每一层的 $n \times n$ 注意力矩阵
+\[
+A = \text{softmax}(QK^\top/\sqrt{d})
+\]
+绘制为热力图。BertViz~\cite{vig2019bertviz} 等工具可以渲染交互式多头可视化。
+
+\paragraph{Attention rollout。}
+\label{attention-rollout.}
+
+单层原始注意力具有误导性，因为信息会通过残差连接流经 \emph{所有} 层。Abnar 和 Zuidema~\cite{abnar2020quantifying} 提出 \emph{attention rollout}：将跨层注意力矩阵相乘，近似从输入到输出的总信息流：
+\[
+R^{(l)} = A^{(l)} \cdot R^{(l-1)}, \quad R^{(0)} = I
+\]
+其中 $A^{(l)}$ 是第 $l$ 层的注意力矩阵（在 head 间平均），并已调整为包含残差连接：$A^{(l)} = 0.5 \cdot A^{(l)}_{\text{raw}} + 0.5 \cdot I$。
+
+\paragraph{梯度加权注意力。}
+\label{gradient-weighted-attention.}
+
+把注意力权重与梯度信息结合起来，识别哪些被关注的 token 实际上 \emph{影响} 了输出~\cite{barkan2021grad}：
+\[
+\text{Relevance}(i) = \alpha_i \cdot \left|\frac{\partial y}{\partial h_i}\right|
+\]
+这回应了“高注意力 $\neq$ 高影响力”的批评：一个 token 可以得到高注意力，但沿着近零权重路径被处理。
+
+\begin{warningbox}[注意力不是解释]
+Jain 和 Wallace~\cite{jain2019attention} 表明，注意力权重通常与基于梯度的特征重要性不相关，而且对抗性注意力分布可以产生相同输出。应把注意力可视化用作 \emph{假设生成器}，而不是忠实解释。对于因果归因，应优先使用基于梯度的方法、探针或机制可解释性。
+\end{warningbox}
+
+\subsubsection{使用稀疏自编码器（SAE）进行机制可解释性}
+\label{mechanistic-interpretability-with-sparse-autoencoders-saes}
+
+\paragraph{可解释性问题。}
+\label{the-interpretability-problem.}
+
+Transformer MLP 和残差流中的单个神经元通常是 \emph{多语义的}：一个神经元会对多个无关概念激活（例如“蓝色 AND 学术引用 AND 单词 ‘the’”）。这使得直接的神经元级解释不可靠。
+
+\paragraph{稀疏自编码器。}
+\label{sparse-autoencoders.}
+
+Cunningham 等人~\cite{cunningham2023sparse} 与 Bricken 等人~\cite{bricken2023monosemanticity} 证明，在模型激活上训练稀疏自编码器（SAE）可以把多语义表征分解为 \emph{单语义特征}，也就是每个都对应单一概念的可解释方向：
+
+\[
+h = W_{\text{dec}} \cdot \text{ReLU}(W_{\text{enc}} \cdot x + b_{\text{enc}}) + b_{\text{dec}}
+\]
+
+其中 $W_{\text{enc}} \in \mathbb{R}^{m \times d}$ 且 $m \gg d$（过完备基），ReLU + 稀疏惩罚确保每个输入只激活少量特征。
+
+\paragraph{SAE 可解释性的关键发现：}
+\label{key-findings-from-sae-interpretability}
+
+\begin{itemize}
+  \item 特征是 \emph{单语义的}: 每个都编码一个人类可解释概念（“Python 代码”“提到金门大桥”“第一人称叙事”）~\cite{bricken2023monosemanticity}。
+  \item 特征是 \emph{可操控的}: 把某个特征的激活夹到高/低值，可以直接控制模型行为（例如强制打开 ``Golden Gate Bridge'' 特征，会让模型在每个回答中都提到它）~\cite{templeton2024scaling}。
+  \item 特征可以组合：复杂行为来自简单特征的组合。
+  \item SAE 可扩展：Templeton 等人~\cite{templeton2024scaling} 在 Claude 3 Sonnet 上训练了多达 34M 特征的 SAE，并找到了与安全相关概念（欺骗、谄媚、危险请求）对应的可解释特征。
+\end{itemize}
+
+\begin{keybox}[SAE 训练配方]
+\begin{enumerate}
+  \item 在大规模语料上收集某个特定模型层的激活。
+  \item 训练一个在隐藏层上带 $L_1$ 惩罚的稀疏自编码器：$\mathcal{L} = \|x - \hat{x}\|_2^2 + \lambda \|z\|_1$。
+  \item 学得的编码器方向（$W_{\text{enc}}$ 的各行）是候选特征。
+  \item 验证：对每个特征，找到最大激活样本，并检查语义一致性。
+  \item 可选：测量 \emph{feature absorption} 和 \emph{dead features}，评估 SAE 质量。
+\end{enumerate}
+\end{keybox}
+
+\subsubsection{自然语言自编码器（Anthropic，2026）}
+\label{natural-language-autoencoders-anthropic-2026}
+
+SAE 会把激活分解为可解释的 \emph{向量}，但理解这些特征仍然需要人工检查最大激活样本。Anthropic 的 Natural Language Autoencoders（NLAEs）~\cite{anthropic2026nla} 采用了完全不同的方法：用 \emph{自然语言描述} 替代稀疏瓶颈，使可解释性自动化。
+
+\paragraph{NLAE 如何工作。}
+\label{how-nlaes-work.}
+
+\begin{enumerate}
+  \item \textbf{编码器}: 一个语言模型读取隐藏激活（或输入文本），并生成对活跃概念的自然语言描述，例如“文本讨论法国菜，并使用正式的学术语气。”
+  \item \textbf{解码器}: 第二个语言模型读取自然语言描述，并重构原始激活（或预测下一个 token）。
+  \item \textbf{训练}: 编码器和解码器端到端训练，以最小化重构损失；瓶颈是可变长度自然语言字符串，而不是稀疏向量。
+\end{enumerate}
+
+\paragraph{相对于 SAE 的优势。}
+\label{advantages-over-saes.}
+
+\begin{itemize}
+  \item \textbf{自解释}: 特征 \emph{字面上就是} 自然语言，无需人工标注。
+  \item \textbf{可组合}: 能表达复杂的关系性概念（例如“对事实性主张的讽刺回应”），而 SAE 特征无法把这些表达为单一方向。
+  \item \textbf{层次化}: 描述可以在同一表征中同时捕获细粒度（词级）和粗粒度（文档级）属性。
+  \item \textbf{可审计}: 瓶颈描述可由人类读取，因此可以直接检查模型“认为”文本中存在什么信息。
+\end{itemize}
+
+\paragraph{局限。}
+\label{ch01-limitations.}
+
+NLAE 在解释回路中引入了一个语言模型，因此计算成本较高，并且可能像其他任何由模型生成的解释一样，存在忠实性问题。它们也很难表示 SAE 可以自然处理的子符号特征（几何模式、精确数值），因为 SAE 能用激活幅度表示这些信息。
+
+\begin{intuitionbox}[可解释性工具栈]
+可以把可解释性工具看成一个层级：
+
+\begin{enumerate}
+  \item \textbf{注意力图}: “模型在看什么？”（最便宜，最不忠实）
+  \item \textbf{探针分类器}: “这一层编码了什么信息？”
+  \item \textbf{稀疏自编码器}: “哪些单语义特征处于活跃状态？”（可扩展，需要人工标注）
+  \item \textbf{自然语言自编码器}: “模型认为正在发生什么？”（自解释，成本高）
+  \item \textbf{因果追踪 / patching}: “哪些组件实际导致了这个输出？”（最忠实，成本最高）
+\end{enumerate}
+
+每一层都在成本、可扩展性和解释忠实性之间做权衡。
+\end{intuitionbox}
+
+\section{预测头：Transformer 输出什么}
+\label{prediction-heads-what-transformers-output}
+
+Transformer 主体会为每个位置生成上下文化隐藏状态 $\mathbf{h}_t \in \mathbb{R}^d$。我们对这些隐藏状态 \emph{做什么}，也就是使用什么 \textbf{预测头}，定义了任务。只要替换 head，同一个 Transformer backbone 就能服务于截然不同的用途。
+
+\begin{figure}[ht!]
+\centering
+\includegraphics[width=0.85\textwidth]{figures/fig_008_prediction-heads.png}
+\caption{同一个 Transformer backbone 通过替换预测头支持不同任务。本文使用的三个 head 在最终投影层以下共享完全相同的架构。}
+\label{fig:prediction-heads}
+\end{figure}
+
+\subsection{语言建模头（预训练）}
+\label{language-modeling-head-pretraining}
+
+标准 LM head 会把最终隐藏状态投影为词表 logits，并使用下一个 token 上的交叉熵损失训练：
+
+\begin{equation}
+P(x_{t+1} | x_{\leq t}) = \text{softmax}(\mathbf{W}_{\text{head}} \cdot \mathbf{h}_t + \mathbf{b})
+\end{equation}
+
+其中 $\mathbf{W}_{\text{head}} \in \mathbb{R}^{|\mathcal{V}| \times d}$（通常与嵌入矩阵绑定：$\mathbf{W}_{\text{head}} = \mathbf{E}^T$）。
+
+\begin{keybox}[LM Head 属性]
+\begin{itemize}
+  \item \textbf{训练目标}: 因果语言建模（为每个位置预测下一个 token）
+  \item \textbf{损失}: $\mathcal{L}_{\text{LM}} = -\frac{1}{T}\sum_{t=1}^{T} \log P(x_t | x_{<t})$
+  \item \textbf{标签}: 每个 token 既是输入（右移后）也是目标（左移后）
+  \item \textbf{使用阶段}: 在大规模语料上预训练（数万亿 token）
+  \item \textbf{关键洞见}: 模型会把通用语言理解作为下一个 token 预测的副产物学出来
+\end{itemize}
+\end{keybox}
+
+\subsection{条件生成头（SFT / 指令遵循）}
+\label{conditional-generation-head-sft-instruction-following}
+
+对于监督微调（SFT），架构与 LM head \emph{完全相同}，仍然是到词表 logits 的同一个线性投影。区别只在于 \emph{我们在哪些位置上计算损失}：
+
+\begin{equation}
+\mathcal{L}_{\text{SFT}} = -\frac{1}{|y|}\sum_{t=1}^{|y|} \log P(y_t | x_{\text{prompt}}, y_{<t})
+\end{equation}
+
+\begin{keybox}[条件 Head：与 LM Head 的关键差异]
+\begin{itemize}
+  \item \textbf{损失遮蔽}: 只在 \emph{响应} token 上计算损失，不在 prompt/指令上计算。prompt 提供上下文，但不提供梯度信号。
+  \item \textbf{条件化}: 模型学习在特定指令格式（系统提示、用户查询、工具调用）的 \emph{条件下} 生成响应。
+  \item \textbf{格式 token}: 特殊 token（\texttt{<|user|>}、\texttt{<|assistant|>}）引导模型生成结构化输出。
+  \item \textbf{使用阶段}: 在精选的指令-响应对上做 SFT；也用于 RL 策略生成（生成动作/响应的策略 head）。
+\end{itemize}
+\end{keybox}
+
+\begin{intuitionbox}[同一个 Head，不同训练信号]
+LM head 和 SFT head 在架构上完全相同（同一个 $\mathbf{W}_{\text{head}}$）。唯一差别是，在 SFT 期间，我们会遮蔽 prompt token 上的损失。这个细微变化会把一个通用文本预测器变成指令遵循助手。Head 学会根据条件上下文“激活”不同生成模式。
+\end{intuitionbox}
+
+\subsection{价值头（用于 RL 的回归）}
+\label{value-head-regression-for-rl}
+
+在强化学习（PPO、GRPO）中，我们需要估计一个状态 \emph{有多好}，这需要标量输出，而不是词表 logits。\textbf{价值头} 会用一个简单回归层替换 LM 投影：
+
+\begin{equation}
+V(s_t) = \mathbf{w}_{\text{value}}^T \cdot \mathbf{h}_t + b \in \mathbb{R}
+\end{equation}
+
+其中 $\mathbf{w}_{\text{value}} \in \mathbb{R}^d$，$b \in \mathbb{R}$。
+
+\begin{keybox}[价值头属性]
+\begin{itemize}
+  \item \textbf{输出}: 单个标量（从该状态出发的期望累积奖励）
+  \item \textbf{损失}: 预测回报与实际回报之间的 MSE：$\mathcal{L}_V = \frac{1}{T}\sum_t (V(s_t) - R_t)^2$
+  \item \textbf{架构}: 线性层 $\mathbb{R}^d \to \mathbb{R}^1$（有时带小 MLP：$d \to 256 \to 1$）
+  \item \textbf{Backbone 共享}: 通常与策略共享 Transformer 主体（使用单独价值头），或使用完全独立的 critic 网络
+  \item \textbf{使用阶段}: PPO 优势估计（GAE）、奖励模型打分
+\end{itemize}
+\end{keybox}
+
+\subsection{Head 选择总结}
+\label{head-selection-summary}
+
+\begin{table}[ht!]
+\centering
+\caption{本文中使用的预测头及其训练上下文。}
+\begin{tabular}{@{}lp{2.5cm}p{2.8cm}p{2.8cm}p{2.8cm}@{}}
+\toprule
+\textbf{Head} & \textbf{输出} & \textbf{损失} & \textbf{阶段} & \textbf{目的} \\
+\midrule
+LM Head & $\mathbb{R}^{|\mathcal{V}|}$ & 交叉熵（所有 token） & 预训练 & 从原始文本学习语言 \\
+Conditional Head & $\mathbb{R}^{|\mathcal{V}|}$ & 交叉熵（仅响应） & SFT & 学会遵循指令 \\
+Value Head & $\mathbb{R}^1$ & MSE & RL (PPO) & 估计用于优势的状态价值 \\
+Reward Head & $\mathbb{R}^1$ & Pairwise ranking & RM training & 对响应质量打分 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{warningbox}[Head 初始化很重要]
+向预训练 LM 添加价值头时，应把它初始化到接近零（小随机权重）。如果初始化值很大，初始价值估计会严重错误，导致巨大的优势值和不稳定的 PPO 更新。常见做法是用 $\mathcal{N}(0, 1/\sqrt{d})$ 初始化最终线性层，或直接初始化为零。
+\end{warningbox}
+
+\subsection{HuggingFace 实现}
+\label{huggingface-implementation}
+
+\begin{lstlisting}[style=pythonstyle, caption={使用 HuggingFace 加载并使用不同预测头。}]
+from transformers import (
+    AutoModelForCausalLM,          # LM head (pretraining + SFT)
+    AutoModelForSequenceClassification,  # Reward head
+    AutoTokenizer,
+)
+from trl import AutoModelForCausalLMWithValueHead  # Value head (PPO)
+import torch
+
+model_name = "meta-llama/Llama-3.1-8B-Instruct"
+tokenizer = AutoTokenizer.from_pretrained(model_name)
+
+# === 1. LM Head (Pretraining / SFT) ===
+# The default CausalLM model -- projects hidden states to vocab logits
+lm_model = AutoModelForCausalLM.from_pretrained(
+    model_name,
+    torch_dtype=torch.bfloat16,
+    device_map="auto",
+)
+# lm_model.lm_head: Linear(hidden_size -> vocab_size)
+# Output: logits of shape (batch, seq_len, vocab_size)
+
+inputs = tokenizer("The capital of France is", return_tensors="pt")
+outputs = lm_model(**inputs)
+next_token_logits = outputs.logits[:, -1, :]  # (batch, vocab_size)
+probs = torch.softmax(next_token_logits, dim=-1)
+
+# === 2. Conditional Head (SFT) ===
+# Architecturally identical to LM head -- difference is in loss masking
+# During SFT, we only compute loss on response tokens:
+messages = [
+    {"role": "user", "content": "What is 2+2?"},
+    {"role": "assistant", "content": "4"},
+]
+formatted = tokenizer.apply_chat_template(messages, return_tensors="pt")
+labels = formatted.clone()
+# Mask prompt tokens (set to -100 so cross-entropy ignores them)
+prompt_len = len(tokenizer.apply_chat_template(messages[:1]))
+labels[:, :prompt_len] = -100
+loss = lm_model(input_ids=formatted, labels=labels).loss
+
+# === 3. Value Head (PPO Critic) ===
+# Adds a Linear(hidden_size -> 1) on top of the LM backbone
+value_model = AutoModelForCausalLMWithValueHead.from_pretrained(
+    model_name,
+    torch_dtype=torch.bfloat16,
+    device_map="auto",
+)
+# value_model.v_head: Linear(hidden_size -> 1)
+# Returns both LM logits AND per-token value estimates
+
+inputs = tokenizer("Explain quantum computing", return_tensors="pt")
+lm_logits, loss, values = value_model(
+    **inputs, return_dict=False
+)
+# values shape: (batch, seq_len, 1) -- scalar estimate per token
+
+# === 4. Reward Head (Reward Model) ===
+# Classification head: Linear(hidden_size -> 1) on last token
+reward_model = AutoModelForSequenceClassification.from_pretrained(
+    model_name,
+    num_labels=1,              # single scalar output
+    torch_dtype=torch.bfloat16,
+    device_map="auto",
+)
+# Scores entire sequence by pooling the last token's hidden state
+inputs = tokenizer("Good response here", return_tensors="pt")
+reward_score = reward_model(**inputs).logits  # shape: (batch, 1)
+\end{lstlisting}
+
+\begin{intuitionbox}[权重绑定：LM Head = 嵌入矩阵转置]
+多数现代 LLM 会把 LM head 权重与输入嵌入矩阵 \emph{绑定}：\texttt{lm\_head.weight = model.embed\_tokens.weight}。这意味着 LM head \emph{不是} 一个单独学习的层，它复用了嵌入表。好处包括：减少参数（节省 $|\mathcal{V}| \times d$）、泛化更好，并且嵌入空间的几何结构会直接决定 token 概率。你可以在 HuggingFace 中验证：对多数模型来说，\texttt{model.lm\_head.weight is model.model.embed\_tokens.weight} 会返回 \texttt{True}。
+\end{intuitionbox}
+
+\newpage

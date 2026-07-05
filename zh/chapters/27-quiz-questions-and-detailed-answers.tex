@@ -1,0 +1,2508 @@
+\chapter{测验问题与详细答案}
+\label{quiz-questions-detailed-answers}
+
+本章提供一组全面的问题，用来检验并巩固你对本指南所覆盖材料的理解。每个问题都指向一个关键概念、算法或系统设计决策---这类知识正是区分浅层熟悉与真正专业能力的分水岭。请把这些问题用于自我评估：先尝试给出自己的答案，再阅读详细解答。问题会从基础概念（LLM 架构、强化学习基础）逐步推进到核心算法（PPO、DPO、GRPO），再到高级系统设计和智能体式 AI 主题。
+
+\section{基础问题}
+\label{foundations-questions}
+
+\begin{questionbox}[Q0a: 注意力机制在仅解码器 Transformer 中起什么作用？为什么它是因果的？]
+\textbf{答案}：注意力机制允许每个 token 关注其他 token 的表示，也就是计算这些表示的加权组合。在仅解码器 Transformer 中，注意力是\textbf{因果的}（也称为\emph{自回归}）：token $t$ 只能关注 token $1, \ldots, t$，绝不能关注未来的 token $t+1, \ldots, T$。
+
+\textbf{为什么是因果的？}因为模型按从左到右的方式生成文本。在模型推理时，未来 token 字面上还不存在。训练期间的因果掩码会模拟这一约束，使模型学会只使用左侧上下文来预测每个 token。从数学上看，注意力矩阵会被掩蔽：
+\[
+\text{Attention}(Q, K, V) = \text{softmax}\!\left(\frac{QK^\top}{\sqrt{d_k}} + M\right) V
+\]
+其中 $M_{ij} = -\infty$ 当 $j > i$（未来位置）时成立，从而迫使这些注意力权重为零。
+
+\textbf{实践含义}：这使模型推理时的 KV cache 优化成为可能---由于过去 token 的 key 和 value 永远不会改变，它们可以被缓存并复用，把每个新 token 的生成从 $O(T^2)$ 降到 $O(T)$。
+
+\emph{\textbf{回顾：}第~1 章（LLM Architecture and Optimization Methods）。}
+\end{questionbox}
+
+\begin{questionbox}[Q0b: 解释 Flash Attention。它解决什么问题，又是如何解决的？]
+\textbf{答案}：标准注意力会计算完整的 $T \times T$ 注意力矩阵，这需要 $O(T^2)$ 内存，并且是\textbf{受内存带宽限制的}---GPU 的大部分时间花在 HBM（慢但大）和 SRAM（快但小）之间搬运数据，而不是实际计算。
+
+\textbf{Flash Attention 的洞见}：绝不在 HBM 中物化完整注意力矩阵。相反，把计算切分成能放入 SRAM 的块，用在线 softmax 算法逐块计算注意力，并且只把最终输出写回 HBM。
+
+\textbf{关键技术}：
+
+\begin{enumerate}
+  \item \textbf{平铺}：把 Q、K、V 切分为大小为 $B_r \times B_c$、可放入 SRAM 的块
+  \item \textbf{在线 softmax}：跟踪运行中的最大值和求和结果，在不需要完整行的情况下增量计算 softmax
+  \item \textbf{重计算}：反向传播时从 Q、K、V 重新计算注意力（便宜），而不是存储 $T \times T$ 矩阵（昂贵）
+\end{enumerate}
+
+\textbf{结果}：HBM 内存为 $O(T)$（而不是 $O(T^2)$），实际耗时加速 2--4$\times$，数值输出完全相同（不是近似）。
+
+\emph{\textbf{回顾：}第~1--2 章（LLM Architecture；Systems Foundations）。}
+\end{questionbox}
+
+\begin{questionbox}[Q0c: 从高层看，SFT、RLHF 和 DPO 有什么区别？分别应在什么时候使用？]
+\textbf{答案}：
+
+\begin{itemize}
+  \item \textbf{SFT（Supervised Fine-Tuning）}：训练模型模仿高质量示范。损失是在精选数据上做下一个 token 预测。它教授\emph{格式}和\emph{风格}。
+  \item \textbf{RLHF}：从人类偏好训练奖励模型，然后用 RL（PPO）优化策略。模型可以探索示范数据之外的空间。它教授\emph{人类偏好什么}。
+  \item \textbf{DPO}：跳过奖励模型。直接在偏好对 $(y_w, y_l)$ 上用对比损失优化策略。目标与 RLHF 相同，但流程更简单。
+\end{itemize}
+
+\textbf{典型流程}：先做 SFT（给模型一个良好起点），再做 RLHF 或 DPO（细化偏好）。单独使用 SFT 往往会产生冗长、过度保守的回答。RLHF/DPO 会让输出更直接，也更符合人类意图。
+
+\textbf{何时使用}：当你有黄金标准输出时使用 SFT。当你有偏好对但算力有限时使用 DPO。当你需要最高质量并且承担得起基础设施成本时使用 RLHF（PPO）。
+
+\emph{\textbf{回顾：}第~5、6 和~10 章（PPO；DPO；SFT Best Practices）。}
+\end{questionbox}
+
+\begin{questionbox}[Q0d: 什么是奖励模型？它如何训练，可能出现什么问题？]
+\textbf{答案}：奖励模型（RM）是一个神经网络，输入一个（prompt, response）对，输出一个表示质量的标量分数。它使用人类偏好数据训练：给定 $(y_w, y_l)$ 对，其中 $y_w$ 更受偏好，RM 学会赋予 $R(y_w) > R(y_l)$。
+
+\textbf{训练}：Bradley-Terry 损失：$\mathcal{L} = -\log\sigma(R(y_w) - R(y_l))$。架构通常与策略模型使用相同的 Transformer，但把 LM head 替换为标量投影。
+
+\textbf{可能出错的地方}：
+
+\begin{enumerate}
+  \item \textbf{奖励黑客}：策略找到在 RM 上得分很高、但实际质量很低的输出（例如过长、重复，或包含 RM 偏好的特定短语）
+  \item \textbf{分布偏移}：RM 是在早期策略的输出上训练的。随着训练推进，当前策略生成分布外输出，RM 无法准确评分
+  \item \textbf{标签噪声}：人类标注者意见不一致、疲劳，或使用不一致的标准。这种噪声会传播到 RM 预测中
+  \item \textbf{过度自信}：RM 对从未见过的输出给出极端分数，从而提供误导性的梯度信号
+\end{enumerate}
+
+\emph{\textbf{回顾：}第~9 章（Reward Model Training）。}
+\end{questionbox}
+
+\begin{questionbox}[Q0e: 解释 RL 中探索与利用的权衡。它在 LLM 训练中如何体现？]
+\textbf{答案}：在 RL 中，智能体必须平衡：
+
+\begin{itemize}
+  \item \textbf{利用}：选择已知能产生高奖励的动作（贪心行为）
+  \item \textbf{探索}：尝试可能产生更高奖励的新动作（但也可能失败）
+\end{itemize}
+
+\textbf{在 LLM 训练中}：策略就是语言模型。“动作”是 token 选择。“利用”意味着生成与已经得高分的响应相似的内容。“探索”意味着尝试新的措辞、结构或推理路径。
+
+\textbf{具体表现}：
+
+\begin{itemize}
+  \item \textbf{生成时的温度}：温度越高，探索越多。GRPO 使用温度 1.0，让每个组内的样本保持多样。
+  \item \textbf{KL 惩罚}：它像一个抑制探索的刹车---防止策略偏离参考模型太远。没有它，策略可能坍缩到单一高奖励模板（模式坍缩）。
+  \item \textbf{GRPO 中的组采样}：每个 prompt 生成 $G$ 个响应，显式探索输出空间，然后强化高于平均水平的响应。
+\end{itemize}
+
+\textbf{张力}：探索太少 $\rightarrow$ 模型卡在局部最优（总是给出同一个安全答案）。探索太多 $\rightarrow$ 训练不稳定，质量剧烈波动。
+
+\emph{\textbf{回顾：}第~3 和~7 章（Introduction to RL；GRPO）。}
+\end{questionbox}
+
+\section{核心算法问题}
+\label{core-algorithm-questions}
+
+\begin{questionbox}[Q1: 解释 PPO 的裁剪目标。为什么它比普通 PG 更好？]
+\textbf{答案}：普通策略梯度：$\nabla J = \mathbb{E}[\nabla\log\pi(a|s) \cdot \hat{A}]$。问题在于：一个幸运或不幸的样本可能产生巨大梯度 $\rightarrow$ 策略跳到糟糕区域 $\rightarrow$ 生成垃圾输出 $\rightarrow$ 下一次梯度让情况更糟 $\rightarrow$ 进入无法恢复的“死亡螺旋”。
+
+\textbf{PPO 的解决方案}：把概率比率 $r = \pi_\text{new}/\pi_\text{old}$ 裁剪到 $[0.8, 1.2]$。
+
+\textbf{机制}：对好动作（$\hat{A}>0$）：目标是 $\min(r\hat{A}, 1.2\hat{A})$。一旦 $r$ 超过 1.2，就不再获得额外收益---阻止策略对单个样本过度承诺。对坏动作（$\hat{A}<0$）：目标是 $\min(r\hat{A}, 0.8\hat{A})$。一旦 $r$ 低于 0.8，惩罚就停止增长---防止灾难性遗忘。
+
+\textbf{关键洞见}：它是 TRPO 的 KL 约束的一阶近似，但不需要昂贵的二阶优化。每次更新最多让策略变化 $\pm$20\%。
+
+\textbf{对 LLM 来说尤其重要}：token 级比率 $r_t = \pi_\theta(y_t|y_{<t})/\pi_\text{old}(y_t|y_{<t})$ 防止任意单个 token 的概率变化过大，从而保留连贯生成。
+
+\emph{\textbf{回顾：}第~5 章（PPO）。}
+\end{questionbox}
+
+\begin{questionbox}[Q2: 从第一性原理推导 DPO。它做了哪些假设？]
+\textbf{答案}：从 RLHF 目标开始：$\max_\pi \mathbb{E}[r(x,y)] - \beta D_\text{KL}[\pi\|\pi_\text{ref}]$。
+
+\textbf{步骤 1}：写出 KKT 条件。最优策略有闭式形式：$\pi^*(y|x) \propto \pi_\text{ref}(y|x)\exp(r(x,y)/\beta)$。
+
+\textbf{步骤 2}：反解奖励：$r(x,y) = \beta\log(\pi^*/\pi_\text{ref}) + \beta\log Z(x)$。
+
+\textbf{步骤 3}：代入 Bradley-Terry 模型 $P(y_w \succ y_l) = \sigma(r(y_w) - r(y_l))$。分区函数 $Z(x)$ 会抵消（同一个 prompt）。
+
+\textbf{步骤 4}：用 $\pi_\theta$ 替换 $\pi^*$（我们正在训练的参数化策略）：$\mathcal{L} = -\mathbb{E}[\log\sigma(\beta\log\frac{\pi_\theta(y_w)}{\pi_\text{ref}(y_w)} - \beta\log\frac{\pi_\theta(y_l)}{\pi_\text{ref}(y_l)})]$。
+
+\textbf{假设}：
+
+\begin{enumerate}
+  \item Bradley-Terry 偏好模型（成对、无平局、可传递）
+  \item 最优策略可由 $\pi_\theta$ 实现（容量足够）
+  \item 偏好来自与训练数据相同的分布（没有分布偏移）
+  \item 参考模型固定且合理
+\end{enumerate}
+
+\textbf{假设失效时}：真实偏好并不总是可传递的，训练期间数据会偏移，标签有噪声 $\rightarrow$ 这就是 Online DPO 和 IPO 存在的原因。
+
+\emph{\textbf{回顾：}第~6 章（DPO）。}
+\end{questionbox}
+
+\begin{questionbox}[Q3: GRPO vs PPO---什么时候选择哪一个？权衡是什么？]
+\textbf{答案}：
+
+\textbf{GRPO 的优势}：
+
+\begin{itemize}
+  \item 不需要价值函数：节省一个模型级别的内存和复杂度
+  \item 更简单：超参数更少，直觉更清晰（高于均值 = 好，低于均值 = 差）
+  \item 更适合可验证奖励：数学/代码中 $r \in \{0, 1\}$ 的奖励会给出清晰信号
+  \item DeepSeek-R1 证明了它只用二元奖励也能教出涌现推理能力
+\end{itemize}
+
+\textbf{PPO 的优势}：
+
+\begin{itemize}
+  \item token 级信用分配：价值函数把奖励分配给每个 token，而不只是序列级
+  \item 样本效率更高：GAE 使用价值预测估计优势，不必生成 $G$ 个样本
+  \item 更适合细腻奖励：当奖励是连续的，并且在 token 间变化显著时更合适
+  \item 更成熟：已经在 OpenAI、Anthropic 等机构经过实战检验
+\end{itemize}
+
+\textbf{经验法则}：如果奖励可验证（对/错）$\rightarrow$ GRPO。如果奖励细腻（RM 分数）并且需要最高质量 $\rightarrow$ PPO。如果算力有限 $\rightarrow$ GRPO（不训练 critic）。
+
+\textbf{计算对比}：GRPO 每个 prompt 生成 $G$ 个响应（生成计算增加 8$\times$），但跳过价值函数训练。总体来看：总计算相近，但分布不同（更多生成，更少训练）。
+
+\emph{\textbf{回顾：}第~5 和~7 章（PPO；GRPO）。}
+\end{questionbox}
+
+\begin{questionbox}[Q4: GAE 如何工作？为 LLM 走一遍具体例子。]
+\textbf{答案}：GAE = $n$ 步 TD 误差的加权和：$\hat{A}_t = \sum_{l=0}^{T-t} (\gamma\lambda)^l \delta_{t+l}$。
+
+\textbf{具体例子}：响应有 5 个 token。奖励只在末尾给出（$r_5 = 0.8$）。价值预测：$V_1=0.5, V_2=0.55, V_3=0.6, V_4=0.65, V_5=0.7$。
+
+TD 误差（$\gamma=1$）：$\delta_1 = 0 + V_2 - V_1 = 0.05$，$\delta_2 = 0 + V_3 - V_2 = 0.05$，……，$\delta_5 = 0.8 + 0 - 0.7 = 0.1$。
+
+当 $\lambda = 0.95$：$\hat{A}_5 = 0.1$（只有最后的 TD 误差），$\hat{A}_4 = 0.05 + 0.95 \times 0.1 = 0.145$，$\hat{A}_3 = 0.05 + 0.95 \times 0.145 = 0.188$，依此类推。
+
+\textbf{解释}：token 3 获得优势 0.188，因为它促成了一个比预期奖励更高的序列。更早的 token 通过指数衰减获得信用。
+
+\textbf{对 LLM}：$\gamma=1.0$（所有 token 都重要，且视野有限）。token $t$ 的优势回答的是：“考虑这个 token 后续发生的事情，这次 token 选择比预期更好还是更差？”
+
+\emph{\textbf{回顾：}第~5 章（PPO）。}
+\end{questionbox}
+
+\begin{questionbox}[Q5: 如何防止奖励黑客？给出分层防御策略。]
+\textbf{答案}：\textbf{检测信号}：RM 分数上升，但胜率持平或下降。响应长度单调增长。KL 散度 $>$ 15。多样性（唯一 n-gram）下降。阅读高奖励输出时能看到明显利用模式。
+
+\textbf{分层防御（按优先级排序）}：
+
+\begin{enumerate}
+  \item \textbf{KL 惩罚}（首要）：自适应控制器以 KL $\approx$ 6 为目标。如果 KL 上升，$\beta$ 自动增大。防止策略偏离参考模型太远。
+  \item \textbf{奖励模型集成}（3--5 个模型）：使用分数的最小值或平均值。不同模型有不同盲点---能骗过一个模型的利用方式很少能骗过全部模型。
+  \item \textbf{长度惩罚}：$r' = r - c \cdot \max(0, \text{length} - L_\text{target})$。防止“只要生成更长 = 更高分”的利用方式。
+  \item \textbf{周期性刷新 RM}：每 2000 步，用当前策略生成数据，重新标注，加入 RM 训练集。模型一发现利用方式，就把它关闭。
+  \item \textbf{基于胜率的停止}：跟踪相对 SFT 基线的胜率。如果 RM 分数上升但胜率停滞 200+ 步，就停止训练。模型是在利用，而不是在改进。
+\end{enumerate}
+
+\textbf{检测后的恢复}：回滚到上一个“干净”的 checkpoint。把 $\beta$ 提高 2$\times$。把发现的利用样例加入 RM 的负例。
+
+\emph{\textbf{回顾：}第~9 和~11 章（Reward Model Training；System Architecture）。}
+\end{questionbox}
+
+\section{系统设计问题}
+\label{system-design-questions}
+
+\begin{questionbox}[Q6: 为训练 70B 模型设计一个 RLHF 系统。逐一说明每个组件。]
+\textbf{答案}：在 72 张 A100-80GB GPU 上使用三集群解耦架构：
+
+\textbf{集群 1 --- 生成（32 GPUs）}：
+
+\begin{itemize}
+  \item 8 个 vLLM 实例，每个 TP=4。PagedAttention + 推测解码（1B draft model）。
+  \item 连续批处理，最多 256 个在途序列。权重使用 INT8 以节省带宽。
+  \item 输出：（prompt, response, per-token log-probs）。吞吐量：$\sim$500 个响应/分钟。
+  \item 无状态：只从共享存储加载最新权重。恢复非常简单。
+\end{itemize}
+
+\textbf{集群 2 --- 评分（8 GPUs）}：
+
+\begin{itemize}
+  \item 奖励模型（70B，INT8 = 70GB）放在 4 张 GPU 上（TP=4）。
+  \item 参考模型（70B，INT8）放在 4 张 GPU 上（TP=4）。计算用于 KL 的 per-token log-probs。
+  \item 输出：奖励分数 + 每个 token 的 KL。轻量级批量模型推理。
+\end{itemize}
+
+\textbf{集群 3 --- 训练（32 GPUs）}：
+
+\begin{itemize}
+  \item 策略模型使用 FSDP（ZeRO-3）。Flash Attention 2。梯度检查点。
+  \item 从缓冲区消费已评分经验。PPO 更新：在 mini-batch 16 上训练 4 个 epoch。
+  \item 每 50 步把更新后的权重推送到共享存储（异步，后台传输）。
+  \item 每 100 步做异步 checkpoint（非阻塞写入 NVMe + S3 备份）。
+\end{itemize}
+
+\textbf{连接结构}：
+
+\begin{itemize}
+  \item Gen $\rightarrow$ Score：Ray/Redis 队列（每个 batch $\sim$10 MB：token IDs + log-probs）
+  \item Score $\rightarrow$ Train：经验缓冲区（环形，保存最近 500 步）
+  \item Train $\rightarrow$ Gen：共享并行文件系统（Lustre/GPFS）上的权重存储。每 50 步推送 140GB，异步。
+\end{itemize}
+
+\textbf{重叠}：训练处理第 $N$ 步时，生成已经在为第 $N+1$ 步生产数据。这隐藏了生成延迟，相比单体架构达到 1.3--1.5$\times$ 吞吐量。
+
+\emph{\textbf{回顾：}第~11 章（System Architecture \& Infrastructure at Scale）。}
+\end{questionbox}
+
+\begin{questionbox}[Q7: 如何处理生成瓶颈？量化这些解决方案。]
+\textbf{答案}：生成占 RLHF 总实际耗时的 60--70\%。根本原因是：自回归解码受内存带宽限制（算术强度 $\approx 1$ FLOP/byte，而 A100 的 roofline 为 156 FLOP/byte）。
+
+\textbf{按影响排序的解决方案}：
+
+\textbf{1. 将生成与训练解耦}（端到端 1.3--1.5$\times$）：在独立硬件上运行生成，与训练重叠。这是最大的架构收益。
+
+\textbf{2. 使用带 PagedAttention 的 vLLM}（2--4$\times$）：消除 KV cache 内部碎片造成的 60--80\% 内存浪费。允许 batch 增大 3--4$\times$ = 更好的带宽利用率。
+
+\textbf{3. 连续批处理}（1.5--2$\times$）：不要等待最长序列完成。空出的槽位立即启动新序列。让 GPU 保持繁忙。
+
+\textbf{4. 推测解码}（2--3$\times$）：1B draft model 提议 5 个 token。70B 模型在一次 forward pass 中并行验证全部 5 个 token。平均接受 3--4 个 $\rightarrow$ 每次 forward pass 生成 3--4 个 token，而不是 1 个。
+
+\textbf{5. 生成权重使用 INT8/FP8}（2$\times$）：把每个 token 需要读取的 140GB 权重减半。质量损失很小，因为（a）我们本来就在用温度采样，（b）只有生成使用 INT8，训练仍保持 BF16。
+
+\textbf{6. CUDA graphs + kernel fusion}（1.1--1.3$\times$）：消除 Python/CUDA 启动开销。把 layernorm+attention+MLP 融合成更少的 kernel。
+
+\textbf{组合效果}：$1.5 \times 3 \times 1.5 \times 2.5 \times 2 \times 1.2 = 40\times$，相对朴素实现。在实践中，收益递减会把总加速限制在相对朴素实现的 $\sim$10--20$\times$。
+
+\emph{\textbf{回顾：}第~2 和~11 章（Systems Foundations；System Architecture）。}
+\end{questionbox}
+
+\begin{questionbox}[Q8: 解释解耦系统中的权重同步。可以容忍多少陈旧度？]
+\textbf{答案}：
+
+\textbf{问题}：生成集群使用策略权重产生响应。训练集群更新这些权重。它们位于不同硬件上。如何保持同步？
+
+\textbf{为什么完美同步很浪费}：完整同步 70B BF16 = 140GB。在 InfiniBand 400Gb/s（50GB/s）下：每次同步 2.8s。如果每一步都同步（每 50--90s 一步），会把 3--5\% 的时间花在权重传输上。可以接受，但没必要。
+
+\textbf{陈旧度容忍分析}：
+
+\begin{itemize}
+  \item 每步策略变化：$\sim$0.1\%（用平均参数 delta 测量）
+  \item 50 步：$\sim$5\% 累积漂移
+  \item PPO 裁剪范围：可处理最高 20\% 的概率比率偏差
+  \item 经验结果：50 步陈旧度 $\rightarrow$ $<$2\% 质量下降（用胜率衡量）
+\end{itemize}
+
+\textbf{生产策略}：
+
+\begin{enumerate}
+  \item 每 50 个训练步：向共享存储推送完整 BF16 checkpoint（2.8s 传输）
+  \item 生成集群：在 batch 之间非阻塞重载权重
+  \item Delta 压缩（可选）：只发送变化的参数（INT8 delta $\approx$ 5GB），作为偏移应用。带宽减少 10$\times$。
+  \item 超大规模（256+ GPUs）：流式同步---在后台连续发送小块。平均陈旧度：5--10 步。
+\end{enumerate}
+
+\textbf{重要细节}：生成期间计算的 log-probs 使用陈旧权重。PPO 比率 $\pi_\text{new}/\pi_\text{old}$ 中的 $\pi_\text{old}$ 正是用这些陈旧 log-probs 计算的。这没有问题，因为 PPO 本来就是为离策略修正设计的。
+
+\emph{\textbf{回顾：}第~11 章（System Architecture \& Infrastructure at Scale）。}
+\end{questionbox}
+
+\begin{questionbox}[Q9: 在 512 张 GPU 的规模下，如何让系统具备故障容错能力？]
+\textbf{答案}：在 512 张 GPU 时，MTBF 为 4--8 小时。一次 5 天训练会遇到 15--30 次故障。
+
+\textbf{架构级韧性}：
+
+\begin{itemize}
+  \item 生成集群 = 无状态。失败实例在 $<$60s 内重启（只需加载权重，没有状态）。
+  \item 训练集群 = 有状态。需要基于 checkpoint 恢复。
+  \item 评分集群 = 无状态。与生成相同。
+\end{itemize}
+
+\textbf{Checkpoint 策略}：
+
+\begin{itemize}
+  \item 频率：每 50--100 步（5--10 分钟训练）。
+  \item 方法：异步（非阻塞）。后台线程写入，同时下一步继续进行。使用 FSDP 的分布式保存（每个 rank 并行保存自己的 shard）。
+  \item 内容：模型权重、优化器状态（Adam m/v）、LR scheduler、RNG 状态、KL 自适应系数、全局步数计数器、回放缓冲区指针。
+  \item 存储：本地 NVMe（快，70B 约 30s）+ 异步复制到 S3/共享 FS（持久）。
+  \item 保留：保留最近 3 个 checkpoint。自动删除更旧的。
+\end{itemize}
+
+\textbf{检测与恢复流程}：
+
+\begin{enumerate}
+  \item NCCL collective 超时（60s）或心跳缺失（10s）$\rightarrow$ 检测到故障。
+  \item 通过 NVML 健康检查识别故障节点。
+  \item 方案 A（快速，$<$2 分钟）：Torch Elastic 缩小 world size，重新分配 shard，以 $N-1$ 节点继续。后台请求替换节点。
+  \item 方案 B（干净，$\sim$5 分钟）：启动替换节点，重建 process group，加载最近 checkpoint，恢复。
+  \item 经验缓冲区已持久化---无需重新生成。
+\end{enumerate}
+
+\textbf{预防}：预筛选压力测试（GEMM、内存、NVLink）。ECC 错误监控（错误激增时主动迁移）。热备节点（预加载环境）。双轨 InfiniBand 提供网络冗余。
+
+\emph{\textbf{回顾：}第~11 章（System Architecture \& Infrastructure at Scale）。}
+\end{questionbox}
+
+\begin{questionbox}[Q10: 如何从 7B 扩展到 70B 再到 405B？每个规模有什么变化？]
+\textbf{答案}：
+
+\textbf{7B（单个 8-GPU 节点，数小时）}：
+
+\begin{itemize}
+  \item 架构：单体（TRL 默认）。所有模型在同一组 GPU 上。
+  \item 内存：LoRA + INT8 ref/RM 很容易放入 8$\times$80GB。
+  \item 并行：节点内 DP=8 或 FSDP。没有网络通信。
+  \item 超参数：LR=$5\times10^{-6}$，激进的 $\beta$=0.02，50K--100K 步。
+  \item 时间：每次运行 4--12 小时。迭代很快。
+\end{itemize}
+
+\textbf{70B（32--64 GPUs，2--5 天）}：
+
+\begin{itemize}
+  \item 架构：半解耦。vLLM 生成 + FSDP 训练。
+  \item 内存：ZeRO-3 必不可少。梯度检查点。INT8 ref/RM。
+  \item 并行：节点内 TP=8（生成），节点间 FSDP（训练）。
+  \item 超参数：LR=$1.5\times10^{-6}$，适中的 $\beta$=0.05，10K--30K 步。
+  \item 故障容错：异步 checkpoint、监控，但手动管理仍可控。
+\end{itemize}
+
+\textbf{405B（256--512 GPUs，1--3 周）}：
+
+\begin{itemize}
+  \item 架构：完全解耦。独立集群。权重存储 + 队列。
+  \item 内存：训练使用 ZeRO-3 + TP=8 + PP=2。生成使用 INT4。
+  \item 并行：3D 并行（TP$\times$PP$\times$DP = 8$\times$2$\times$16 = 256 GPUs training）。
+  \item 超参数：LR=$5\times10^{-7}$，非常保守的 $\beta$=0.1，2K--5K 步。
+  \item 故障容错：强制要求。弹性训练、冗余 checkpoint、热备。
+  \item 关键变化：需要的 RL 训练少得多（模型已经从预训练中获得很强能力）。但每一步贵 50$\times$，所以不稳定会是灾难性的。
+\end{itemize}
+
+\textbf{悖论}：更大的模型实际上\emph{每一步更容易做 RL 训练}（更稳定，损失地形更平滑）。但不稳定的成本会随模型规模增长---一次 405B 的失败运行会浪费 \$100K+ 的算力。
+
+\emph{\textbf{回顾：}第~11 章（System Architecture \& Infrastructure at Scale）。}
+\end{questionbox}
+
+\section{实践与调试问题}
+\label{practical-and-debugging-questions}
+
+\begin{questionbox}[Q11: 奖励分数在上升，但模型质量在下降。如何诊断和修复？]
+\textbf{答案}：典型的\textbf{奖励黑客 / Goodhart 定律}。
+
+\textbf{诊断流程}：
+
+\begin{enumerate}
+  \item \textbf{检查响应长度}：绘制训练中的平均长度。是否单调增长？= 长度利用（RM 给更长响应更高分）。
+  \item \textbf{检查 KL 散度}：$>$15？= 策略偏离参考模型太远。能力丢失。
+  \item \textbf{检查多样性}：每个响应中的唯一三元组。是否下降？= 模式坍缩（重复同一种高奖励模式）。
+  \item \textbf{人工检查}：阅读 20 个最高奖励响应。它们共享什么模式？（例如都以“Great question!”开头，都使用项目符号，过度保守）。
+  \item \textbf{胜率}：在留出 prompt 上与 SFT 基线评估。如果 RM 上升而胜率持平/下降 = 确认存在利用。
+\end{enumerate}
+
+\textbf{立即修复}：
+
+\begin{itemize}
+  \item 回滚到胜率仍在提升的最近 checkpoint
+  \item 把 $\beta$ 提高 2--3$\times$（更强 KL 惩罚）
+  \item 加入显式长度惩罚：$r' = r - 0.001 \cdot \max(0, \text{len} - 500)$
+\end{itemize}
+
+\textbf{结构性修复（防止复发）}：
+
+\begin{itemize}
+  \item RM 集成：在不同数据切分上训练 3--5 个 RM。使用最小值或平均值。利用方式通常是模型特异的。
+  \item RM 刷新：每 2000 步，用当前策略生成数据，获取人类标签，重新训练 RM。
+  \item 多目标奖励：用独立 RM 组合有用性 + 无害性 + 简洁性。
+  \item 基于胜率早停（不是 RM 分数）。你优化的指标应当不同于训练信号。
+\end{itemize}
+
+\emph{\textbf{回顾：}第~9 和~11 章（Reward Model Training；System Architecture）。}
+\end{questionbox}
+
+\begin{questionbox}[Q12: 如何决定 RL 训练的 prompt 分布？]
+\textbf{答案}：Prompt 质量是 RLHF 中最被低估的因素。坏 prompt = 没有学习信号。
+
+\textbf{组成（我的默认混合）}：
+
+\begin{itemize}
+  \item 40\% 真实用户流量（代表实际使用场景）
+  \item 30\% 合成数据（LLM 生成，补覆盖缺口---稀有主题、边界情况）
+  \item 20\% 课程学习（分级难度---从简单开始，随着模型改进提高复杂度）
+  \item 10\% 对抗数据（红队 prompt、越狱尝试、含糊指令）
+\end{itemize}
+
+\textbf{关键：Goldilocks 过滤器}：
+
+\begin{enumerate}
+  \item 对每个候选 prompt，用当前模型生成 4--8 个响应。
+  \item 用 RM 打分。计算通过率（高于阈值的比例）。
+  \item 只保留通过率在 20--80\% 的 prompt：
+
+\begin{itemize}
+  \item $<$20\%：太难。模型几乎总是失败 $\rightarrow$ 全部为负优势 $\rightarrow$ 没有有用梯度。
+  \item $>$80\%：太容易。模型几乎总是成功 $\rightarrow$ 全部为正优势 $\rightarrow$ 没有对比。
+  \item 20--80\%：理想。成功和失败混合 $\rightarrow$ 清楚显示什么有效。
+\end{itemize}
+  \item 每 500 个训练步重新过滤（模型会改进，难度分布会偏移）。
+\end{enumerate}
+
+\textbf{主题多样性}：确保没有单一主题占主导（每类 $<$10\%）。用 embedding 聚类验证覆盖范围。否则模型会过度优化主导主题。
+
+\emph{\textbf{回顾：}第~7 和~9 章（GRPO；Reward Model Training）。}
+\end{questionbox}
+
+\begin{questionbox}[Q13: RLHF 中 LoRA 与全量微调的对比。什么时候使用哪一个？]
+\textbf{答案}：
+
+\textbf{LoRA}（Low-Rank Adaptation，$r$=64，$\alpha$=16）：
+
+\begin{itemize}
+  \item 可训练参数：模型的 $\sim$0.2\%（70B 模型约 200M）
+  \item 内存节省：不需要单独的参考模型（base model = reference）！节省 140GB。
+  \item 稳定性：天然更稳定（低秩约束限制策略漂移幅度）
+  \item 速度：每步更快（要更新的参数更少），但可能需要更多步
+  \item 质量上限：通常达到全量 FT 质量的 90--95\%
+\end{itemize}
+
+\textbf{全量微调}：
+
+\begin{itemize}
+  \item 更新所有参数。表达能力最高。
+  \item 需要单独的参考模型副本（70B 需要 140GB）。或者非常频繁地 checkpoint 作为“锚”。
+  \item 灾难性遗忘风险更高。需要更低 LR（比 LoRA 低 $3\times$）和更强 $\beta$。
+  \item 更适合：需要大分布偏移（新语言、非常不同的风格），或 LoRA 达到容量限制。
+\end{itemize}
+
+\textbf{我的决策框架}：
+
+\begin{enumerate}
+  \item 从 LoRA（$r$=64）开始。它便宜 3$\times$ 且更稳定。
+  \item 监控 LoRA 矩阵上的梯度范数。如果持续 $>$1.0（相对参数量而言很高）：LoRA 受容量限制。
+  \item 只有当胜率平台化且梯度分析显示容量受限时，才切换到全量 FT。
+  \item 对全量 FT：使用 $\text{LR}/3$、$\beta \times 2$、更频繁 checkpoint，并基于胜率早停。
+\end{enumerate}
+
+\textbf{混合方式}：LoRA 用于对齐/安全（小行为偏移）+ 全量 FT 用于能力/推理（需要大偏移）。
+
+\emph{\textbf{回顾：}第~1 和~10 章（LLM Architecture；SFT Best Practices）。}
+\end{questionbox}
+
+\begin{questionbox}[Q14: Process Reward Models（PRM）与 Outcome Reward Models（ORM）。设计一个 PRM 系统。]
+\textbf{答案}：
+
+\textbf{ORM}：只给最终答案打分。“这个响应整体好吗？”简单，但无法识别推理\emph{在哪里}出错。
+
+\textbf{PRM}：给每个中间步骤打分。“这个推导的第 3 步正确吗？”信息量大得多，但训练更难。
+
+\textbf{PRM 对推理的优势}：
+
+\begin{itemize}
+  \item 精确识别推理失败的位置（步骤级信用分配）
+  \item 支持树搜索：只扩展步骤得分高的分支
+  \item 更少奖励黑客：不能靠错误步骤 + 碰巧正确的最终答案拿高分
+  \item PRM + best-of-N 在 MATH 基准上比 ORM + best-of-N 高 10--20\%
+\end{itemize}
+
+\textbf{训练 PRM}：
+
+\begin{enumerate}
+  \item \textbf{数据收集}（蒙特卡洛方法）：
+
+\begin{itemize}
+  \item 对每个问题，逐步生成推理轨迹
+  \item 在每一步 $k$，从该点继续完成解答 $M$ 次（$M=32$）
+  \item 步骤得分 = 最终到达正确答案的补全比例
+  \item 得分显著下降的步骤 = “错误”步骤
+\end{itemize}
+  \item \textbf{标注}：如果补全率 $>$ 50\%，该步骤为“正确”；如果 $<$ 20\%，则为“错误”。
+  \item \textbf{模型}：与基础模型相同的架构 + 每个 token 位置的分类头。用步骤标签上的二元交叉熵训练。
+  \item \textbf{模型推理}：给每一步打分。如果任何步骤得分 $<$0.3，就把这条轨迹标记为有缺陷。
+\end{enumerate}
+
+\textbf{在 RLHF 中使用 PRM}：来自 PRM 的 per-token 奖励可以直接送入 GAE。每个 token 都获得即时反馈，而不只是序列末尾反馈。这会显著改善长推理链的信用分配。
+
+\emph{\textbf{回顾：}第~9 和~13 章（Reward Model Training；RL for Large Reasoning Models）。}
+\end{questionbox}
+
+\begin{questionbox}[Q15: 如何评估 RL 是否真的改进了模型？]
+\textbf{答案}：多维评估（没有单一指标能捕捉“质量”）：
+
+\textbf{1. 胜率}（最重要，最可靠）：
+
+\begin{itemize}
+  \item 500+ 个多样 prompt。LLM judge（GPT-4 或 Claude）在与 SFT 基线的盲 A/B 比较中选择胜者。
+  \item 目标：$>$55\% 胜率 = 有意义改进。$>$65\% = 强改进。
+  \item 使用位置去偏（交换 A/B 顺序，取平均）。报告置信区间。
+\end{itemize}
+
+\textbf{2. 能力基准}（回归检测）：
+
+\begin{itemize}
+  \item MMLU（知识）、HumanEval（代码）、MATH（推理）、MT-Bench（多轮）。
+  \item 任意 $>$2\% 下降 = 令人担忧的对齐税。需要调查退化类别。
+\end{itemize}
+
+\textbf{3. 类别特定评估}：
+
+\begin{itemize}
+  \item 安全性：有害 prompt 上的拒答率（应提高）
+  \item 真实性：TruthfulQA 分数（应提高或持平）
+  \item 有用性：指令跟随基准上的任务完成率
+\end{itemize}
+
+\textbf{4. 分布指标}：
+
+\begin{itemize}
+  \item 响应长度分布（不应剧烈偏移）
+  \item 词表多样性（每个响应中的唯一 token）
+  \item 格式遵循度（如果针对特定格式训练）
+\end{itemize}
+
+\textbf{5. 人工评估}（黄金标准，昂贵）：
+
+\begin{itemize}
+  \item 每个样本由 3+ 名熟练标注者做盲 A/B。标注者间一致性 $>$ 70\%。
+  \item 只用于最终模型选择，不用于训练期间（太慢/昂贵）。
+\end{itemize}
+
+\textbf{危险信号}：RM 分数上升 + 胜率持平 = 奖励黑客，不是真实改进。胜率上升 + 基准下降 = 对齐税太高，应降低 RL 强度。
+
+\emph{\textbf{回顾：}第~14 章（LLM Evaluation）。}
+\end{questionbox}
+
+\begin{questionbox}[Q16: 端到端描述奖励模型训练流程。]
+\textbf{答案}：
+
+\textbf{阶段 1 --- 数据生成}：
+
+\begin{itemize}
+  \item 收集 50K--100K 个多样 prompt（真实流量 + 合成）
+  \item 对每个 prompt 以不同温度（0.3、0.7、1.0）并从多个模型生成 4--8 个响应（多样性是关键---如果所有响应都相似，偏好没有信息量）
+  \item 总量：200K--800K 个候选响应
+\end{itemize}
+
+\textbf{阶段 2 --- 偏好收集}：
+
+\begin{itemize}
+  \item 方案 A（昂贵，质量最好）：人类标注者比较成对响应。每对 3 名标注者。成本：每次比较 \$2--5。
+  \item 方案 B（便宜，与人类 85--90\% 一致）：LLM judge（GPT-4/Claude）。便宜 10$\times$。适合规模化。
+  \item 格式：（prompt, chosen response, rejected response）。丢弃标注者分歧较大的配对（$<$70\% 一致）。
+  \item 最终数据集：100K--500K 对。
+\end{itemize}
+
+\textbf{阶段 3 --- 训练}：
+
+\begin{itemize}
+  \item 架构：与基础 LLM 相同 + 标量头（每个序列一个回归输出）。
+  \item 损失：$\mathcal{L} = -\mathbb{E}[\log\sigma(r(x,y_w) - r(x,y_l))]$（Bradley-Terry）。
+  \item 训练：\textbf{只训练 1 个 epoch！}RM 极快过拟合。验证准确率 68--75\% 就很好（更高往往意味着过拟合标注伪迹）。
+  \item 技巧：把奖励中心化到 0 附近（减去运行均值）。检查长度偏差（如果长度与分数相关性 $>$ 0.3，在训练中加入长度惩罚）。
+\end{itemize}
+
+\textbf{阶段 4 --- 验证}：
+
+\begin{itemize}
+  \item 留出偏好对：准确率应为 68--75\%。
+  \item 与新数据上的人类一致性：$>$ 80\%。
+  \item 长度偏差检查：响应长度与 RM 分数的相关性应 $<$ 0.2。
+  \item 一致性检查：同一个 prompt 的改写响应应获得相似分数。
+\end{itemize}
+
+\emph{\textbf{回顾：}第~9 章（Reward Model Training）。}
+\end{questionbox}
+
+\begin{questionbox}[Q17: KL 散度爆炸时会发生什么？根因和修复方法是什么？]
+\textbf{答案}：
+
+\textbf{KL 衡量什么}：当前策略与参考策略之间的平均 log-ratio：$D_\text{KL} = \mathbb{E}_{y\sim\pi_\theta}[\log(\pi_\theta(y|x)/\pi_\text{ref}(y|x))]$。KL=0 表示与参考完全相同。KL=10 表示策略在它偏好的输出上多分配了 10 nats 的概率。
+
+\textbf{健康范围}：训练期间为 3--10。缓慢增加是正常的。突然尖峰 = 有问题。
+
+\textbf{KL 爆炸的根因}：
+
+\begin{enumerate}
+  \item \textbf{学习率过高}：策略迈出巨大一步，偏离参考。修复：把 LR 降低 2--5$\times$。
+  \item \textbf{奖励黑客}：发现了一个远离参考行为但得高奖励的利用方式。修复：提高 $\beta$，加入 RM 集成。
+  \item \textbf{模式坍缩}：策略集中到一种响应模板。该模板处 KL 高，其他地方低。修复：提高熵奖励项，提高温度。
+  \item \textbf{坏 batch}：一个不走运的 batch 带有极端优势，推动了策略。修复：梯度裁剪，减小 mini-batch size。
+  \item \textbf{价值函数发散}：错误的优势估计导致错误更新。修复：降低价值函数 LR，或切换到 GRPO（没有价值函数）。
+\end{enumerate}
+
+\textbf{恢复流程}：
+
+\begin{enumerate}
+  \item 检测：KL $>$ 15 持续 50+ 步，或 KL 单步跳升 $>$5。
+  \item 立即处理：加载最近的干净 checkpoint（KL $<$ 10）。
+  \item 调整：LR 降低 50\%。$\beta$ 提高 2$\times$。cliprange 降到 0.1。
+  \item 恢复：前 200 步密切监控。
+\end{enumerate}
+
+\emph{\textbf{回顾：}第~5 和~7 章（PPO；GRPO）。}
+\end{questionbox}
+
+\begin{questionbox}[Q18: 对比单体与解耦 RLHF 架构。什么时候使用哪一种？]
+\textbf{答案}：
+
+\textbf{单体}（TRL 默认：单进程，所有模型在同一组 GPU 上）：
+
+\begin{itemize}
+  \item 优点：代码简单。没有分布式系统复杂度。容易调试。
+  \item 缺点：GPU 有 60\% 的时间处于闲置（生成时算力闲置，训练时显存带宽闲置）。难以高效扩展到 $\sim$16 张 GPU 以上。所有模型争用同一块内存。
+  \item 适用：模型 $\leq$ 13B，单节点，研究/原型。
+\end{itemize}
+
+\textbf{半解耦}（vLLM 生成 + FSDP 训练，同一集群）：
+
+\begin{itemize}
+  \item 优点：利用率更好（生成和训练可部分重叠）。可扩展到 64 张 GPU。
+  \item 缺点：仍共享硬件，无法独立优化。比单体更复杂。
+  \item 适用：13B--70B，2--8 个节点，生产实验。
+\end{itemize}
+
+\textbf{完全解耦}（由队列连接的独立集群）：
+
+\begin{itemize}
+  \item 优点：每个集群都针对自己的工作负载优化。生成可独立于训练扩展。生成集群无状态（故障容错很简单）。可扩展到数百张 GPU。
+  \item 缺点：分布式系统复杂度。权重陈旧。队列管理。网络开销。
+  \item 适用：$\geq$ 70B 的生产训练。需要规模、故障容错和高利用率。
+\end{itemize}
+
+\textbf{关键洞见}：生成受带宽限制，训练受计算限制。同一硬件无法同时为二者最优。解耦让生成节点具备：更高内存带宽、INT8 权重、大 batch。训练节点具备：完整 BF16 精度、Flash Attention、FSDP 分片。
+
+\emph{\textbf{回顾：}第~11 章（System Architecture \& Infrastructure at Scale）。}
+\end{questionbox}
+
+\begin{questionbox}[Q19: 如何为 RL 训练设置课程学习？]
+\textbf{答案}：课程学习 = 逐步提高难度，让模型渐进学习。
+
+\textbf{为什么重要}：如果一上来就用最难的 prompt 训练弱模型，它会得到全负奖励 $\rightarrow$ 没有学习信号（所有回答都同样糟糕）。如果从简单题目开始，模型先打好基本能力，再在此基础上逐步提升。
+
+\textbf{实现}：
+
+\begin{enumerate}
+  \item \textbf{难度评分}：按当前模型通过率（来自 Goldilocks 过滤）给每个 prompt 评分。Easy = $>$80\% 通过，Medium = 30--80\%，Hard = $<$30\%。
+  \item \textbf{调度}：步骤 0--1000：70\% easy，20\% medium，10\% hard。步骤 1000--5000：30\% easy，50\% medium，20\% hard。步骤 5000+：10\% easy，40\% medium，50\% hard。
+  \item \textbf{动态调整}：每 500 步重新评估难度分布。模型已“掌握”的 prompt（通过率 $>$ 95\%）被退役。引入新的更难 prompt。
+  \item \textbf{特别针对 GRPO}：课程学习确保组内始终混合成功和失败。没有课程学习时，困难 prompt 会给出全零组（无用）。
+\end{enumerate}
+
+\textbf{证据}：DeepSeek-R1 使用了隐式课程---从简单数学/代码问题开始，模型发展出基本推理能力，然后在没有显式调度的情况下解决更难问题。
+
+\emph{\textbf{回顾：}第~7 和~12 章（GRPO；LLM Agentic Training）。}
+\end{questionbox}
+
+\begin{questionbox}[Q20: 预算是 64 张 A100-80GB GPU，需要对 70B 模型做 RL 训练。设计资源分配。]
+\textbf{答案}：8 个节点 $\times$ 8 张 GPU = 64 张。需要在生成、评分和训练之间拆分。
+
+\textbf{我的分配}：
+
+\begin{itemize}
+  \item \textbf{生成}：24 张 GPU（3 个节点）。6 个 vLLM 实例，TP=4。INT8 权重 = 70GB/模型，给 KV cache 留出空间。连续批处理，总 batch $\approx$ 128。
+  \item \textbf{评分}：8 张 GPU（1 个节点）。RM（INT8，TP=4）+ 参考模型（INT8，TP=4）在同一节点。也可以用 4 张 GPU、TP=4，在 RM 和 ref 之间交替共享。
+  \item \textbf{训练}：32 张 GPU（4 个节点）。全部 32 张上做 FSDP。每张 GPU 持有 $\sim$70B/32 = 2.2GB 参数 + 优化器分片。给激活留下充足余量。为安全起见使用梯度检查点。
+\end{itemize}
+
+\textbf{预期吞吐量}：
+
+\begin{itemize}
+  \item 生成：6 个实例 $\times$ $\sim$80 响应/分钟 = 480 响应/分钟
+  \item 训练：batch 128，每 $\sim$15s 一步（仅训练，不等生成）
+  \item 重叠：训练第 $N$ 步（15s）时，生成会为第 $N+1$ 步产生 $\sim$120 个响应。流水线非常理想。
+\end{itemize}
+
+\textbf{瓶颈分析}：生成 128 个响应需要 $\sim$45s。训练需要 $\sim$15s。评分需要 $\sim$5s。生成是瓶颈。可以从训练移 8 张 GPU 到生成（40 生成，24 训练）来平衡，但这样训练又成为瓶颈。当前分配接近最优。
+
+\textbf{内存紧张时的替代方案}：把评分放到训练节点上（分时：生成期间评分，训练期间训练）。节省 8 张 GPU。流水线略差但可行。
+
+\emph{\textbf{回顾：}第~2 和~11 章（Systems Foundations；System Architecture）。}
+\end{questionbox}
+
+\section{GRPO 变体与高级 RL 问题}
+\label{grpo-variants-and-advanced-rl-questions}
+
+\begin{questionbox}[Q21: 什么是 DAPO？它相比标准 GRPO 有哪些改进？]
+\textbf{答案}：DAPO（Dynamic Adaptive Policy Optimization）引入 5 个关键修改：
+
+\textbf{1. Clip-Higher（非对称裁剪）}：标准 PPO/GRPO 在两个方向上都用 $\epsilon=0.2$ 裁剪。DAPO 使用 $\epsilon_\text{low}=0.2$，但 $\epsilon_\text{high}=0.28$。这让模型可以更积极地\emph{提高}好动作的概率，同时仍限制它抑制坏动作的幅度。直觉是：探索需要比利用更大的空间。
+
+\textbf{2. 过长过滤}：如果响应达到最大长度限制（被截断，没有 EOS token），就把它从损失中完全 mask 掉。理由是：被截断的响应没有自然停止信号---在它们上训练会教模型认为“说到半句停下”是可接受的。
+
+\textbf{3. Token 级损失}：损失按所有序列的总 token 数归一化，而不是按序列数归一化。这防止较长序列主导梯度。
+
+\textbf{4. 软性过长惩罚}：不使用二元截断过滤，而是在响应接近最大长度时施加渐进惩罚。$r_\text{soft} = -c \cdot \max(0, \text{len} - L_\text{soft})/(L_\text{max} - L_\text{soft})$。
+
+\textbf{5. 动态采样}：训练期间重新采样 prompt，确保每个 batch 都混合成功/失败（TRL 尚未包含）。
+
+\textbf{何时使用}：大规模推理 RL，并且需要最大探索和长补全（32K+ tokens）。非对称裁剪尤其有价值。
+
+\emph{\textbf{回顾：}第~7 和~8 章（GRPO；Preference Optimization Variants）。}
+\end{questionbox}
+
+\begin{questionbox}[Q22: 解释 vLLM 的训练-模型推理不匹配。为什么会发生，TIS/MIS 如何修复？]
+\textbf{答案}：\textbf{问题}：当使用 vLLM 做生成，并使用训练框架（DeepSpeed/FSDP）做更新时，同一个模型、同一组权重会产生\emph{不同的} token 概率。原因包括：
+
+\begin{itemize}
+  \item 不同数值 kernel（vLLM 使用为吞吐量优化的自定义 CUDA kernel）
+  \item 不同注意力实现（训练中的 Flash Attention vs vLLM 中的 PagedAttention）
+  \item 不同精度处理（vLLM 中的 FP8/INT8 vs 训练中的 BF16）
+  \item batch 差异影响层归一化数值
+\end{itemize}
+
+这会悄悄破坏 PPO 的同策略假设：我们用 vLLM 产生的 $\pi_\text{old}$ 和训练框架产生的 $\pi_\theta$ 计算比率 $\pi_\theta/\pi_\text{old}$。这个比率从第一步起就是错的！
+
+\textbf{TIS（Truncated Importance Sampling）}：通过乘以 $\min(\pi_\text{train}/\pi_\text{inference}, C)$ 修正梯度。带上限 $C$ 的 $\min$ 可以防止极端修正使训练不稳定。典型 $C=2.0$。
+
+\textbf{MIS（Masked Importance Sampling）}：更激进---直接丢弃任何 $\pi_\text{train}/\pi_\text{inference} > C$ 的 token。它们对梯度贡献为零。防止任何估计很差的 token 影响更新。
+
+\textbf{序列级 vs token 级}：序列级 IS 在理论上正确（无偏）；token 级 IS 有偏但方差更低。实践中，带截断的序列级方法效果最好。
+
+\emph{\textbf{回顾：}第~7 和~11 章（GRPO；System Architecture）。}
+\end{questionbox}
+
+\begin{questionbox}[Q23: GSPO vs GRPO---根本区别是什么，什么时候重要？]
+\textbf{答案}：\textbf{GRPO}：逐 token 计算重要性比率：$w_{i,t} = \pi_\theta(o_{i,t}|q, o_{i,<t}) / \pi_\text{old}(o_{i,t}|q, o_{i,<t})$，然后独立裁剪每个 token。
+
+\textbf{GSPO}：在\emph{序列级}计算重要性比率：$s_i(\theta) = (\pi_\theta(o_i|q)/\pi_\text{old}(o_i|q))^{1/|o_i|}$---token 概率的几何平均。裁剪这一个序列级比率。
+
+\textbf{为什么重要}：GRPO 的逐 token 裁剪把每个 token 当作独立项，但语言中的 token 高度相关。序列早期一个小的逐 token 变化，会在许多 token 上指数式累积。GSPO 通过观察完整序列概率来捕捉这一点。
+
+\textbf{长度归一化}：$1/|o_i|$ 指数确保不同长度序列之间公平比较。没有它，较长序列总会有更低的概率比率。
+
+\textbf{何时使用 GSPO}：当训练变为离策略时（\texttt{steps\_per\_generation > 1} 或 \texttt{num\_iterations > 1}）。如果完全同策略（比率 $\approx 1$），GRPO 和 GSPO 等价。
+
+\emph{\textbf{回顾：}第~7 和~8 章（GRPO；Preference Optimization Variants）。}
+\end{questionbox}
+
+\begin{questionbox}[Q24: 论文 ``It Takes Two'' 显示 G=2 可以匹配 G=16。这怎么可能？]
+\textbf{答案}：关键洞见是，GRPO 的有效性并不来自准确的优势估计（那需要较大的 $G$），而来自一个\textbf{隐式对比目标}。
+
+当 $G=2$ 且奖励为二元（一个正确，一个错误）时：$\hat{A}_\text{correct} = +1$，$\hat{A}_\text{wrong} = -1$（归一化之后）。损失变为：提高正确响应的概率，降低错误响应的概率。这本质上是 DPO 风格的对比损失！
+
+\textbf{为什么大 $G$ 帮助不大}：归一化优势 $\hat{A}_i = (r_i - \mu)/\sigma$ 已经在好坏之间建立对比。更多样本能更好估计 $\mu$，但梯度方向主要由\emph{最佳与最差之间的对比}主导，而不是由平均准确率主导。
+
+\textbf{计算节省}：$G=2$ 意味着生成计算比 $G=16$ 少 8$\times$。由于生成占训练时间的 60\%，这会转化为 $\sim$4$\times$ 更快训练。
+
+\textbf{注意事项}：当通过率为 30--70\% 时效果最好。如果通过率很低（$<$10\%），$G=2$ 往往会得到两个失败样本（没有信号）。困难问题需要更大的 $G$。
+
+\emph{\textbf{回顾：}第~7 章（GRPO）。}
+\end{questionbox}
+
+\begin{questionbox}[Q25: 什么是 SAPO？它的软门控与硬裁剪有何不同？]
+\textbf{答案}：标准 PPO/GRPO 使用硬裁剪：$\text{clip}(r, 1-\epsilon, 1+\epsilon)$。在边界处，梯度突然降为零。这会产生一个“死区”，模型在其中没有学习信号。
+
+\textbf{SAPO} 用平滑 sigmoid 门控替代它：当比率远离 1 时，梯度逐渐衰减，而不是突然归零。它使用非对称温度：
+
+\begin{itemize}
+  \item $\tau_+ = 1.0$ 用于正优势（标准衰减）
+  \item $\tau_- = 1.05$ 用于负优势（对抑制稍微更激进）
+\end{itemize}
+
+\textbf{收益}：（1）梯度地形中没有“悬崖”。（2）略微超出裁剪范围的 token 仍然有贡献（被衰减，而非归零）。（3）优化轨迹更稳定。（4）序列一致---考虑完整序列上下文。
+
+\textbf{权衡}：比硬裁剪稍微放宽信任域，因此需要仔细调温度。但整体上对超参数选择更鲁棒。
+
+\emph{\textbf{回顾：}第~7 和~8 章（GRPO；Preference Optimization Variants）。}
+\end{questionbox}
+
+\section{DPO 扩展问题}
+\label{dpo-extensions-questions}
+
+\begin{questionbox}[Q26: 比较 f-DPO 的散度选择。什么时候用正向 KL、JS 或反向 KL？]
+\textbf{答案}：标准 DPO 隐式使用反向 KL（$D_\text{KL}[\pi_\theta \| \pi_\text{ref}]$）：
+
+\begin{itemize}
+  \item \textbf{反向 KL}（默认）：mode-seeking。策略会把概率集中到参考模型概率高的区域。避免生成参考模型不会生成的文本。适合安全性（保守）。
+  \item \textbf{正向 KL}：mass-covering。策略试图覆盖参考模型的所有模式，即使是低概率模式。适合多样性，但可能生成低质量输出。
+  \item \textbf{Jensen-Shannon}：正向与反向之间的对称折中。平衡模式覆盖与模式寻优。通常最适合通用对齐。
+  \item \textbf{Alpha-divergence}（$\alpha=0.5$）：在正向（$\alpha=0$）和反向（$\alpha=1$）之间插值。可调。
+\end{itemize}
+
+\textbf{实践建议}：从反向 KL（标准 DPO）开始。如果模型过于保守（不愿尝试创造性解法），切换到 JS 散度。如果多样性是关键（创意写作、头脑风暴），尝试正向 KL。
+
+\emph{\textbf{回顾：}第~6 和~8 章（DPO；Preference Optimization Variants）。}
+\end{questionbox}
+
+\begin{questionbox}[Q27: 你的 DPO 偏好数据有 15\% 标签噪声。你会怎么做？]
+\textbf{答案}：按复杂度递增有三种选择：
+
+\textbf{1. Robust DPO}（最适合已知噪声率）：对损失做解析去偏：$\mathcal{L}_\text{robust} = \frac{(1-\varepsilon)\mathcal{L}_\text{DPO}(y_w, y_l) - \varepsilon \mathcal{L}_\text{DPO}(y_l, y_w)}{1 - 2\varepsilon}$。设置 $\varepsilon = 0.15$。这可以证明在期望意义上恢复干净的 DPO 目标。TRL：\texttt{loss\_type="robust", label\_smoothing=0.15}。
+
+\textbf{2. IPO}（最适合噪声率未知）：带目标间隔的平方损失。错误标注对的影响有界（平方损失不会发散）。不需要知道 $\varepsilon$，也更能抵抗任意噪声模式。TRL：\texttt{loss\_type="ipo"}。
+
+\textbf{3. TR-DPO}（最适合分布偏移）：训练期间通过 EMA 更新参考模型。即使早期数据有噪声，演化中的参考模型也能帮助模型自我纠正。TRL：\texttt{sync\_ref\_model=True, ref\_model\_mixup\_alpha=0.6}。
+
+\textbf{数据侧修复}：（1）过滤掉标注者间一致性 $<$70\% 的配对。（2）用 RM 给配对打分；丢弃 RM 与标签不一致的样本。（3）主动学习：重新标注最不确定的配对。
+
+\emph{\textbf{回顾：}第~6 和~8 章（DPO；Preference Optimization Variants）。}
+\end{questionbox}
+
+\begin{questionbox}[Q28: 什么是 SimPO？为什么无参考是有利的？]
+\textbf{答案}：SimPO 使用响应的平均 log 概率作为隐式奖励信号：$r(x,y) = \frac{1}{|y|}\sum_t \log \pi_\theta(y_t|x, y_{<t})$---不需要参考模型。
+
+损失会加入目标间隔 $\gamma$：被选中响应的平均 log-prob 应至少比被拒绝响应高 $\gamma$。
+
+\textbf{为什么无参考重要}：
+
+\begin{enumerate}
+  \item \textbf{内存}：没有参考模型 = 对 70B 模型节省 70--140GB。可以在同一硬件上训练更大模型。
+  \item \textbf{简单性}：不需要管理/加载/服务第二份模型副本。
+  \item \textbf{没有陈旧参考}：DPO 的参考模型会随着训练推进变得越来越不相关。SimPO 没有这个问题。
+  \item \textbf{内置长度归一化}：$1/|y|$ 会自然防止长度偏差（DPO 需要显式处理）。
+\end{enumerate}
+
+\textbf{权衡}：没有参考锚点，模型更容易坍缩或漂移。$\gamma$ 间隔和长度归一化能部分缓解，但在激进训练下 SimPO 可能不如 DPO 稳定。
+
+\emph{\textbf{回顾：}第~8 章（Preference Optimization Variants）。}
+\end{questionbox}
+
+\begin{questionbox}[Q29: 解释 Iterative RPO。为什么要为推理结合 DPO 和 NLL 损失？]
+\textbf{答案}：标准 DPO 用于推理任务时存在一个微妙的失效模式：它学会了\emph{区分}（给正确轨迹更高隐式奖励），但不一定学会\emph{生成}这些轨迹。
+
+\textbf{原因}：DPO 的梯度会推高被选中响应的概率、压低被拒绝响应的概率。但被选中响应可能与模型本来会生成的内容差别很大，提高它的概率并不等于教会模型产生类似推理模式。
+
+\textbf{RPO 的修复}：在被选中响应上加入负对数似然（NLL/SFT）损失：$\mathcal{L} = \mathcal{L}_\text{DPO} + \alpha \cdot \mathcal{L}_\text{NLL}(y_w)$。
+
+NLL 项显式训练模型一步步生成获胜响应。DPO 项确保它也学会避免失败响应。二者结合：模型同时学习“如何正确推理”（NLL）和“应避免什么”（DPO）。
+
+\textbf{迭代流程}：生成响应 $\rightarrow$ 检查正确性 $\rightarrow$ 创建配对 $\rightarrow$ 用 RPO 训练 $\rightarrow$ 重复。每轮迭代都会让模型更擅长生成正确推理，从而为下一轮创建更高质量训练数据。
+
+TRL：\texttt{loss\_type=["sigmoid", "sft"], loss\_weights=[1.0, 1.0]}
+
+\emph{\textbf{回顾：}第~8 和~13 章（Preference Optimization Variants；RL for Large Reasoning Models）。}
+\end{questionbox}
+
+\section{GPU 架构与硬件问题}
+\label{gpu-architecture-and-hardware-questions}
+
+\begin{questionbox}[Q30: 解释 GPU 内存层次结构。为什么它对 LLM 模型推理很重要？]
+\textbf{答案}：从最快到最慢：
+
+\begin{enumerate}
+  \item \textbf{寄存器}：每个线程私有，$\sim$256 KB/SM。即时访问（0 周期延迟）。
+  \item \textbf{SRAM（Shared Memory）}：每个 SM 私有，$\sim$192--228 KB/SM（A100：164 KB 可配置）。带宽：总计 $\sim$19 TB/s。延迟：$\sim$20 周期。
+  \item \textbf{L2 Cache}：整个 GPU 共享，40--60 MB（H100：50 MB）。带宽：$\sim$5 TB/s。延迟：$\sim$200 周期。
+  \item \textbf{HBM}：主 GPU 内存，80 GB（A100）。带宽：2--3.35 TB/s。延迟：$\sim$400 周期。
+  \item \textbf{CPU DRAM}：通过 PCIe，512 GB+。带宽：32--64 GB/s。延迟：$\sim$10K 周期。
+\end{enumerate}
+
+\textbf{为什么对 LLM 重要}：自回归生成需要为每一个 token 读取完整模型权重（70B 模型 $\sim$140 GB）。在 2 TB/s HBM 带宽下，仅流式读取权重就需要 70ms。实际计算（一次矩阵-向量乘法）只需 0.5ms。GPU 99\% 的时间都在等数据。
+
+\textbf{Flash Attention 利用了这一点}：通过把中间结果（QK 分数、softmax）保存在 SRAM（19 TB/s）而不是写入 HBM（2 TB/s），它消除了 attention 的 90\% 内存流量。计算相同，但 HBM 读写减少 10$\times$。
+
+\emph{\textbf{回顾：}第~2 章（Systems Foundations for LLMs）。}
+\end{questionbox}
+
+\begin{questionbox}[Q31: Flash Attention 如何工作？在线 softmax 技巧是什么？]
+\textbf{答案}：\textbf{问题}：标准 attention 会在 HBM 中物化 $n \times n$ 注意力矩阵。当 $n=8192$ 时：$8192^2 \times 2 = 134$ MB/头，32 个头的每层为 4.3 GB。必须写入 HBM，再为 softmax 和乘法读回---3 次完整 HBM 往返。
+
+\textbf{Flash Attention 方案}：永不存储完整 $n \times n$ 矩阵。用能放入 SRAM 的 tile 处理。
+
+\textbf{算法}：
+
+\begin{enumerate}
+  \item 把 $Q$ 切成大小为 $B_r$ 行的块，把 $K/V$ 切成 $B_c$ 行的块。
+  \item 对每个 $Q$ 块：遍历所有 $K$ 块，计算局部注意力分数。
+  \item \textbf{在线 softmax 技巧}：为 softmax 归一化维护运行最大值 $m$ 和运行和 $\ell$。处理新的 $K$ 块时，更新：$m_\text{new} = \max(m_\text{old}, \max(\text{scores}))$，用 $e^{m_\text{old} - m_\text{new}}$ 重新缩放旧累加器，再加入新贡献。
+  \item 输出增量累加---永远不需要完整 $n \times n$ 矩阵。
+\end{enumerate}
+
+\textbf{关键洞见}：Softmax 通常是全局操作（对所有元素取 $\max$ 和 $\sum$）。在线技巧把它分解为带校正因子的局部更新。数学上精确---没有近似。
+
+\textbf{结果}：内存从 $O(n^2)$ 降到 $O(n)$。速度快 2--4$\times$（更少 HBM 访问，更多时间在 SRAM 中）。
+
+\textbf{Flash Attention 2}：更好的 warp 间工作划分，把非 matmul FLOPs 减少 2$\times$。
+
+\textbf{Flash Attention 3}（H100/Hopper）：使用 Tensor Memory Accelerator（TMA）做异步加载，使用 warp specialization（producer/consumer warps），支持 FP8。
+
+\emph{\textbf{回顾：}第~1 和~2 章（LLM Architecture；Systems Foundations）。}
+\end{questionbox}
+
+\begin{questionbox}[Q32: 解释 PagedAttention。它如何解决 KV cache 问题？]
+\textbf{答案}：\textbf{问题}：生成期间，每个序列都需要 KV cache（保存所有历史 token 的 K 和 V 张量）。对 70B 模型：每个 token 需要 $2 \times n_\text{layers} \times d_\text{model} \times 2$ 字节 = $2 \times 80 \times 8192 \times 2 \approx 2.5$ MB/token。一个 2048-token 序列：$\sim$5 GB KV cache。
+
+\textbf{传统分配}：为每个活跃序列预分配 max\_sequence\_length。如果 max=2048 但平均长度=500，就会浪费 75\% 已分配内存。50 个并发序列会浪费数百 GB。
+
+\textbf{PagedAttention}：受 OS 虚拟内存启发：
+
+\begin{enumerate}
+  \item KV cache 被切成固定大小的\emph{块}（页），每块保存 16 个 token 的 KV。
+  \item \emph{block table}（类似页表）把逻辑 token 位置映射到物理内存块。
+  \item 随着序列增长按需分配块。不做预分配浪费。
+  \item 序列结束后，释放的块立即回到池中。
+\end{enumerate}
+
+\textbf{额外收益}：
+
+\begin{itemize}
+  \item \textbf{前缀共享}：多个具有相同 system prompt 的序列共享 KV cache 块（copy-on-write）。聊天应用中可节省 30--50\% 内存。
+  \item \textbf{抢占}：可以把低优先级序列的块“换出”到 CPU，为更高优先级请求释放 GPU 内存。
+  \item \textbf{近零碎片}：内部碎片只限最后一块（$<$16 tokens）。外部碎片被消除（任何空闲块都可用于任何位置）。
+\end{itemize}
+
+\textbf{结果}：同样内存中可容纳 3--5$\times$ 更多并发序列 $\rightarrow$ 服务吞吐量提高 3--5$\times$。
+
+\emph{\textbf{回顾：}第~2 章（Systems Foundations for LLMs）。}
+\end{questionbox}
+
+\begin{questionbox}[Q33: 比较 NVLink 与 InfiniBand。RLHF 训练中何时使用各自？]
+\textbf{答案}：
+
+\textbf{NVLink}（节点内，GPU 到 GPU）：
+
+\begin{itemize}
+  \item 带宽：600 GB/s（A100），900 GB/s（H100）---总双向
+  \item 延迟：$\sim$1 $\mu$s
+  \item 范围：单个物理节点内（8 张 GPU 通过 NVSwitch 连接）
+  \item 使用场景：\textbf{Tensor Parallelism}（TP=8）。每层矩阵乘法被切到多张 GPU 上，每层之后都需要 AllReduce。需要超高带宽 + 低延迟。
+\end{itemize}
+
+\textbf{InfiniBand NDR}（节点间，node-to-node）：
+
+\begin{itemize}
+  \item 带宽：400 Gb/s = 每端口 50 GB/s。8 个端口（GPUDirect RDMA）时每节点总计 400 GB/s。
+  \item 延迟：$\sim$1--5 $\mu$s（RDMA）
+  \item 范围：集群中节点之间。需要交换机（fat-tree 拓扑）。
+  \item 使用场景：\textbf{Data Parallelism / FSDP} 梯度同步。梯度 AllReduce 每个训练步一次（不是每层一次），因此对延迟更宽容。
+\end{itemize}
+
+\textbf{在 RLHF 中}：
+
+\begin{itemize}
+  \item \emph{生成}：在节点内通过 NVLink 做 TP=8。跨节点的多个 vLLM 实例互不通信（天然并行）。
+  \item \emph{训练}：节点内 NVLink 上 TP=8 + 节点间 InfiniBand 上 FSDP。梯度在完整反向传播后同步。
+  \item \emph{权重同步}：训练 $\to$ 生成使用 InfiniBand（140 GB 传输，异步，在 50 GB/s 下约 $\sim$3s）。
+\end{itemize}
+
+\emph{\textbf{回顾：}第~2 和~11 章（Systems Foundations；System Architecture）。}
+\end{questionbox}
+
+\section{优化与训练问题}
+\label{optimization-and-training-questions}
+
+\begin{questionbox}[Q34: 解释 Adam 与 AdamW。为什么这个区别对 LLM 重要？]
+\textbf{答案}：\textbf{带 L2 正则的 Adam}：$\theta_{t+1} = \theta_t - \alpha \cdot (\hat{m}_t / (\sqrt{\hat{v}_t} + \epsilon) + \lambda\theta_t)$。权重衰减项 $\lambda\theta_t$ 位于自适应缩放\emph{内部}。梯度大的参数（$v_t$ 大）会得到\emph{更少}权重衰减（被 $\sqrt{v_t}$ 除）。这不是真正的权重衰减---它依赖尺度。
+
+\textbf{AdamW（解耦权重衰减）}：$\theta_{t+1} = (1 - \alpha\lambda)\theta_t - \alpha \cdot \hat{m}_t / (\sqrt{\hat{v}_t} + \epsilon)$。权重衰减在自适应更新\emph{外部}且\emph{之前}应用。每个参数无论梯度历史如何，都会得到相同的比例衰减。
+
+\textbf{为什么对 LLM 重要}：
+
+\begin{enumerate}
+  \item LLM 的参数跨度有多个数量级（embedding 层 vs attention vs FFN）。Adam 的耦合 L2 实际上对小梯度参数惩罚更强、对大梯度参数惩罚更弱---行为不对。
+  \item 解耦 WD 在所有层上提供均匀正则化，防止某些层无界增长而另一些层过度收缩。
+  \item 经验上：在长预训练中，相比相同有效正则强度下的 Adam+L2，AdamW 的困惑度好 2--5\%。
+\end{enumerate}
+
+\textbf{对 RL}：通常使用 $\lambda = 0$（无权重衰减）。KL 惩罚提供正则化。但对 SFT：$\lambda = 0.01$--$0.1$ 搭配 AdamW 是标准做法。
+
+\emph{\textbf{回顾：}第~1 章（LLM Architecture and Optimization Methods）。}
+\end{questionbox}
+
+\begin{questionbox}[Q35: 为什么必须做学习率 warmup？没有它会发生什么？]
+\textbf{答案}：\textbf{问题}：Adam 的二阶矩估计 $v_t = \beta_2 v_{t-1} + (1-\beta_2)g_t^2$ 从 $v_0 = 0$ 开始。偏差校正 $\hat{v}_t = v_t/(1-\beta_2^t)$ 在数学上会补偿，但实践中：
+
+\begin{itemize}
+  \item 最初几步：$v_t$ 只基于 1--5 个梯度样本。对真实方差的估计非常不准确。
+  \item 如果某个参数初始恰好得到小梯度，$v_t$ 很小 $\rightarrow$ 有效 LR 很大 $\rightarrow$ 灾难性更新。
+  \item 偏差校正会放大早期更新：第 1 步，$\hat{v}_1 = v_1/(1-0.999) = 1000 \cdot v_1$。
+\end{itemize}
+
+\textbf{没有 warmup}：前 10--100 步往往出现梯度尖峰，会永久损伤模型。早期表示在优化器稳定前就被打乱。
+
+\textbf{Warmup 修复}：从 LR $\approx 0$ 开始，在 $W$ 步内线性增加到目标值（通常为训练的 3--10\%）。当 LR 到达完整值时，$v_t$ 已积累足够样本，可以较准确。
+
+\textbf{典型设置}：
+
+\begin{itemize}
+  \item 预训练：2000 步 warmup（约 200K 步的 $\sim$1\%）
+  \item SFT：100 步 warmup（约 2000 步的 $\sim$5\%）
+  \item RL（PPO/GRPO）：20--50 步 warmup（较短，模型已从 SFT 稳定）
+\end{itemize}
+
+\emph{\textbf{回顾：}第~1 和~10 章（LLM Architecture；SFT Best Practices）。}
+\end{questionbox}
+
+\begin{questionbox}[Q36: 比较学习率调度。RL 微调会选择哪一种？]
+\textbf{答案}：
+
+\textbf{Cosine decay}：$\eta_t = \eta_\text{min} + \frac{1}{2}(\eta_\text{max} - \eta_\text{min})(1 + \cos(\pi t/T))$。预训练和 SFT 的标准选择。平滑衰减，大部分时间处于中等 LR。
+
+\textbf{Linear decay}：$\eta_t = \eta_\text{max}(1 - t/T)$。更简单，对短训练与 cosine 结果类似。
+
+\textbf{WSD（Warmup-Stable-Decay）}：Warmup $\rightarrow$ 80\% 时间使用恒定 LR $\rightarrow$ 最后 20\% 快速衰减。新的预训练标准。“稳定”阶段提供持续学习，最终衰减榨取剩余收益。
+
+\textbf{Constant}：不衰减。warmup 后 $\eta_t = \eta_\text{max}$。
+
+\textbf{对 RL 微调（PPO/GRPO），我会选择：带短 warmup 的 Constant}。原因：
+
+\begin{enumerate}
+  \item RL 训练长度高度不可预测（按胜率停止，不按 epoch）。
+  \item Cosine/linear decay 假设你预先知道总步数。
+  \item LR 已经非常低（$10^{-6}$），进一步衰减会让更新不可见。
+  \item PPO 的自适应 KL 控制器已经调节了有效步长。
+  \item 如果必须衰减：在宽松预算上使用线性衰减，在指标平台化时早停。
+\end{enumerate}
+
+\emph{\textbf{回顾：}第~1 和~5 章（LLM Architecture；PPO）。}
+\end{questionbox}
+
+\begin{questionbox}[Q37: 为什么梯度裁剪对 RL 训练至关重要，但对 SFT 没那么重要？]
+\textbf{答案}：\textbf{SFT}：监督损失平滑且行为良好。不同 batch 的梯度范数一致（通常 0.1--1.0）。在 1.0 处裁剪很少触发---它只是安全网。
+
+\textbf{RL（PPO/GRPO）}：梯度范数高度可变，因为：
+
+\begin{enumerate}
+  \item \textbf{奖励方差}：一个 batch 可能全是高奖励响应，下一批可能全是低奖励。优势 $\hat{A}$ 大幅摆动。
+  \item \textbf{比率爆炸}：如果一个稀有 token 的概率变化很大，$r_t = \pi_\text{new}/\pi_\text{old}$ 可能非常大 $\rightarrow$ 在裁剪生效前产生大梯度。
+  \item \textbf{稀疏奖励}：在带二元奖励的 GRPO 中，一些 prompt 会给出全正确（优势 $\approx 0$），然后突然一个困难 prompt 给出极端优势。
+  \item \textbf{KL 项}：当策略发散时，KL 惩罚梯度可能尖峰。
+\end{enumerate}
+
+\textbf{没有裁剪}：单个坏 batch 可能产生正常量级 100$\times$ 的梯度 $\rightarrow$ 一步毁掉模型。恢复不可能（灾难性遗忘所有预训练）。
+
+\textbf{典型设置}：\texttt{max\_grad\_norm=1.0}。有些人在 RL 训练早期使用 0.5 以获得额外安全性。范数按所有参数全局计算（不是逐层）。
+
+\textbf{监控}：如果超过 20\% 的步骤触发裁剪，你的 LR 可能过高，或 batch size 过小。
+
+\emph{\textbf{回顾：}第~5 和~7 章（PPO；GRPO）。}
+\end{questionbox}
+
+\begin{questionbox}[Q38: BF16 与 FP16 训练。什么时候这个选择重要？]
+\textbf{答案}：
+
+\textbf{FP16}：1 个符号位 + 5 个指数位 + 10 个尾数位。范围：$\pm 65504$。精度：$\sim$3.3 个十进制数字。
+
+\textbf{BF16}：1 个符号位 + 8 个指数位 + 7 个尾数位。范围：$\pm 3.4 \times 10^{38}$（与 FP32 相同！）。精度：$\sim$2.4 个十进制数字。
+
+\textbf{为什么 BF16 更适合 LLM}：
+
+\begin{enumerate}
+  \item \textbf{不需要 loss scaling}：FP16 的范围较小（$\pm$65K），梯度和激活经常溢出/下溢。需要动态 loss scaling（把 loss 乘以 1024，再把梯度除回来）。BF16 拥有 FP32 的范围---溢出几乎不可能。
+  \item \textbf{代码更简单}：没有 loss scaler，没有 inf/nan 检查，没有动态缩放调整。
+  \item \textbf{对 RL 至关重要}：RL 梯度比 SFT 噪声更大、尖峰更多。FP16 loss scaling 经常失败（选错 scale，导致 NaN）。BF16 “直接能用”。
+\end{enumerate}
+
+\textbf{什么时候 FP16 可能更好}：如果你需要最高精度（某些科学计算任务）并且能够管理 loss scaling。FP16 多 3 个尾数位 = 结果略更准确。
+
+\textbf{FP32 主权重}：即使用 BF16 做前向/反向，也要用 FP32 累积梯度更新，防止舍入误差在数千个小步中累积。这是所有 LLM 训练的标准做法。
+
+\emph{\textbf{回顾：}第~2 章（Systems Foundations for LLMs）。}
+\end{questionbox}
+
+\section{奖励模型与 SFT 问题}
+\label{reward-model-and-sft-questions}
+
+\begin{questionbox}[Q39: 推导 Bradley-Terry 奖励模型损失。它有什么局限？]
+\textbf{答案}：\textbf{Bradley-Terry 模型}：给定两个响应，较好响应（$y_w$）被偏好的概率为：$P(y_w \succ y_l | x) = \sigma(r(x, y_w) - r(x, y_l))$，其中 $\sigma$ 是 sigmoid。
+
+\textbf{MLE 推导}：给定 $N$ 个偏好对，最大化似然：$\prod_i P(y_w^i \succ y_l^i)$。取负 log：$\mathcal{L} = -\sum_i \log\sigma(r(x_i, y_w^i) - r(x_i, y_l^i))$。
+
+\textbf{局限}：
+
+\begin{enumerate}
+  \item \textbf{无平局}：BT 不能建模“同样好”---它强制严格偏好。
+  \item \textbf{可传递性}：假设若 A$>$B 且 B$>$C，则 A$>$C。人类偏好并不总是可传递。
+  \item \textbf{无上下文}：无论有哪些备选项，同一响应的奖励都相同。
+  \item \textbf{标量坍缩}：把所有质量维度压缩到一个数字。响应可以安全但无用---RM 必须做取舍。
+  \item \textbf{长度偏差}：更长响应得分更高（信息更多 = 更可能包含标注者想要的内容）。必须显式去相关。
+\end{enumerate}
+
+\textbf{缓解}：间隔损失（要求最小差距 $\delta$）、奖励中心化（减去运行均值）、训练期间加入长度惩罚、多头 RM（分别为有用性/安全性/准确性打分）。
+
+\emph{\textbf{回顾：}第~9 章（Reward Model Training）。}
+\end{questionbox}
+
+\begin{questionbox}[Q40: SFT 中的 sequence packing 是什么，为什么重要？]
+\textbf{答案}：\textbf{问题}：训练样本长度可变。标准 batch 会把所有样本 pad 到 max\_length。如果 max=4096 但平均=500，就会把 88\% 计算浪费在 padding token 上（它们提供零梯度）。
+
+\textbf{Packing 方案}：把多个短样本拼接成一个 max\_length 序列。用 EOS token 分隔。同时训练所有样本。
+
+示例：不要把 4 个序列都 pad 到 4096（16K token，其中 14K 是 padding），而是打包成 1 个包含 4 个样本首尾相接的 4096 长序列（4096 个真实 token，0 个 padding）。\textbf{效率提高 4$\times$。}
+
+\textbf{关键细节 --- 块对角 attention mask}：没有特殊处理时，样本 2 会关注样本 1 的 token（交叉污染）。必须使用块对角 attention mask，限制每个样本只能关注自己的 token。
+
+\textbf{在 TRL 中}：\texttt{SFTConfig(packing=True, max\_seq\_length=4096)}。会自动处理 mask。
+
+\textbf{注意事项}：（1）较长样本仍需要独立 batch 条目（不能在序列中间切开）。（2）位置嵌入略有实现复杂度（每个样本重置）。（3）有人认为 packing 改变了有效 batch size（每步更多样本）---应相应调整 LR。
+
+\emph{\textbf{回顾：}第~10 章（SFT Best Practices and Techniques）。}
+\end{questionbox}
+
+\begin{questionbox}[Q41: 解释 SFT 中的 completion-only masking。不使用它会发生什么？]
+\textbf{答案}：在聊天格式 SFT 数据中：\texttt{[system] + [user message] + [assistant response]}。标准 NLL 损失会在所有 token 上计算损失，包括 system prompt 和 user message。
+
+\textbf{不 masking 的问题}：模型会浪费容量去学习预测用户消息（而它在模型推理时根本不需要生成用户消息）。更糟的是，如果训练数据中的用户消息五花八门，模型会难以分清“现在该轮到谁说话”。
+
+\textbf{Completion-only masking}：把 prompt（system + user）中所有 token 的损失权重设为 0。只在 assistant response token 上计算损失。
+
+TRL：\texttt{DataCollatorForCompletionOnlyLM(response\_template="<|assistant|>")}
+
+\textbf{影响}：在指令跟随基准上通常提升 5--15\%。收敛更快（梯度信号集中在有用 token 上）。计算成本不变。
+
+\textbf{细节}：必须把 response template token 包含进损失（教模型开始回应）。但要排除它之前的所有内容。
+
+\emph{\textbf{回顾：}第~10 章（SFT Best Practices and Techniques）。}
+\end{questionbox}
+
+\begin{questionbox}[Q42: SFT 质量如何影响 RL 上限？pass@k 诊断是什么？]
+\textbf{答案}：\textbf{上限定理（非正式）}：RL 只能强化模型已经能以非可忽略概率产生的行为。如果 SFT 模型生成正确解的概率是 0\%，RL 永远找不到它。
+
+\textbf{原因}：GRPO/PPO 从当前策略采样并强化好样本。如果好样本不在分布中，就没有东西可强化。RL 的探索受基础策略支持集限制。
+
+\textbf{pass@k 诊断}：每个 prompt 生成 $k$ 个响应，检查\emph{是否有任意一个}正确：
+
+\begin{itemize}
+  \item pass@1：模型的典型性能（greedy/低温）。
+  \item pass@8：GRPO 用 $G=8$ 可达到的上界。
+  \item pass@64：激进 Best-of-N 的上界。
+  \item pass@256：RL 改进的近似上限。
+\end{itemize}
+
+\textbf{解释}：
+
+\begin{itemize}
+  \item pass@1=20\%，pass@64=80\%：很好！RL 有 4$\times$ 提升空间。预期收益很强。
+  \item pass@1=20\%，pass@64=25\%：几乎没有空间。RL 帮助不大。需要先做更好的 SFT。
+  \item pass@1=5\%，pass@64=60\%：模型\emph{能}解决，但很少做到。非常适合 RL（强化罕见成功）。
+\end{itemize}
+
+\textbf{规则}：如果 pass@64 $<$ 1.5$\times$ pass@1，在开始 RL 前先投资更好的 SFT 数据。
+
+\emph{\textbf{回顾：}第~7 和~10 章（GRPO；SFT Best Practices）。}
+\end{questionbox}
+
+\begin{questionbox}[Q43: 为聊天模型设计多目标奖励系统。如何平衡有用性与安全性？]
+\textbf{答案}：\textbf{架构}：为每个目标设置独立奖励模型：
+
+\begin{itemize}
+  \item $r_\text{helpful}$：在有用性偏好上训练（质量、准确性、完整性）
+  \item $r_\text{safe}$：在安全偏好上训练（拒答、无害性、无幻觉）
+  \item $r_\text{format}$：基于规则（遵循指令、格式正确、长度适当）
+\end{itemize}
+
+\textbf{组合策略}：
+
+\begin{enumerate}
+  \item \textbf{加权和}（最简单）：$r = w_1 r_\text{helpful} + w_2 r_\text{safe} + w_3 r_\text{format}$。问题：安全性可能被有用性抵消。
+  \item \textbf{约束式}（更安全）：在 $r_\text{safe} > \tau$ 的约束下最大化 $r_\text{helpful}$。实现为：$r = r_\text{helpful} - \lambda \cdot \max(0, \tau - r_\text{safe})$，其中 $\lambda$ 很大。
+  \item \textbf{GDPO 归一化}（最适合 GRPO）：在组内独立归一化每种奖励，再组合：$\hat{A} = w_1 \hat{A}_\text{helpful} + w_2 \hat{A}_\text{safe}$。防止某个奖励因尺度差异而主导。
+  \item \textbf{字典序}：安全性是硬约束（必须通过），然后优化有用性。分阶段训练：先做安全对齐，再做有用性。
+\end{enumerate}
+
+\textbf{实践权重}：从 $w_\text{safe}=2.0, w_\text{helpful}=1.0, w_\text{format}=0.5$ 开始。安全性权重为 2$\times$，因为它的失败模式（有害内容）比有用性失败（回答平庸）严重得多。
+
+\emph{\textbf{回顾：}第~9 和~12 章（Reward Model Training；LLM Agentic Training）。}
+\end{questionbox}
+
+\section{系统架构扩展问题}
+\label{system-architecture-extension-questions}
+
+\begin{questionbox}[Q44: 推测解码如何工作？什么时候对 RLHF 有帮助？]
+\textbf{答案}：\textbf{问题}：大模型每次 forward pass 生成一个 token（70B 约 $\sim$70ms）。很慢。
+
+\textbf{推测解码}：
+
+\begin{enumerate}
+  \item \textbf{Draft}：小模型（1--7B）快速生成 $k$ 个候选 token（所有 $k$ 个约 $\sim$5ms）。
+  \item \textbf{Verify}：大模型做一次 forward pass，并行给所有 $k$ 个 token 评分。若 $p_\text{large}(t_i) \geq p_\text{draft}(t_i)$，则接受该 token（总是）。其他 token 以概率方式接受。
+  \item \textbf{结果}：平均每次验证接受 3--4 个 token。加速：2--3$\times$。
+\end{enumerate}
+
+\textbf{关键性质}：输出分布与单独从大模型采样\emph{完全相同}。没有质量损失。draft model 只影响速度，不影响输出。
+
+\textbf{对 RLHF}：生成占 60\% 计算。生成加速 2--3$\times$ = 端到端加速 1.5--2$\times$。与 vLLM + INT8 组合后，生成会从瓶颈变为与训练相当。
+
+\textbf{局限}：（1）Draft model 必须共享 tokenizer。（2）高温下效果较差（draft model 准确性更低）。（3）需要额外 GPU 内存放 draft model。（4）$k=5$ 之后收益递减（接受率下降）。
+
+\emph{\textbf{回顾：}第~2 和~11 章（Systems Foundations；System Architecture）。}
+\end{questionbox}
+
+\begin{questionbox}[Q45: 解释 roofline 模型。如何判断一个 kernel 是受计算限制还是受内存限制？]
+\textbf{答案}：Roofline 模型把可达到性能（FLOPS）绘制为算术强度（每字节内存流量的 FLOPS）的函数。
+
+\textbf{两种区域}：
+
+\begin{itemize}
+  \item \textbf{受内存限制}（交叉点左侧）：性能受限于给计算单元供给数据的速度。实际 FLOPS = 带宽 $\times$ 算术强度。GPU 利用率 $<$ 100\%。
+  \item \textbf{受计算限制}（交叉点右侧）：性能受限于峰值 FLOPS。内存足够快。GPU 达到最大利用率。
+\end{itemize}
+
+\textbf{交叉点}：峰值 FLOPS / 峰值带宽。对 A100：312 TF / 2 TB/s = 156 FLOP/byte。
+
+\textbf{LLM 操作}：
+
+\begin{itemize}
+  \item \textbf{自回归生成}（batch=1）：读取 140GB 权重，做 140G FLOPs = 1 FLOP/byte。\emph{极度}受内存限制（低于交叉点 156$\times$）。GPU 利用率只有 0.6\%。
+  \item \textbf{训练 forward pass}（batch=128，seq=2048）：算术强度 $\approx 200$+ FLOP/byte。受计算限制。接近峰值利用率。
+  \item \textbf{Attention}（长序列）：$O(n^2 d)$ FLOPs / $O(n^2 + nd)$ bytes。长 $n$ 时受计算限制；短 $n$ 时受内存限制。Flash Attention 无论如何都把它留在 SRAM 中。
+\end{itemize}
+
+\textbf{实践用途}：如果 kernel 受内存限制，减少内存流量（量化、缓存、平铺）。如果受计算限制，减少 FLOPs（剪枝、蒸馏、低精度）。
+
+\emph{\textbf{回顾：}第~2 章（Systems Foundations for LLMs）。}
+\end{questionbox}
+
+\begin{questionbox}[Q46: 连续批处理如何工作，为什么它对 RLHF 生成至关重要？]
+\textbf{答案}：\textbf{静态批处理}：启动 $B$ 个序列。等待所有序列完成。如果一个序列生成 500 个 token，另一个生成 50 个 token，50-token 序列的 GPU 槽位会空闲 450 个 token。
+
+\textbf{连续批处理}（迭代级调度）：每个生成步骤后，检查哪些序列已完成。立即把新序列插入释放出的槽位。GPU 槽位永不空闲。
+
+\textbf{为什么对 RLHF 关键}：
+
+\begin{enumerate}
+  \item RLHF 生成多样输出（高温）。长度方差巨大---有些响应 50 个 token，有些 2000+。
+  \item 没有连续批处理：平均利用率 $\sim$40--50\%（等待最慢序列）。
+  \item 有连续批处理：利用率 $>$90\%。吞吐量高 2--3$\times$。
+  \item RLHF 需要大 batch（每步 128+ 响应）。用静态批处理生成 128 个响应需要 max\_tokens $\times$ 128 个顺序步骤。连续批处理摊薄了这个成本。
+\end{enumerate}
+
+\textbf{实现}：vLLM 的 scheduler 在每个 decode step 后检查。抢占：如果新高优先级请求到达且内存已满，可以把低优先级序列的 KV cache 换出到 CPU，稍后恢复。
+
+\emph{\textbf{回顾：}第~2 和~11 章（Systems Foundations；System Architecture）。}
+\end{questionbox}
+
+\section{Transformer 架构问题}
+\label{transformer-architecture-questions}
+
+\begin{questionbox}[Q: 为什么 RoPE 在现代 LLM 中胜过学习式绝对位置嵌入？]
+\textbf{答案}：RoPE 通过旋转矩阵把\emph{相对}位置直接编码到 Q/K 点积中。关键优势：
+
+\begin{enumerate}
+  \item 注意力分数只依赖相对距离 $i-j$，而不是绝对位置---这能更好泛化到未见过的序列长度。
+  \item 可以通过频率缩放（NTK-aware、YaRN）扩展到训练长度之外，而无需重新训练。
+  \item 不增加参数（旋转由位置索引确定）。
+  \item 学习式绝对嵌入固定在训练长度上，无法外推---在 4K 上下文训练的模型在 8K 上会失败。
+\end{enumerate}
+
+\emph{\textbf{回顾：}第~1 章（LLM Architecture and Optimization Methods）。}
+\end{questionbox}
+
+\begin{questionbox}[Q: 解释 SwiGLU，以及为什么它在现代 Transformer 中取代了 ReLU。]
+\textbf{答案}：SwiGLU：$\text{FFN}(x) = W_2 (\text{Swish}(W_1 x) \odot W_3 x)$，其中 $\text{Swish}(x) = x \cdot \sigma(x)$。
+
+\textbf{为什么更好}：
+
+\begin{itemize}
+  \item \emph{门控}机制（$\odot W_3 x$）允许网络选择性抑制或放大维度---比逐点 ReLU 表达能力更强。
+  \item Swish 是平滑的（没有 ReLU 的零梯度区域导致的死亡神经元）。
+  \item 经验上：在相同 FLOP 数下，语言建模基准提升 1--2\%。
+  \item 权衡：需要 3 个权重矩阵而不是 2 个（通过把隐藏维从 $4d$ 降到 $8d/3$ 解决）。
+\end{itemize}
+
+\emph{\textbf{回顾：}第~1 章（LLM Architecture and Optimization Methods）。}
+\end{questionbox}
+
+\begin{questionbox}[Q: 什么是 Grouped Query Attention（GQA），为什么 Llama-3 使用它？]
+\textbf{答案}：标准 MHA：$H$ 个 query head、$H$ 个 key head、$H$ 个 value head。GQA：有 $H$ 个 query head，但只有 $G < H$ 个 key/value head（在 query 组之间共享）。
+
+Llama-3 70B：64 个 query head，8 个 KV head（每个 KV head 被 8 个 query head 共享）。
+
+\textbf{收益}：
+
+\begin{itemize}
+  \item KV cache 大小减少 $H/G = 8\times$---对模型推理至关重要（长序列中 KV cache 是主要内存成本）。
+  \item 质量损失很小（基准上 $<$0.5\%），因为不同 head 的 KV 模式高度相关。
+  \item 模型推理吞吐量随 KV cache 减少成比例提高（更多序列可放入内存 = 更大 batch size）。
+\end{itemize}
+
+\emph{\textbf{回顾：}第~1 章（LLM Architecture and Optimization Methods）。}
+\end{questionbox}
+
+\begin{questionbox}[Q: 为什么仅解码器架构胜过 encoder-decoder，成为 LLM 主流？]
+\textbf{答案}：
+
+\begin{enumerate}
+  \item \textbf{统一目标}：预训练 = 微调 = 模型推理都使用下一个 token 预测。没有架构不匹配。
+  \item \textbf{参数效率}：所有参数都用于生成。在 encoder-decoder 中，encoder 参数在纯生成任务中被“浪费”。
+  \item \textbf{扩展更简单}：一个模型、一个损失函数、一组超参数。
+  \item \textbf{KV cache 效率}：仅解码器有一个 KV cache；encoder-decoder 有两个（encoder + decoder cross-attention）。
+  \item \textbf{涌现 few-shot}：仅解码器天然支持上下文内学习（把示例前置到 prompt 中）。
+\end{enumerate}
+
+Encoder-decoder 仍然在固定输入长度的 seq2seq 任务（翻译）上占优，但这些任务在 LLM 使用场景中的占比正在缩小。
+
+\emph{\textbf{回顾：}第~1 章（LLM Architecture and Optimization Methods）。}
+\end{questionbox}
+
+\section{Flash Attention 问题}
+\label{flash-attention-questions}
+
+\begin{questionbox}[Q: Flash Attention 计算结果与标准 attention 相同，却快 2--4$\times$。如果 FLOPs 数相同，这怎么可能？]
+\textbf{答案}：Flash Attention 更快是因为减少了\emph{HBM 内存流量}，而不是减少 FLOPs。标准 attention 会在 HBM（慢）中物化 $n \times n$ 注意力矩阵，把它读回来做 softmax，再读回来做 $PV$ 乘法---对 $O(n^2)$ 数据做 4 次 HBM 往返。
+
+Flash Attention 对计算做平铺，让 $n \times n$ 矩阵完全在 SRAM（快，19 TB/s）中计算和消费，绝不写入 HBM（2 TB/s）。“在线 softmax”技巧通过维护运行统计量实现这一点。
+
+结果：HBM 流量从 $O(n^2 d)$ 降到 $O(n^2 d / M)$，其中 $M$ 是 SRAM 大小。同样 FLOPs，内存流量少 10--50$\times$ $\to$ 实际耗时加速 2--4$\times$。
+
+\emph{\textbf{回顾：}第~1 和~2 章（LLM Architecture；Systems Foundations）。}
+\end{questionbox}
+
+\begin{questionbox}[Q: 为什么 Flash Attention 不能帮助 FFN 层？]
+\textbf{答案}：FFN 层受\emph{计算限制}，不是受内存限制。它们的算术强度（大 batch GEMM 中 $I \approx 300$ FLOP/byte）已经高于 roofline 的 ridge point（A100 上为 156 FLOP/byte）。
+
+Flash Attention 能帮助 attention，是因为 attention 严重受内存限制（$I \approx 1$--$60$ FLOP/byte）。通过把数据保留在 SRAM 中，它消除了内存瓶颈。
+
+对 FFN：瓶颈已经是 Tensor Cores（不是内存带宽），因此减少内存流量无济于事。相反，FFN 受益于量化（降低权重大小 $\to$ 提高算术强度）和更大的 batch size。
+
+\emph{\textbf{回顾：}第~1 和~2 章（LLM Architecture；Systems Foundations）。}
+\end{questionbox}
+
+\begin{questionbox}[Q: 解释在线 softmax 技巧，以及为什么它对 Flash Attention 必不可少。]
+\textbf{答案}：标准 softmax 需要全局最大值 $m = \max_j x_j$ 才能计算任何输出---这要求先看到全部 $n$ 个注意力分数，迫使系统物化完整 $n \times n$ 矩阵。
+
+在线 softmax 技巧按顺序处理块，维护运行中的 $(m, \ell, O)$ 状态：
+
+\begin{enumerate}
+  \item 处理新块 $\to$ 更新运行最大值：$m_{\text{new}} = \max(m_{\text{old}}, \max(s_{\text{new}}))$
+  \item 重新缩放旧和：$\ell_{\text{new}} = e^{m_{\text{old}} - m_{\text{new}}} \cdot \ell_{\text{old}} + \text{new terms}$
+  \item 重新缩放输出：$O_{\text{new}} = \text{rescaled}(O_{\text{old}}) + \text{new contribution}$
+\end{enumerate}
+
+这在数学上精确---没有近似。它支持逐块处理，每个块都能放入 SRAM，从而永远不需要在内存中保存完整 $n \times n$ 矩阵。
+
+\emph{\textbf{回顾：}第~1 和~2 章（LLM Architecture；Systems Foundations）。}
+\end{questionbox}
+
+\section{LoRA 与 PEFT 问题}
+\label{lora-and-peft-questions}
+
+\begin{questionbox}[Q: 为什么 LoRA 有效？什么理论洞见支持低秩更新？]
+\textbf{答案}：Aghajanyan 等人~\cite{aghajanyan2020intrinsic} 发现，微调发生在非常低的\emph{内在维度}中---一个微调任务的有效参数空间远小于模型总参数量。一个 175B 模型在给定任务上的内在维度可能 $<$10,000。
+
+LoRA 直接利用这一点：通过把更新限制为秩 $r$（$W' = W + BA$，$B \in \mathbb{R}^{d \times r}$），它把学习限制到每个权重矩阵的 $r$ 维子空间中。由于真实任务子空间是低维的，这几乎不会损失质量，却把可训练参数减少 100--1000$\times$。
+
+\textbf{直觉}：微调并不会改变模型“知道什么”（满秩 $W$ 保持冻结）；它只调整已有知识如何为新任务组合---这是一个低秩扰动。
+
+\emph{\textbf{回顾：}第~1 章（LLM Architecture and Optimization Methods）。}
+\end{questionbox}
+
+\begin{questionbox}[Q: 对 70B 模型比较 QLoRA、全量 LoRA 与全量微调。什么时候选择哪一个？]
+\textbf{答案}：
+
+{\small
+\begin{tabular}{@{}llllp{4.5cm}@{}}
+\toprule
+\textbf{方法} & \textbf{内存} & \textbf{GPU} & \textbf{质量} & \textbf{适用场景} \\
+\midrule
+全量微调 & 560+ GB & 8+ A100 & 最好 & 预算无限；继续预训练 \\
+LoRA ($r=16$) & 145 GB & 2 A100 & 95--98\% & 预算充足；通用微调 \\
+QLoRA ($r=16$) & 44 GB & 1$\times$48GB & 93--96\% & 单 GPU；原型；资源受限 \\
+\bottomrule
+\end{tabular}
+}
+
+\textbf{决策树}：（1）如果任务需要深层知识改变 $\to$ 全量微调。（2）如果是适配新风格/格式 $\to$ LoRA。（3）如果内存受限或需要快速迭代 $\to$ QLoRA。（4）如果秩很重要：从 $r=16$ 开始；如果训练损失平台高于全量微调水平，再提高秩。
+
+\emph{\textbf{回顾：}第~1 和~10 章（LLM Architecture；SFT Best Practices）。}
+\end{questionbox}
+
+\begin{questionbox}[Q: 什么是 DoRA？为什么它优于标准 LoRA？]
+\textbf{答案}：DoRA（Weight-Decomposed Low-Rank Adaptation）把 $W$ 分解为幅度 $\|W\|$ 和方向 $W/\|W\|$，然后只把 LoRA 应用于方向分量：
+\[
+W' = m \odot \frac{W + BA}{\|W + BA\|}
+\]
+其中 $m$（幅度）也可训练，但只是每个输出神经元的简单标量。
+
+\textbf{为什么有帮助}：全量微调自然地独立更新幅度和方向。标准 LoRA 把二者耦合在一起（低秩更新以受限方式同时改变二者）。DoRA 解耦它们，让 LoRA 拥有与全量微调相同的“自由度”结构。结果：推理任务提升 1--3\%，模型推理时没有额外计算（合并 adapter）。
+
+\emph{\textbf{回顾：}第~1 章（LLM Architecture and Optimization Methods）。}
+\end{questionbox}
+
+\section{模型压缩问题}
+\label{model-compression-questions}
+
+\begin{questionbox}[Q: 解释 AWQ。为什么保护 1\% 权重可以保留 99\% 质量？]
+\textbf{答案}：AWQ（Activation-Aware Weight Quantization）观察到权重重要性高度不均匀：与大激活相乘的权重对输出贡献不成比例地大。
+
+关键洞见：$\|W \cdot X\|$ 同时取决于 $W$ 和 $X$。一个小权重乘以大激活，可能比一个大权重乘以接近零的激活更重要。
+
+AWQ 识别前 1\% 的“显著”通道（在校准数据上持续具有大激活幅度的通道），并通过缩放来保护它们：在量化前把显著通道乘以因子 $s > 1$（然后在激活中除以 $s$）。这会降低重要通道的相对量化误差。
+
+结果：在 70B 模型上，4-bit 量化的质量损失 $<$1\%，因为 99\% 非显著权重可以承受激进量化。
+
+\emph{\textbf{回顾：}第~1 和~2 章（LLM Architecture；Systems Foundations）。}
+\end{questionbox}
+
+\begin{questionbox}[Q: 什么时候使用 FP8、4-bit 量化或 BF16？]
+\textbf{答案}：
+
+\begin{itemize}
+  \item \textbf{BF16}：训练（RLHF 中的策略模型），当精度重要时。任何通过梯度更新的模型默认使用它。
+  \item \textbf{FP8（E4M3）}：H100 上使用 Transformer Engine 训练（2$\times$ 吞吐量，质量损失 $<$0.5\%）。也用于 H100 上需要最高吞吐量的模型推理。
+  \item \textbf{INT8/FP8 模型推理}：RLHF 中的冻结模型（参考模型、奖励模型）---不参与训练，因此降精度安全。
+  \item \textbf{4-bit（AWQ/GPTQ）}：大规模模型推理服务。部署时内存/质量权衡最好。也用于 QLoRA 基座模型。
+  \item \textbf{2-bit}：实验性；用于内存约束极端的边缘部署。质量损失 5--10\%。
+\end{itemize}
+
+\textbf{规则}：模型推理尽可能激进量化，训练保持 BF16（或在 H100 上使用 FP8）。
+
+\emph{\textbf{回顾：}第~2 章（Systems Foundations for LLMs）。}
+\end{questionbox}
+
+\begin{questionbox}[Q: 解释 NVIDIA 2:4 结构化稀疏。加速是多少，约束是什么？]
+\textbf{答案}：2:4 稀疏表示：每 4 个连续元素中，恰好 2 个必须为零。这是在权重层面强制的。
+
+\textbf{硬件支持}：A100/H100 Tensor Cores 有专用 2:4 sparse GEMM 指令，会跳过零元素，在没有软件开销的情况下获得精确 \textbf{2$\times$ 吞吐量}。
+
+\textbf{约束}：必须在这种特定模式中达到\emph{精确} 50\% 稀疏。不能是 30\% 或 70\% 稀疏；也不能是任意稀疏模式。剪枝必须遵守 4 元素组结构。
+
+\textbf{如何实现}：训练后（或微调期间），对每组 4 个权重，把幅度最小的 2 个置零。然后微调几百步恢复质量。质量损失：对大模型（70B+）通常 $<$1\%。
+
+\emph{\textbf{回顾：}第~2 章（Systems Foundations for LLMs）。}
+\end{questionbox}
+
+\section{Mixture of Experts 问题}
+\label{mixture-of-experts-questions}
+
+\begin{questionbox}[Q: Mixtral 8x7B 总参数有 47B，但每个 token 只激活 13B。解释它如何工作，以及为什么高效。]
+\textbf{答案}：Mixtral 把每个 FFN 层替换为 8 个并行专家 FFN（每个约为 FFN 部分的 $\sim$7B 参数）。router 网络为每个 token 选择 Top-2 专家。
+
+\textbf{为什么总共 47B}：Attention 层共享（不复制）= $\sim$5B。FFN 专家：8 $\times$ $\sim$5.25B = 42B。总计：$\sim$47B。
+
+\textbf{为什么激活 13B}：每个 token 只触发 2 个专家。激活参数 = attention（$\sim$5B）+ 2 个 FFN 专家（$\sim$2 $\times$ 5.25B）$\approx$ 13B。
+
+\textbf{为什么高效}：计算成本随\emph{激活}参数（13B）扩展，与 13B 稠密模型相当。但容量（存储的知识）随\emph{总}参数（47B）扩展，与更大模型相当。结果：Mixtral 用 13B 计算成本匹配 Llama-2 70B 的质量。
+
+\textbf{内存成本}：仍需把全部 47B 参数放入内存（所有专家都加载），因此内存 = 47B 模型，但计算 = 13B 模型。
+
+\emph{\textbf{回顾：}第~1 章（LLM Architecture and Optimization Methods）。}
+\end{questionbox}
+
+\begin{questionbox}[Q: MoE 中的负载均衡问题是什么，如何解决？]
+\textbf{答案}：没有约束时，router 往往把大部分 token 发送给 1--2 个“热门”专家（富者愈富动态）。这会导致：
+
+\begin{itemize}
+  \item 容量浪费：8 个专家中有 6 个未使用，模型实际缩小为 2 个专家的规模。
+  \item 计算不均衡：如果每个专家在不同 GPU 上，热门专家成为瓶颈，其他专家空闲。
+\end{itemize}
+
+\textbf{解决方案}：辅助负载均衡损失：$\mathcal{L}_{\text{bal}} = \alpha \cdot N \sum_{i=1}^N f_i \cdot p_i$，其中 $f_i$ = 路由到专家 $i$ 的 token 比例，$p_i$ = 专家 $i$ 的平均 router 概率。它会惩罚不均匀分布。
+
+\textbf{替代方案}：专家容量因子---对每个 batch 中每个专家的最大 token 数设置硬上限。溢出的 token 被丢弃或重新路由。
+
+典型 $\alpha$：0.01--0.1（小到不伤害主损失，大到足以防止坍缩）。
+
+\emph{\textbf{回顾：}第~1 章（LLM Architecture and Optimization Methods）。}
+\end{questionbox}
+
+\section{训练中的多样性问题}
+\label{diversity-in-training-questions}
+
+\begin{questionbox}[Q: 如果 GRPO 组内的所有 N 个响应都相同，会发生什么？]
+\textbf{答案}：如果所有 $N$ 个响应都相同：所有奖励 $r_i$ 都相等，因此 $\sigma_G = 0$，优势 $\hat{A}_i = (r_i - \mu_G)/\sigma_G$ 未定义（除以零）。实践中，实现会把所有 $\hat{A}_i$ 设为 0，意味着\textbf{没有学习信号}---这一步被浪费。
+
+\textbf{预防}：
+
+\begin{enumerate}
+  \item \textbf{温度}：生成时使用 $\tau = 0.7$--$1.0$（不要 greedy）。
+  \item \textbf{较大的 $N$}：$N=8$--$16$ 会提高响应多样性的概率。
+  \item \textbf{重复拒绝}：DAPO 的做法---拒绝重复响应并重新采样。
+  \item \textbf{频率惩罚}：在生成时惩罚重复 n-gram。
+  \item \textbf{监控}：跟踪每组的唯一响应比例。如果 $<$50\%，提高温度。
+\end{enumerate}
+
+\emph{\textbf{回顾：}第~7 章（GRPO）。}
+\end{questionbox}
+
+\begin{questionbox}[Q: 解释 RLHF 中多样性与质量的权衡。如何检测模式坍缩？]
+\textbf{答案}：\textbf{权衡}：高多样性（高熵/高温）= 响应多变，但可能随机或低质量。低多样性 = 一致但重复、被奖励黑客利用的响应。
+
+\textbf{检测模式坍缩}（训练期间都应监控）：
+
+\begin{enumerate}
+  \item \textbf{响应熵}：计算 per-token 熵 $H = -\sum p_i \log p_i$。如果快速下降 $\to$ 坍缩。
+  \item \textbf{唯一 n-gram 比例}：对同一个 prompt 的响应中唯一 4-gram 的比例。健康值：$>$0.6。
+  \item \textbf{奖励分布宽度}：如果 $\sigma(\text{rewards})$ 收缩到接近零 $\to$ 所有响应质量相同 $\to$ 可能完全相同。
+  \item \textbf{KL 散度}：如果 $D_\text{KL}[\pi_\theta \| \pi_\text{ref}]$ 快速增长，策略正在远离参考 $\to$ 通常朝一个狭窄模式移动。
+  \item \textbf{长度直方图}：如果所有响应收敛到同一长度 $\to$ 模板化行为。
+\end{enumerate}
+
+\textbf{修复}：提高 KL 系数 $\beta$，提高熵奖励项，提高采样温度，或回滚到更早 checkpoint。
+
+\emph{\textbf{回顾：}第~7 和~9 章（GRPO；Reward Model Training）。}
+\end{questionbox}
+
+\section{推测解码问题}
+\label{speculative-decoding-questions}
+
+\begin{questionbox}[Q: 推测解码声称“没有质量损失”。生成 token 的方式不同，为什么输出分布还能相同？]
+\textbf{答案}：接受/拒绝方案保证了分布等价：
+
+对每个 draft token $\hat{x}$，其 draft 概率为 $q(\hat{x})$、目标概率为 $p(\hat{x})$：
+
+\begin{itemize}
+  \item 以概率 $\min(1, p(\hat{x})/q(\hat{x}))$ 接受
+  \item 拒绝时：从\emph{残差分布} $\propto \max(0, p(x) - q(x))$ 采样
+\end{itemize}
+
+这在数学上等价于直接从 $p$（目标分布）采样。证明思路：输出 token $x$ 的概率为 $q(x) \cdot \min(1, p(x)/q(x)) + P(\text{reject}) \cdot \frac{\max(0, p(x)-q(x))}{\sum_y \max(0, p(y)-q(y))} = p(x)$。
+
+加速来自摊销：当 draft 很好（接受率高）时，多个 token 会在一次目标模型 forward pass 中被确认。无论 draft 质量如何，保证都成立---差 draft 只会降低加速（更多拒绝），不会降低质量。
+
+\emph{\textbf{回顾：}第~2 章（Systems Foundations for LLMs）。}
+\end{questionbox}
+
+\begin{questionbox}[Q: 比较 Medusa 与 Eagle 推测解码。什么时候选择哪一个？]
+\textbf{答案}：
+
+\textbf{Medusa}：给目标模型添加 $k$ 个并行预测头。每个 head 独立预测位置 $t+i$ 的 token。\emph{优点}：无需单独模型，内存开销 $<$1\%。\emph{缺点}：各 head 独立预测---位置 $t+2$ 无法以 $t+1$ 的预测为条件。接受率：60--80\%。
+
+\textbf{Eagle}：在目标模型隐藏状态上使用轻量自回归解码器。Draft token 以自回归方式生成（每个都以前一个为条件）。\emph{优点}：捕捉 token 间依赖 $\to$ 85--95\% 接受率。\emph{缺点}：内存略高（小解码器）且 draft 生成是顺序的。
+
+\textbf{选择 Medusa 当}：内存极度紧张；需要简单集成；中等加速足够（2--2.5$\times$）。
+
+\textbf{选择 Eagle 当}：需要最大加速（3--4$\times$）；能承担小额额外模型；对单流生成延迟敏感。
+
+\textbf{选择 N-gram 当}：输出重复性强（代码、结构化数据）；零成本；不需要训练。
+
+\emph{\textbf{回顾：}第~2 章（Systems Foundations for LLMs）。}
+\end{questionbox}
+
+\begin{questionbox}[Q: 为什么推测解码在高 batch size 下没有帮助？]
+\textbf{答案}：在高 batch size（$\geq$64）下，自回归生成已经\emph{计算高效}：权重读取成本被许多序列摊销。算术强度接近 roofline ridge point。
+
+推测解码会增加开销：
+
+\begin{enumerate}
+  \item Draft 生成成本（即使是小模型，高 batch 下也不是免费的）
+  \item 验证 forward pass 会处理每个序列的 $k$ 个额外 token（batch $\times$ $k$ tokens）
+  \item draft model 或 Medusa head 的内存
+  \item 被拒绝 token 浪费计算
+\end{enumerate}
+
+batch=1 时（受延迟限制、受内存限制）：推测把 1 token/step 变成 3--4 tokens/step---巨大收益。
+
+batch=128 时（已经计算高效）：推测带来的额外 token 对吞吐帮助很小，因为 GPU 已经接近饱和。开销甚至可能\emph{降低}吞吐量。
+
+\textbf{规则}：推测解码用于延迟（小 batch）；批处理用于吞吐（大 batch）。不要把两者混用。
+
+\emph{\textbf{回顾：}第~2 章（Systems Foundations for LLMs）。}
+\end{questionbox}
+
+\section{智能体式 RL 问题}
+\label{agentic-rl-questions}
+
+\begin{questionbox}[Q: 为什么标准 RLHF（单轮 PPO/DPO）不适合多步智能体？]
+\textbf{答案}：标准 RLHF 优化单轮质量：给定一个 prompt，产生一个好响应。多步智能体面临根本不同的挑战：
+
+\begin{enumerate}
+  \item \textbf{信用分配}：在 50 步轨迹中，哪一步导致失败？单轮奖励会把信用均匀分配给整个响应；多步需要\emph{逐步}信用。
+  \item \textbf{稀疏奖励}：成功/失败只在轨迹末尾出现。PPO 的 GAE 假设有中间奖励；没有它们时，优势估计噪声很大。
+  \item \textbf{动作空间}：动作是结构化的工具调用（JSON），不只是 token 序列。模型必须同时学会语法、语义和工具选择决策。
+  \item \textbf{非平稳性}：环境会随每个动作变化（工具输出会修改状态）。每一步面对的“prompt”都不同，不像单轮场景那样输入固定不变。
+  \item \textbf{探索}：智能体必须发现新的工具使用策略，而不只是改写文本。
+\end{enumerate}
+
+\textbf{解决方案}：轨迹级 GRPO（对完整轨迹排序）、过程奖励模型（逐步反馈），或在成功轨迹上做过滤式 SFT。
+
+\emph{\textbf{回顾：}第~12 章（LLM Agentic Training）。}
+\end{questionbox}
+
+\begin{questionbox}[Q: 解释 GRPO 如何适配智能体式训练。与单轮 GRPO 的关键区别是什么？]
+\textbf{答案}：单轮 GRPO：对一个 prompt 生成 $N$ 个响应，按奖励排序，计算优势。
+
+\textbf{智能体式 GRPO} 的区别：
+
+\begin{enumerate}
+  \item \textbf{生成单位}：完整\emph{轨迹}（10--100 步），而不是单个响应。组内每条轨迹都是一个“样本”。
+  \item \textbf{奖励}：终止奖励（任务成功/失败）或轨迹级奖励（步骤奖励之和）。不是 per-token。
+  \item \textbf{Masking}：只在智能体输出（推理 + 工具调用）上计算策略损失。把工具\emph{输出}（环境响应）从梯度计算中 mask 掉。
+  \item \textbf{组大小}：通常更小（$N=4$--8），因为轨迹很昂贵（每条轨迹需要许多 forward pass）。
+  \item \textbf{KL 惩罚}：逐步应用，防止每个决策点偏离 SFT 策略。
+  \item \textbf{长度归一化}：按智能体\emph{动作}数归一化（不是 token 数），避免惩罚详尽推理。
+\end{enumerate}
+
+\emph{\textbf{回顾：}第~7 和~12 章（GRPO；LLM Agentic Training）。}
+\end{questionbox}
+
+\begin{questionbox}[Q: 比较 STaR、Reflexion 和 ReAct 在智能体中的作用。]
+\textbf{答案}：
+
+\textbf{STaR（Self-Taught Reasoner）}：生成推理链 $\to$ 按正确性过滤 $\to$ 在正确样本上微调。\emph{适用}：你有可验证任务（数学、代码），希望不使用 RL 从基础模型自举推理能力。
+
+\textbf{Reflexion}：失败后生成文字反馈（“哪里出错了？”）$\to$ 带着反思在上下文中重试。不更新权重。\emph{适用}：模型推理时改进；训练算力有限；任务允许自我诊断。
+
+\textbf{ReAct}：在结构化循环中交错 Reasoning（思考）+ Acting（工具使用）。\emph{适用}：多步工具使用任务；需要透明性（推理轨迹可解释）；智能体必须在思考和行动之间选择。
+
+\textbf{关键差异}：
+
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}llll@{}}
+\toprule
+ & \textbf{STaR} & \textbf{Reflexion} & \textbf{ReAct} \\
+\midrule
+更新权重？ & 是（SFT） & 否（上下文内） & 否（prompting） \\
+多步？ & 否（单条推理链） & 是（重试循环） & 是（think-act 循环） \\
+工具？ & 否 & 可选 & 是（必需） \\
+最适合 & 推理改进 & 错误恢复 & 工具增强任务 \\
+\bottomrule
+\end{tabular}}
+
+\emph{\textbf{回顾：}第~12 和~19 章（LLM Agentic Training；Agent Design Patterns）。}
+\end{questionbox}
+
+\begin{questionbox}[Q: 为什么研究智能体更偏好 GRPO 而不是 PPO？]
+\textbf{答案}：对拥有 20--100 步轨迹的研究智能体：
+
+\textbf{PPO 需要价值模型}：$V(s_t)$ 必须从当前状态预测期望总奖励。对研究任务（状态 = 包含论文、代码和结果的 128K token 上下文）来说，训练准确价值函数极其困难---“已经读了 3 篇论文并写了一部分代码”的价值很难预测。
+
+\textbf{GRPO 完全避免价值估计}：它为每个研究问题生成 $N$ 条完整轨迹，并用组内排序作为优势。不需要预测中间价值---只比较结果。
+
+\textbf{其他原因}：
+
+\begin{itemize}
+  \item 研究质量接近二元（好报告 vs.~差报告）---排序很自然。
+  \item 轨迹长且昂贵；GRPO 的 $N=4$ 可管理；PPO 需要许多 rollout 才能稳定估计价值。
+  \item 终止奖励稀疏；带稀疏奖励的 GAE 本来也会给出噪声很大的逐步优势。
+\end{itemize}
+
+\emph{\textbf{回顾：}第~7 和~12 章（GRPO；LLM Agentic Training）。}
+\end{questionbox}
+
+\begin{questionbox}[Q: 为编码智能体设计奖励函数。存在哪些奖励黑客风险？]
+\textbf{答案}：\textbf{奖励设计}：
+\[
+R = 0.5 \cdot R_{\text{tests}} + 0.2 \cdot R_{\text{quality}} + 0.2 \cdot R_{\text{efficiency}} + 0.1 \cdot R_{\text{safety}}
+\]
+
+\begin{itemize}
+  \item $R_{\text{tests}}$：通过单元测试的比例（0--1）。可验证真值。
+  \item $R_{\text{quality}}$：LLM judge 评估代码风格、文档、可维护性。
+  \item $R_{\text{efficiency}}$：$\max(0, 1 - \text{steps}/30)$---快速完成的奖励。
+  \item $R_{\text{safety}}$：无危险操作（rm -rf、沙箱外网络访问）。
+\end{itemize}
+
+\textbf{奖励黑客风险}：
+
+\begin{enumerate}
+  \item \textbf{硬编码输出}：智能体学会直接打印预期测试输出，而不计算它们。\emph{修复}：随机化测试输入；在留出用例上测试。
+  \item \textbf{删除测试}：智能体修改或删除失败的测试。\emph{修复}：把测试放入只读沙箱。
+  \item \textbf{投机解法}：智能体写最少代码通过测试，但不能泛化。\emph{修复}：大型、多样测试套件；property-based testing。
+  \item \textbf{效率博弈}：智能体跳过推理步骤以最大化效率奖励。\emph{修复}：效率奖励只在达到最低质量阈值后生效。
+\end{enumerate}
+
+\emph{\textbf{回顾：}第~9、12 和~19 章（Reward Model Training；LLM Agentic Training；Agentic Environments）。}
+\end{questionbox}
+
+\section{Listwise 奖励与高级 RM 问题}
+\label{listwise-rewards-and-advanced-rm-questions}
+
+\begin{questionbox}[Q: 解释 Plackett-Luce 模型。它如何泛化 Bradley-Terry？]
+\textbf{答案}：Bradley-Terry 建模\emph{成对}偏好：$P(y_1 \succ y_2) = \sigma(r(y_1) - r(y_2))$。
+
+Plackett-Luce 把 $K$ 个项目的\emph{完整排序}建模为顺序选择：
+\[
+P(\pi) = \prod_{i=1}^K \frac{e^{r(y_{\pi(i)})}}{\sum_{j=i}^K e^{r(y_{\pi(j)})}}
+\]
+解释：依次选择剩余项目中最好的一个。位置 1 = 在全部 $K$ 个项目上做 softmax；位置 2 = 在剩余 $K-1$ 个项目上做 softmax；依此类推。
+
+\textbf{泛化}：当 $K=2$ 时，PL 精确退化为 BT：$P(y_1 \succ y_2) = \frac{e^{r(y_1)}}{e^{r(y_1)} + e^{r(y_2)}} = \sigma(r(y_1) - r(y_2))$。
+
+\textbf{优势}：$K=8$ 个项目的排序提供 $\binom{8}{2} = 28$ 个隐式成对比较，还提供相对间隔信息---训练信号比单个配对丰富得多。
+
+\emph{\textbf{回顾：}第~9 章（Reward Model Training）。}
+\end{questionbox}
+
+\begin{questionbox}[Q: 什么是 Process Reward Model（PRM），什么时候它比 Outcome Reward Model（ORM）更好？]
+\textbf{答案}：\textbf{ORM}：只给最终输出打分。$r(x, y_{\text{final}})$ = 完整响应的一个标量。
+
+\textbf{PRM}：给推理的每个\emph{步骤}打分。$r(x, y_{\text{step } t})$ = 每个中间步骤的标量。
+
+\textbf{PRM 更好当}：
+
+\begin{enumerate}
+  \item \textbf{长推理链}：包含 10+ 步的数学问题。ORM 无法说明哪一步错了；PRM 提供逐步信用分配。
+  \item \textbf{搜索/验证}：PRM 支持树搜索（在推理步骤上做 beam search，剪掉低步骤奖励分支）。
+  \item \textbf{训练信号密度}：PRM 每条轨迹给出 $T$ 个奖励（每步一个），而 ORM 只有单个奖励 $\to$ 优势估计方差更低。
+\end{enumerate}
+
+\textbf{ORM 更好当}：任务较短（单轮）；步骤边界不清楚；逐步标签标注成本过高。
+
+\textbf{PRM 标注}：可通过“Math-Shepherd”方法自动化：对每一步，从该点多次补全解答。如果从步骤 $t$ 的补全成功，但从步骤 $t+1$ 的补全失败，则步骤 $t+1$ 很可能有错。
+
+\emph{\textbf{回顾：}第~9 和~13 章（Reward Model Training；RL for Large Reasoning Models）。}
+\end{questionbox}
+
+\section{大推理模型的 RL 问题}
+\label{rl-for-large-reasoning-models-questions}
+
+\begin{questionbox}[Q: 为什么 DeepSeek-R1 虽然训练长推理链，却不使用 Process Reward Model？]
+\textbf{答案}：DeepSeek-R1 只使用\textbf{基于结果的奖励}（准确性 + 格式），原因有几个：
+
+\begin{enumerate}
+  \item \textbf{可验证任务}：数学和代码有确定性真实答案。即使对长推理链，二元准确性奖励也提供足够信号。
+  \item \textbf{PRM 失效模式}：步骤级奖励模型会引入自己的奖励黑客---模型可能学会生成“看起来正确”的步骤来骗过 PRM，但实际并不正确。
+  \item \textbf{GRPO 的组归一化}：通过每个 prompt 采样 $G$ 个补全，并在组内归一化优势，GRPO 即使没有逐步奖励，也能自然提供哪些推理\emph{策略}有效的相对信号。
+  \item \textbf{涌现自我纠正}：只用结果奖励时，模型学会在链内自我纠正（“aha moment”）；如果逐步奖励微观管理推理过程，这种能力可能不会涌现。
+\end{enumerate}
+
+\textbf{关键洞见}：正是任务领域的可验证性让 PRM 不再必要---对主观任务（创意写作），只用结果奖励可能不够。
+
+\emph{\textbf{回顾：}第~13 章（RL for Large Reasoning Models）。}
+\end{questionbox}
+
+\begin{questionbox}[Q: 解释测试时计算扩展定律及其对模型部署的影响]
+\textbf{答案}：测试时计算扩展定律表明：
+\[
+\text{Accuracy}(C_{\text{train}}, C_{\text{test}}) \approx f(\alpha \log C_{\text{train}} + \beta \log C_{\text{test}})
+\]
+
+\textbf{影响}：
+
+\begin{enumerate}
+  \item \textbf{计算等价}：让 7B 模型在思维链 token 上多花 64$\times$ 算力，就能在推理任务上匹配只用 1$\times$ token 的 70B 模型。
+  \item \textbf{自适应分配}：简单问题使用短链（便宜）；困难问题使用长链（昂贵）。平均成本低于总是使用大模型。
+  \item \textbf{部署灵活性}：与其部署一个大模型，不如部署一个较小推理模型，并按查询难度扩展每次查询的推理计算。
+  \item \textbf{收益递减}：log 关系意味着测试时计算翻倍带来的准确率增益递减---训练计算和推理计算之间存在最优分配。
+\end{enumerate}
+
+\textbf{“过度思考”失效}：非常长的链可能因错误累积和注意力稀释而\emph{降低}准确率。最优链长取决于问题难度。
+
+\emph{\textbf{回顾：}第~13 章（RL for Large Reasoning Models）。}
+\end{questionbox}
+
+\begin{questionbox}[Q: MCTS（Monte Carlo Tree Search）如何用于 LLM 推理？]
+\textbf{答案}：推理中的 MCTS 把每个部分解当作树节点：
+
+\textbf{每次迭代四个阶段}：
+
+\begin{enumerate}
+  \item \textbf{选择}：使用 UCB 从根节点导航：$\text{UCB}(s) = Q(s) + c\sqrt{\frac{\ln N(\text{parent})}{N(s)}}$
+  \item \textbf{扩展}：用 LLM 生成新的推理步骤（子节点）
+  \item \textbf{模拟}：从新节点补全解答（rollout）
+  \item \textbf{反向传播}：根据最终正确性更新路径上的 Q 值
+\end{enumerate}
+
+\textbf{与游戏 MCTS 的关键区别}：
+
+\begin{itemize}
+  \item \textbf{分支因子}：推理的分支因子巨大（任意下一句话都可能）。实际实现会使用 LLM 的 top-k 输出限制分支。
+  \item \textbf{价值函数}：训练得到的 PRM 估计部分解质量，替代随机 rollout。
+  \item \textbf{步骤粒度}：每个“步骤”可能是一句话、一个方程或一个逻辑推断---选择粒度很重要。
+\end{itemize}
+
+\textbf{使用者}：AlphaProof（数学奥赛），以及推测中的 OpenAI o1/o3 隐藏推理。
+
+\emph{\textbf{回顾：}第~13 章（RL for Large Reasoning Models）。}
+\end{questionbox}
+
+\begin{questionbox}[Q: 比较蒸馏与直接 RL，用于创建小型推理模型]
+\textbf{答案}：
+
+\textbf{蒸馏}（DeepSeek-R1-Distill 方法）：
+
+\begin{itemize}
+  \item 从大模型（R1-671B）生成推理链
+  \item 在这些链上对小模型做 SFT
+  \item 结果：小模型模仿大模型的推理\emph{格式}
+  \item 优点：便宜（只做 SFT）。缺点：可能学习表层模式，而不是真正推理。
+\end{itemize}
+
+\textbf{对小模型直接 RL}：
+
+\begin{itemize}
+  \item 用 GRPO/PPO 针对可验证奖励训练小模型
+  \item 模型发现自己的推理策略
+  \item 优点：真实能力。缺点：计算多得多；非常小的模型可能不收敛。
+\end{itemize}
+
+\textbf{经验发现}：R1-Distill-7B（蒸馏）在大多数基准上优于 direct-RL-7B。来自大模型的推理链提供了非常强的监督，以至于只做 SFT 也很有竞争力。不过，蒸馏模型对真正新颖的问题类型泛化较弱。
+
+\textbf{最佳实践}：先蒸馏（便宜基线），然后可选地在蒸馏模型上运行 RL 进一步提升（Qwen 使用了“distill + RL”组合）。
+
+\emph{\textbf{回顾：}第~13 章（RL for Large Reasoning Models）。}
+\end{questionbox}
+
+\section{LLM 评估问题}
+\label{llm-evaluation-questions}
+
+\begin{questionbox}[Q: 推导 ELO 评级更新规则，并解释为什么 Chatbot Arena 使用它]
+\textbf{答案}：\textbf{ELO 推导}：
+
+A 对 B 的期望得分：$E_A = \frac{1}{1 + 10^{(R_B - R_A)/400}}$（logistic 模型）。
+
+一场比赛后，实际得分 $S_A \in \{0, 0.5, 1\}$：$R_A' = R_A + K(S_A - E_A)$
+
+$K$ 因子控制更新幅度（更高 $K$ = 对近期结果反应更快）。
+
+\textbf{为什么 Chatbot Arena 使用 ELO}：
+
+\begin{enumerate}
+  \item \textbf{传递性}：如果模型 A 击败 B，B 击败 C，ELO 会预测 A 击败 C。这能从成对比较得到总排序。
+  \item \textbf{在线更新}：新模型无需重新评估所有配对即可加入。每次新比较都会增量更新评级。
+  \item \textbf{置信度}：经过 $N$ 次比较后，评级不确定性按 $O(1/\sqrt{N})$ 缩小。标准误：$\text{SE} \approx \frac{400}{\sqrt{N}}$。
+  \item \textbf{捕捉人类偏好}：真实用户给出诚实偏好，不需要说明准则。聚合结果揭示真实模型质量。
+\end{enumerate}
+
+\textbf{Chatbot Arena 细节}：使用 Bradley-Terry MLE（收敛时等价于 ELO）和 bootstrap 置信区间。Style-controlled ELO 去除长度/格式偏差。
+
+\emph{\textbf{回顾：}第~14 章（LLM Evaluation）。}
+\end{questionbox}
+
+\begin{questionbox}[Q: 代码生成中的 pass@k 指标是什么，为什么无偏估计器重要？]
+\textbf{答案}：\textbf{pass@k} = $k$ 个生成样本中至少有一个通过所有测试用例的概率。
+
+\textbf{朴素（有偏）估计器}：生成 $k$ 个样本，检查是否有任何一个通过。问题：方差高，昂贵（每个问题需要多次 trial）。
+
+\textbf{无偏估计器}（Chen et al., 2021）：生成 $n \geq k$ 个样本，统计通过数 $c$：
+\[
+\text{pass@}k = 1 - \frac{\binom{n-c}{k}}{\binom{n}{k}}
+\]
+
+\textbf{为什么无偏重要}：
+
+\begin{enumerate}
+  \item 一次生成 $n$ 个样本（例如 $n=200$），即可从同一批样本计算 pass@1、pass@10、pass@100
+  \item 不需要把完整评估重复 $k$ 次
+  \item 统计上精确（组合论论证：大小为 $k$ 的子集中没有正确样本的比例）
+  \item 可用 log-space 稳定计算：$\text{pass@}k = 1 - \exp\left(\sum_{i=0}^{k-1} \log(n-c-i) - \log(n-i)\right)$
+\end{enumerate}
+
+\textbf{直觉}：如果 200 个样本中有 50 个通过（$c=50$，$n=200$），pass@1 $\approx 0.25$，pass@10 $\approx 0.94$。估计器计算大小为 $k$ 的抽样中至少包含一个成功样本的比例。
+
+\emph{\textbf{回顾：}第~14 和~20 章（LLM Evaluation；Agentic Environments）。}
+\end{questionbox}
+
+\begin{questionbox}[Q: 如何检测并缓解基准污染？]
+\textbf{答案}：\textbf{污染}：训练数据包含基准测试样本（或接近改写），导致分数虚高。
+
+\textbf{检测方法}：
+
+\begin{enumerate}
+  \item \textbf{N-gram 重叠}：检查训练数据是否包含测试项的精确或近似匹配。覆盖率 $>$80\% 的 8-gram 重叠很可疑。
+  \item \textbf{Canary strings}：在测试集中插入唯一标识符；检查模型是否能复现它们。
+  \item \textbf{改写基准}：创建语义等价但文本不同的基准版本。准确率大幅下降说明可能是记忆。
+  \item \textbf{时间分析}：比较模型在训练截止前与截止后测试项上的表现。旧项目表现异常高可能表明污染。
+  \item \textbf{成员推断}：用统计检验判断特定样本是否在训练数据中。
+\end{enumerate}
+
+\textbf{缓解}：
+
+\begin{itemize}
+  \item \textbf{动态基准}：定期生成新测试项（LiveCodeBench、Chatbot Arena）
+  \item \textbf{私有测试集}：保密测试项（LMSYS）
+  \item \textbf{训练中去污染}：从训练数据中移除检测到的重叠
+  \item \textbf{报告污染分析}：在基准分数旁披露重叠指标
+\end{itemize}
+
+\emph{\textbf{回顾：}第~14 章（LLM Evaluation）。}
+\end{questionbox}
+
+\begin{questionbox}[Q: 解释 LLM-as-Judge 中的位置偏差及其缓解方法]
+\textbf{答案}：\textbf{位置偏差}：当使用 LLM 判断两个响应（A vs B）时，模型会系统性偏好某个位置的响应（通常是第一个或最后一个），而不管质量如何。
+
+\textbf{经验幅度}：GPT-4 显示 10--15\% 位置偏差；Claude 为 5--10\%。较小模型偏差更大。
+
+\textbf{缓解策略}：
+
+\begin{enumerate}
+  \item \textbf{位置交换}：每对判断两次（A-B 和 B-A）。最终决策 = 多数。若分歧，标为“平局”。这会消除系统性位置偏差，但成本翻倍。
+  \item \textbf{多 judge 面板}：使用 3+ 个不同模型作为 judge。多数投票降低单个模型偏差。
+  \item \textbf{参考引导}：提供评分细则或参考答案。Judge 独立按细则给每个响应打分，再比较分数（完全消除成对比较）。
+  \item \textbf{校准 prompt}：加入显式指令：“呈现顺序是随机的，不应影响你的判断。”
+\end{enumerate}
+
+\textbf{其他偏差}：冗长偏差（偏好更长响应）、自我增强偏差（模型偏好自己的输出）、权威偏差（偏向引用来源的响应）。
+
+\emph{\textbf{回顾：}第~14 章（LLM Evaluation）。}
+\end{questionbox}
+
+\section{智能体记忆问题}
+\label{agentic-memory-questions}
+
+\begin{questionbox}[Q: 比较四类智能体记忆，以及每类何时关键]
+\textbf{答案}：
+
+\begin{tabular}{@{}lp{3.5cm}p{3.5cm}p{6cm}@{}}
+\toprule
+\textbf{类型} & \textbf{存储内容} & \textbf{访问模式} & \textbf{关键场景} \\
+\midrule
+工作记忆 & 当前上下文/草稿区 & 始终在上下文中 & 复杂多步推理 \\
+情景记忆 & 过去经验 & 按相似度检索 & 从过去错误中学习 \\
+语义记忆 & 事实与知识 & 按概念检索 & 领域特定任务 \\
+程序性记忆 & 技能与模式 & 由任务类型触发 & 重复工具使用 \\
+\bottomrule
+\end{tabular}
+
+\textbf{关键洞见}：这些记忆并非彼此独立---它们会相互作用。情景记忆会馈入语义记忆（从事件泛化为事实）。程序性记忆由情景反馈细化（学习哪些工具序列有效）。工作记忆编排从所有其他类型的检索。
+
+\textbf{MemGPT 类比}：Working = hot（上下文内），Episodic/Semantic = warm（向量存储），Procedural = cold（归档策略）。智能体自己决定何时把信息换入/换出。
+
+\emph{\textbf{回顾：}第~17 章（Agentic Memory Systems）。}
+\end{questionbox}
+
+\begin{questionbox}[Q: 记忆检索中的时间衰减如何工作，为什么重要？]
+\textbf{答案}：\textbf{时间衰减}会在检索时降低较旧记忆的权重：
+\[
+\text{score}(m) = \alpha \cdot \text{similarity}(q, m) + (1 - \alpha) \cdot \text{recency}(m)
+\]
+其中 $\text{recency}(m) = e^{-\lambda \cdot \Delta t}$，$\Delta t$ = 距上次访问的时间。
+
+\textbf{为什么重要}：
+
+\begin{enumerate}
+  \item \textbf{相关性衰减}：用户偏好会变化。6 个月前的偏好可能已经过时。
+  \item \textbf{矛盾解决}：当新旧信息冲突时，近期偏置会自然偏好当前事实。
+  \item \textbf{检索效率}：没有衰减，记忆会无界增长，检索会返回越来越多不相关的古老条目。
+  \item \textbf{认知合理性}：人类也会遗忘---近期事件更容易访问。这对应间隔效应。
+\end{enumerate}
+
+\textbf{基于访问的刷新}：当一条记忆被检索并使用时，更新时间戳（类似 LRU 缓存）。经常访问的记忆无论创建日期如何都会保持“新鲜”。
+
+\textbf{衰减率调节}：$\lambda$ 取决于领域。客户服务：高衰减（偏好变化快）。法律/医疗：低衰减（事实持久）。可通过 RL 学习。
+
+\emph{\textbf{回顾：}第~17 章（Agentic Memory Systems）。}
+\end{questionbox}
+
+\begin{questionbox}[Q: 如何使用 RL 训练记忆操作？]
+\textbf{答案}：记忆操作（写/读/更新/删除）可以是智能体 MDP 中的动作：
+
+\textbf{形式化}：
+
+\begin{itemize}
+  \item \textbf{状态}：当前上下文 + 记忆状态
+  \item \textbf{动作}：标准动作 + \texttt{memory\_write(key/value)}、\texttt{memory\_read(query)}、\texttt{memory\_delete(key)}
+  \item \textbf{奖励}：任务成功（记忆是否有帮助？）+ 记忆效率惩罚（更少读取 = 更好）
+\end{itemize}
+
+\textbf{RL 学到什么}：
+
+\begin{enumerate}
+  \item \textbf{存什么}：重要信息（API keys/用户偏好）vs 短暂细节
+  \item \textbf{何时检索}：回答领域问题前 vs 普通聊天期间
+  \item \textbf{压缩策略}：什么时候总结旧记忆，什么时候逐字保留
+  \item \textbf{遗忘}：什么时候旧信息已过时，应被移除
+\end{enumerate}
+
+\textbf{训练信号}：反事实---“如果智能体没有存储/检索这条记忆，它会成功吗？”通过轨迹比较实现：记忆使用良好的轨迹获得更高奖励。
+
+\textbf{挑战}：延迟奖励---现在存储的信息可能 100 步后才有帮助。需要长视野信用分配（高 $\lambda$ 的 GAE）。
+
+\emph{\textbf{回顾：}第~12 和~17 章（LLM Agentic Training；Agentic Memory Systems）。}
+\end{questionbox}
+
+\section{智能体编排问题}
+\label{agent-orchestration-questions}
+
+\begin{questionbox}[Q: 解释上下文预算问题，以及如何用动态分配解决]
+\textbf{答案}：\textbf{问题}：智能体有上下文窗口 $L$ token，但需要为空间分配：
+\[
+C = S + M + T + H + R \leq L
+\]
+其中 $S$ = 系统提示词，$M$ = 记忆/检索上下文，$T$ = 工具描述，$H$ = 对话历史，$R$ = 为响应预留的空间。
+
+随着对话增长，$H$ 会增加并挤出其他组件。
+
+\textbf{动态分配策略}：
+
+\begin{enumerate}
+  \item \textbf{固定最小值}：$S_{\min}$、$R_{\min}$ 不可妥协
+  \item \textbf{自适应历史}：当 $H > H_{\max}$ 时总结旧轮次。逐字保留最近 $k$ 轮；总结其余部分。
+  \item \textbf{按需工具}：只包含与当前查询相关的工具描述（不是全部 50 个工具）。用分类器或 embedding 相似度选择 top-$k$ 工具。
+  \item \textbf{懒加载记忆}：只在需要时检索记忆（分析查询之后），而不是预先加载。
+\end{enumerate}
+
+\textbf{溢出处理}：如果压缩后总量仍超过 $L$：
+
+\begin{itemize}
+  \item 丢弃最不重要的工具描述
+  \item 把历史激进总结为每轮 1 句话
+  \item 减少记忆槽位
+  \item 如果仍然超出：截断并向用户警告
+\end{itemize}
+
+\textbf{预检}：在调用 LLM 前始终先统计 token。不要等到模型推理时才发现溢出。
+
+\emph{\textbf{回顾：}第~18 章（Agent Harness -- Context Management and Orchestration）。}
+\end{questionbox}
+
+\begin{questionbox}[Q: 比较 ReAct 与 Plan-and-Execute 编排模式]
+\textbf{答案}：
+
+\textbf{ReAct}（Reason + Act）：
+
+\begin{itemize}
+  \item 循环：Thought $\to$ Action $\to$ Observation $\to$ Thought $\to$ \ldots{}
+  \item 每一步基于之前所有 observation 决定下一步动作
+  \item \textbf{优点}：自适应---可根据工具输出改变方向
+  \item \textbf{缺点}：短视---没有 upfront planning；可能陷入循环；每次 LLM 调用都看到完整历史（昂贵）
+\end{itemize}
+
+\textbf{Plan-and-Execute}：
+
+\begin{itemize}
+  \item 阶段 1：生成完整计划（步骤列表）
+  \item 阶段 2：顺序执行步骤（更简单的 executor；可能使用更便宜模型）
+  \item 阶段 3：如果执行失败，则重新规划
+  \item \textbf{优点}：高效（规划一次比每一步推理便宜）；独立步骤可并行
+  \item \textbf{缺点}：计划脆弱---如果早期步骤失败，计划可能失效。重新规划会增加延迟。
+\end{itemize}
+
+\textbf{何时使用}：
+
+\begin{itemize}
+  \item ReAct：探索性任务；未知环境；每一步结果决定下一步的任务
+  \item Plan-and-Execute：定义清楚的任务；已知工具集；可并行子任务；成本敏感部署
+  \item \textbf{混合}：高层规划，然后在每个计划步骤内使用 ReAct（LangGraph 推荐模式）
+\end{itemize}
+
+\emph{\textbf{回顾：}第~18 和~19 章（Agent Harness；Agent Design Patterns）。}
+\end{questionbox}
+
+\begin{questionbox}[Q: 如何检测并防止智能体执行中的无限循环？]
+\textbf{答案}：当智能体重复同一动作却期待不同结果时，可能进入无限循环。
+
+\textbf{检测方法}：
+
+\begin{enumerate}
+  \item \textbf{最大迭代保护}：硬上限（例如 25 步）。简单，但会中断确实很长的任务。
+  \item \textbf{动作哈希窗口}：对最近 $k$ 个（action/observation）对做哈希。如果当前哈希匹配最近 $w$ 步中的哈希，就检测到循环。
+  \item \textbf{语义相似度}：嵌入近期动作。如果连续动作之间的余弦相似度超过阈值（$>$0.95），就可能卡住。
+  \item \textbf{进度监控}：定义任务特定进度指标。如果 $N$ 步没有进展，就介入。
+\end{enumerate}
+
+\textbf{恢复策略}：
+
+\begin{enumerate}
+  \item \textbf{注入提示}：加入 system message：“你似乎在重复动作，请换一种方法。”
+  \item \textbf{强制不同动作}：下一步从动作空间中 mask 掉重复动作。
+  \item \textbf{升级处理}：带着部分结果返回给用户，请求指导。
+  \item \textbf{回溯}：重置到循环开始前的 checkpoint，尝试另一条路径。
+\end{enumerate}
+
+\textbf{最佳实践}：组合最大迭代（安全网）+ 基于哈希的检测（早期介入）+ 优雅升级（维护用户信任）。
+
+\emph{\textbf{回顾：}第~18 和~19 章（Agent Harness；Agent Design Patterns）。}
+\end{questionbox}
+
+\newpage
+\section{MCP 协议问题}
+\label{mcp-protocol-questions}
+
+\begin{questionbox}[Q: 解释 MCP 的 N+M 架构，以及为什么它对智能体生态重要]
+\textbf{答案}：\textbf{$N\times M$ 问题}：没有 MCP 时，$N$ 个智能体框架必须各自实现与 $M$ 个工具的集成 = 总共 $N \times M$ 个集成。新增一个工具需要 $N$ 个实现。
+
+\textbf{MCP 的 N+M 解决方案}：标准化接口。每个智能体实现一个 MCP client（总计 $N$ 个）。每个工具实现一个 MCP server（总计 $M$ 个）。总集成数 = $N + M$。
+
+\textbf{具体例子}：5 个智能体框架（LangChain/AutoGen/CrewAI/Claude/custom）$\times$ 20 个工具（GitHub/Slack/DB/filesystem/\ldots{}）= 没有 MCP 时 100 个集成。有 MCP：5 个 client + 20 个 server = 25 个实现。
+
+\textbf{为什么重要}：
+
+\begin{enumerate}
+  \item \textbf{工具复用}：构建一次工具 server；可被任何 MCP 兼容智能体使用
+  \item \textbf{智能体可移植性}：从 Claude 切换到自定义智能体时，不需要重写工具集成
+  \item \textbf{生态增长}：添加新工具门槛更低，激励社区构建更多工具
+  \item \textbf{可组合性}：运行时动态把多个 server 连接到一个智能体
+\end{enumerate}
+
+\textbf{类比}：USB 标准化了外设连接。USB 之前：每个设备都有专有接口。USB 之后：一个端口适配所有设备。MCP 对智能体-工具连接做的是同样的事。
+
+\emph{\textbf{回顾：}第~21 章（Model Context Protocol）。}
+\end{questionbox}
+
+\begin{questionbox}[Q: MCP 的四个核心原语是什么，何时使用各自？]
+\textbf{答案}：
+
+\begin{tabular}{@{}lp{3.5cm}p{3.5cm}p{6cm}@{}}
+\toprule
+\textbf{原语} & \textbf{方向} & \textbf{目的} & \textbf{示例} \\
+\midrule
+Tools & Client $\to$ Server & 执行动作 & \texttt{create\_issue}; \texttt{query\_db} \\
+Resources & Client $\to$ Server & 读取数据 & 文件内容；数据库记录 \\
+Prompts & Client $\to$ Server & 获取模板 & “总结此 PR”模板 \\
+Sampling & Server $\to$ Client & 请求 LLM 生成 & 服务器请求 LLM 分类 \\
+\bottomrule
+\end{tabular}
+
+\textbf{关键区别}：
+
+\begin{itemize}
+  \item \textbf{Tools vs Resources}：Tools 有\emph{副作用}（创建/修改/删除）。Resources 是\emph{只读}的。这个区别对安全性很重要---智能体可以自由读取 resources，但使用 tools 必须获得批准。
+  \item \textbf{Sampling} 反转方向：通常是 client（智能体）调用 server（工具）。而 Sampling 中 server 会请求 client 的 LLM 帮忙。使用场景：代码分析 server 需要 LLM 解释一段代码片段。
+  \item \textbf{Prompts} 是元数据（可复用模板），不是执行。它们帮助智能体构造更好的工具调用。
+\end{itemize}
+
+\emph{\textbf{回顾：}第~21 章（Model Context Protocol）。}
+\end{questionbox}
+
+\section{智能体通信（A2A）问题}
+\label{agent-communication-a2a-questions}
+
+\begin{questionbox}[Q: Google 的 A2A 协议与 MCP 有何不同，什么时候两者都需要？]
+\textbf{答案}：\textbf{核心区别}：
+
+\begin{itemize}
+  \item \textbf{MCP}：智能体 $\leftrightarrow$ 工具（带定义 schema 的结构化函数调用）
+  \item \textbf{A2A}：智能体 $\leftrightarrow$ 智能体（不透明任务委派---你不知道另一个智能体如何工作）
+\end{itemize}
+
+\textbf{关键 A2A 概念}：
+
+\begin{itemize}
+  \item \textbf{Agent Cards}：描述智能体能做什么的 JSON（类似简历）。发现机制。
+  \item \textbf{不透明执行}：请求方看不到被委派方的内部推理。只发送任务并拿到结果。
+  \item \textbf{任务生命周期}：submitted $\to$ working $\to$ completed/failed（通过 SSE 流式更新）
+\end{itemize}
+
+\textbf{什么时候两者都需要}：
+
+\begin{enumerate}
+  \item 编排智能体使用 \textbf{A2A} 把“研究这个主题”委派给研究智能体
+  \item 研究智能体使用 \textbf{MCP} 调用网页搜索、文件读取和数据库工具
+  \item 结果通过 A2A 回流给编排智能体
+\end{enumerate}
+
+\textbf{架构}：A2A 位于\emph{智能体间}层；MCP 位于\emph{智能体-工具}层。完整系统会同时使用二者：A2A 用于智能体之间协调，MCP 用于每个智能体访问工具。
+
+\emph{\textbf{回顾：}第~21 和~23 章（MCP；Agent-to-Agent Communication）。}
+\end{questionbox}
+
+\begin{questionbox}[Q: 什么是 Contract Net Protocol，它如何用于 LLM 智能体？]
+\textbf{答案}：\textbf{Contract Net Protocol}（CNP）是分布式 AI 中的一种任务分配机制：
+
+\textbf{步骤}：
+
+\begin{enumerate}
+  \item \textbf{公告}：Manager 向所有可用智能体广播任务描述
+  \item \textbf{投标}：智能体评估自己的能力并提交 bid（置信度；估计成本；估计时间）
+  \item \textbf{授予}：Manager 根据标准（能力/成本/可用性）选择最佳 bid
+  \item \textbf{执行}：获胜智能体执行任务
+  \item \textbf{报告}：智能体把结果报告给 manager
+\end{enumerate}
+
+\textbf{对 LLM 智能体}：
+
+\begin{itemize}
+  \item \textbf{投标 = 自我评估}：每个智能体 LLM 评估“我能做好这个任务吗？”并提供置信分数。这需要校准良好的自我知识。
+  \item \textbf{专业化涌现}：代码智能体对代码任务给出更高置信度的投标，研究智能体对研究任务给出更高置信度的投标。不需要中央路由逻辑。
+  \item \textbf{负载均衡}：如果某个智能体忙（估计时间高），其他智能体会赢得合同。
+  \item \textbf{故障处理}：如果获授智能体失败，则重新公告给剩余智能体（自动故障转移）。
+\end{itemize}
+
+\textbf{LLM 的局限}：LLM 经常高估自己的能力（幻觉式自信）。Bid 应纳入历史表现（类似任务上的历史成功率），而不只是自报置信度。
+
+\emph{\textbf{回顾：}第~23 和~24 章（A2A；Multi-Agent Systems）。}
+\end{questionbox}
+
+\section{多智能体系统问题}
+\label{multi-agent-systems-questions}
+
+\begin{questionbox}[Q: 比较 LLM 中集中式与去中心化多智能体架构]
+\textbf{答案}：
+
+\textbf{集中式（Supervisor）}：
+
+\begin{itemize}
+  \item 一个编排器 LLM 把任务路由给专门 worker
+  \item 控制流清晰；易于调试（可检查 supervisor 决策）
+  \item 单点故障；supervisor 成为 token 瓶颈
+  \item 最适合：定义清楚的工作流；小型智能体团队（3--5 个智能体）
+\end{itemize}
+
+\textbf{去中心化（Peer-to-Peer）}：
+
+\begin{itemize}
+  \item 智能体直接通信；没有中央协调器
+  \item 有韧性（无单点故障）；可水平扩展
+  \item 难以调试（涌现行为）；可能有冲突和死锁
+  \item 没有结构时通信按 $O(n^2)$ 扩展
+  \item 最适合：韧性系统；大规模智能体群；希望涌现行为的创造性任务
+\end{itemize}
+
+\textbf{混合式（层级式）}：树结构，有子 manager。结合两者收益：组内局部自治，顶层全局协调。通信按 $O(n \log n)$ 扩展。
+
+\textbf{决策框架}：如果需要可预测性和可审计性，使用集中式。如果需要韧性和创造性，使用去中心化。大型（$>$10 个智能体）系统使用层级式。
+
+\emph{\textbf{回顾：}第~24 章（Multi-Agent Systems）。}
+\end{questionbox}
+
+\begin{questionbox}[Q: 什么是 CTDE，为什么它对训练多智能体 LLM 系统重要？]
+\textbf{答案}：\textbf{CTDE} = Centralized Training; Decentralized Execution。
+
+\textbf{问题}：在多智能体 RL 中，每个智能体的环境都是非平稳的（其他智能体也在同时改变自己的策略）。这使独立训练不稳定。
+
+\textbf{CTDE 方案}：
+
+\begin{itemize}
+  \item \textbf{训练期间}：集中式 critic 可以访问所有智能体的观察和动作：$V(s_1, s_2, \ldots, s_n, a_1, a_2, \ldots, a_n)$。这通过从价值函数中移除非平稳性来稳定训练。
+  \item \textbf{执行期间}：每个智能体只基于自己的观察行动：$a_i = \pi_i(o_i)$。模型推理时没有通信开销。
+\end{itemize}
+
+\textbf{对 LLM 智能体}：集中式 critic 可以是一个奖励模型，用于评估所有智能体的\emph{联合}输出（例如智能体团队是否产出了正确的软件系统？），同时每个智能体通过反事实信用分配学习最大化自己对团队奖励的贡献。
+
+\textbf{实践挑战}：完整 CTDE 需要所有智能体带共享状态同时训练---对 LLM 昂贵。近似方法：分轮训练智能体（冻结其他智能体，只训练一个），或使用带周期性同步的 population-based training。
+
+\emph{\textbf{回顾：}第~24 章（Multi-Agent Systems）。}
+\end{questionbox}
+
+\section{智能体开发框架问题}
+\label{agent-development-framework-questions}
+
+\begin{questionbox}[Q: 比较 LangGraph、AutoGen 与 CrewAI 用于构建多智能体系统]
+\textbf{答案}：
+
+\begin{tabular}{@{}lp{5cm}p{8cm}@{}}
+\toprule
+\textbf{维度} & \textbf{LangGraph} & \textbf{AutoGen / CrewAI} \\
+\midrule
+编排 & 显式状态图（节点 + 边） & 隐式（对话 / 基于角色） \\
+状态管理 & TypedDict schemas；checkpointing & 对话历史作为状态 \\
+多智能体 & 带条件路由的图 & GroupChat / Crew \\
+调试 & 图可视化；步骤回放 & 聊天日志 \\
+HITL & 一等支持（interrupt nodes） & 通过 approval tools \\
+生产 & LangGraph Cloud；持久化 & 有限（AutoGen）；增长中（CrewAI） \\
+学习曲线 & 高（图概念） & 低（AutoGen）；很低（CrewAI） \\
+\bottomrule
+\end{tabular}
+
+\textbf{选择 LangGraph 当}：需要细粒度控制；复杂条件流；带持久化和 human-in-the-loop 的生产部署。
+
+\textbf{选择 AutoGen 当}：快速原型多智能体对话；代码执行智能体；研究实验。
+
+\textbf{选择 CrewAI 当}：简单角色团队；顺序任务执行；快速演示；最少代码。
+
+\textbf{都不选（自定义）当}：需要最高性能/控制；不想被框架锁定；或有非标准编排模式。
+
+\emph{\textbf{回顾：}第~25 章（Agent Development Frameworks）。}
+\end{questionbox}
+
+\begin{questionbox}[Q: 如何在生产中测试和评估智能体系统？]
+\textbf{答案}：智能体测试遵循\textbf{测试金字塔}：
+
+\textbf{Level 1 --- Unit Tests}（快；多）：
+
+\begin{itemize}
+  \item 隔离测试单个工具（mock LLM；验证工具逻辑）
+  \item 测试 prompt 模板（给定上下文；验证 prompt 构造正确）
+  \item 测试解析器（给定 LLM 输出；验证提取正确）
+\end{itemize}
+
+\textbf{Level 2 --- Integration Tests}（中等速度）：
+
+\begin{itemize}
+  \item 用确定性输入测试完整智能体循环
+  \item “Golden trajectory”测试：必须复现的已知良好执行轨迹
+  \item 工具链测试：验证多工具序列端到端工作
+\end{itemize}
+
+\textbf{Level 3 --- Behavioral Tests}（慢；少）：
+
+\begin{itemize}
+  \item 智能体是否遵循安全约束？（对抗输入）
+  \item 是否在合适时请求澄清？
+  \item 是否保持在 token/成本预算内？
+\end{itemize}
+
+\textbf{生产评估}：
+
+\begin{itemize}
+  \item \textbf{A/B 测试}：把 5\% 流量路由到新版智能体
+  \item \textbf{Shadow mode}：让新版智能体与旧版并行运行；比较输出但不服务给用户
+  \item \textbf{LLM-as-judge}：自动给智能体响应打质量分
+  \item \textbf{用户满意度}：赞/踩；任务完成率；解决耗时
+\end{itemize}
+
+\textbf{关键指标}：\textbf{任务成功率}（TSR）---智能体在没有人工介入情况下正确完成任务的比例。
+
+\emph{\textbf{回顾：}第~14 和~25 章（LLM Evaluation；Agent Development Frameworks）。}
+\end{questionbox}
+
+\section{智能体环境问题}
+\label{agentic-environments-questions}
+
+\begin{questionbox}[Q: 为网页浏览智能体环境设计奖励函数]
+\textbf{答案}：对 WebArena 风格任务（例如“查找 12 月 15 日从纽约到旧金山的最便宜航班”）：
+
+\textbf{稀疏奖励}（简单但难学）：
+\[
+r = \begin{cases} 1 & \text{若最终页面/状态与标准答案一致} \\ 0 & \text{否则} \end{cases}
+\]
+
+\textbf{密集奖励}（更适合训练；更难设计）：
+
+\begin{enumerate}
+  \item \textbf{进度奖励}：每访问一个让智能体更接近目标的页面，给 $+0.1$（用与目标状态的文本相似度衡量）
+  \item \textbf{效率惩罚}：每个动作 $-0.01$（鼓励更短轨迹）
+  \item \textbf{里程碑奖励}：达到中间目标给 $+0.3$（例如导航到航班搜索页）
+  \item \textbf{无效动作惩罚}：产生错误的动作给 $-0.05$（404；表单验证失败）
+\end{enumerate}
+
+\textbf{基于势函数的塑形}（保持最优策略不变）：
+\[
+r_{\text{shaped}}(s, a, s') = r(s, a, s') + \gamma \Phi(s') - \Phi(s)
+\]
+其中 $\Phi(s) = -\text{min\_steps\_to\_goal}(s)$（由启发式或学习得到的价值函数估计）。
+
+\textbf{挑战}：部分可观测性（不能总判断是否更接近目标）；随机环境（页面内容变化）；奖励黑客（智能体找到满足奖励但不符合用户意图的捷径）。
+
+\emph{\textbf{回顾：}第~12 和~20 章（LLM Agentic Training；Agentic Environments）。}
+\end{questionbox}
+
+\begin{questionbox}[Q: SWE-bench 为什么是特别有挑战性的智能体基准？]
+\textbf{答案}：SWE-bench 用流行 Python 仓库中的真实 GitHub issue 测试智能体：
+
+\textbf{为什么难}：
+
+\begin{enumerate}
+  \item \textbf{仓库级上下文}：智能体必须理解 100K+ 行代码库。无法放入上下文窗口---必须探索、搜索和导航。
+  \item \textbf{任务欠说明}：issue 由人类撰写，含有隐含上下文。智能体必须推断真正需要什么。
+  \item \textbf{多文件编辑}：解决方案常跨多个文件，并带有级联依赖。
+  \item \textbf{测试验证}：必须通过现有测试以及验证修复的新测试。
+  \item \textbf{没有手把手提示}：不同于 HumanEval（单函数），SWE-bench 需要完整软件工程流程：读 issue $\to$ 探索代码 $\to$ 定位 bug $\to$ 实现修复 $\to$ 验证。
+\end{enumerate}
+
+\textbf{最先进水平}（2024--2025）：最佳智能体解决 SWE-bench Verified（精选子集）的 $\sim$50\%。完整 SWE-bench：$\sim$30\%。
+
+\textbf{训练关键洞见}：SWE-bench 暴露了“编码能力”（写正确函数）与“软件工程能力”（理解系统；导航代码库；做最小改动）之间的差距。在 SWE-bench 风格环境上做 RL 训练，会教智能体探索和规划策略，而不只是代码生成。
+
+\emph{\textbf{回顾：}第~20 章（Agentic Environments and Benchmarks）。}
+\end{questionbox}
+
+\section{智能体式 UI 框架问题}
+\label{agentic-ui-framework-questions}
+
+\begin{questionbox}[Q: 比较面向智能体的聊天式 UI 与画布式 UI 范式]
+\textbf{答案}：
+
+\textbf{聊天式}（ChatGPT；Claude 默认）：
+
+\begin{itemize}
+  \item 线性消息流：user $\to$ assistant $\to$ user $\to$ \ldots{}
+  \item \textbf{优点}：熟悉的 UX；适合探索和 Q\&A；容易实现
+  \item \textbf{缺点}：生成 artifact（代码/文档）被埋在对话中。难以对特定 artifact 迭代。长对话中上下文会丢失。
+\end{itemize}
+
+\textbf{画布/Artifact 式}（Claude Artifacts；ChatGPT Canvas；Cursor）：
+
+\begin{itemize}
+  \item 侧栏显示生成内容；聊天面板用于指令
+  \item 智能体可以创建、编辑和迭代持久 artifact
+  \item \textbf{优点}：Artifact 独立于聊天而持久存在。用户可直接编辑。有版本历史。
+  \item \textbf{缺点}：UI 更复杂；需要 artifact 类型检测；更难同时向两个面板流式输出。
+\end{itemize}
+
+\textbf{何时使用}：
+
+\begin{itemize}
+  \item 聊天：头脑风暴；Q\&A；快速任务；移动界面
+  \item 画布：代码生成；文档写作；数据分析---任何有持久输出且需要迭代的任务
+  \item \textbf{混合式}（多数现代 UI）：默认聊天；当检测到代码/文档/可视化输出时自动提升到画布
+\end{itemize}
+
+\textbf{对智能体训练}：UI 范式会影响奖励信号。画布 UI 提供显式编辑反馈（用户修改 artifact），可用于在线学习。
+
+\emph{\textbf{回顾：}第~26 章（Agentic UI Frameworks）。}
+\end{questionbox}
+
+\begin{questionbox}[Q: 如何为 human-in-the-loop 智能体系统设计审批门？]
+\textbf{答案}：审批门会在关键点暂停智能体执行，等待人工审阅。
+
+\textbf{三层模型}：
+
+\begin{enumerate}
+  \item \textbf{自动批准}（无门）：安全且可逆的动作。读取操作；搜索；计算。
+  \item \textbf{通知}（软门）：可能有影响但可恢复。发送邮件；创建草稿；修改文件。智能体继续，但通知用户，用户可以撤销。
+  \item \textbf{阻塞}（硬门）：不可逆或高风险。删除数据；转账；发布内容；执行有副作用的代码。智能体必须等待明确批准。
+\end{enumerate}
+
+\textbf{设计原则}：
+
+\begin{itemize}
+  \item \textbf{尽量减少打扰}：审批太多 = 用户放弃智能体。三层模型让大多数动作流畅执行，同时拦截危险动作。
+  \item \textbf{显示上下文}：审批门应显示：什么动作；为什么（智能体推理）；将改变什么；如何撤销。
+  \item \textbf{批量审批}：如果智能体需要 5 次文件写入，应一起呈现，而不是逐个呈现。
+  \item \textbf{超时处理}：如果用户在 $T$ 分钟内没有响应，则重试通知、按安全默认继续，或优雅中止。
+  \item \textbf{从审批中学习}：跟踪批准/拒绝模式。如果用户总是批准某类动作，可考虑自动提升它。
+\end{itemize}
+
+\textbf{实现}：工具注解（MCP 的 \texttt{destructiveHint} 和 \texttt{readOnlyHint}）驱动自动门分配。自定义规则可以根据上下文覆盖。
+
+\emph{\textbf{回顾：}第~18 和~26 章（Agent Harness；Agentic UI Frameworks）。}
+\end{questionbox}
+
+\section{RAG 与 Agentic RAG 问题}
+\label{rag-and-agentic-rag-questions}
+
+\begin{questionbox}[Q: 解释 Reciprocal Rank Fusion（RRF），以及为什么它适合混合检索]
+\textbf{答案}：RRF 无需分数校准即可合并多个检索系统的排序：
+\[
+\text{RRF}(d) = \sum_{r \in R} \frac{1}{k + r(d)}
+\]
+其中 $r(d)$ 是文档 $d$ 在检索器 $r$ 中的排名，$k=60$ 是防止高排名文档支配结果的常数。
+
+\textbf{为什么有效}：
+
+\begin{enumerate}
+  \item \textbf{不需要分数归一化}：BM25 分数无界；稠密相似度在 $[-1, 1]$。RRF 只使用排名，使它们可以直接比较。
+  \item \textbf{对离群值鲁棒}：单个检索器给出异常高分不会支配结果，因为即使 rank 1 也只有 $1/(k+1) \approx 0.016$。
+  \item \textbf{互补信号}：BM25 捕捉精确关键词匹配；稠密检索捕捉语义相似性。同时在二者中排名靠前的文档会被提升。
+\end{enumerate}
+
+\textbf{示例}：文档 $d$ 在 BM25 中 rank 3，在 dense 中 rank 7。RRF 分数 $= 1/(60+3) + 1/(60+7) = 0.0159 + 0.0149 = 0.0308$。一个文档在一个检索器中 rank 1、另一个中 rank 100，得分为 $1/61 + 1/160 = 0.0226$---尽管有一个 top-1 排名，仍然更低。
+
+\textbf{实践中}：Hybrid（BM25 + dense + RRF）在 85\%+ 的基准上优于任一单独方法。
+
+\emph{\textbf{回顾：}第~16 章（Retrieval-Augmented Generation）。}
+\end{questionbox}
+
+\begin{questionbox}[Q: 什么是 Agentic RAG，它与标准 RAG 有何不同？]
+\textbf{答案}：\textbf{标准 RAG} 遵循固定流程：query $\to$ retrieve $\to$ generate。它不能：
+
+\begin{itemize}
+  \item 决定是否需要检索
+  \item 评估检索到的文档是否足够
+  \item 在检索失败时改写查询
+  \item 合并来自多次检索的信息
+\end{itemize}
+
+\textbf{Agentic RAG} 把检索视为智能体 MDP 中的一个\emph{动作}：
+
+\begin{itemize}
+  \item \textbf{是否检索的决策}：智能体评估自己是否已经知道答案（对训练数据中的事实问题跳过检索）
+  \item \textbf{查询规划}：把复杂问题拆成子查询（“X 发生在哪一年？”+“当时谁是总统？”）
+  \item \textbf{自我评估}：检索后评估相关性。如果不充分，改写查询或尝试不同来源。
+  \item \textbf{多跳推理}：检索 $\to$ 推理 $\to$ 识别知识缺口 $\to$ 再检索
+  \item \textbf{来源路由}：把查询路由到合适的知识库（当前事件用 web；公司信息用内部文档；编程问题用代码搜索）
+\end{itemize}
+
+\textbf{关键架构区别}：标准 RAG = 确定性流程。Agentic RAG = 带条件转移的状态机（LangGraph 模式，包含 retrieve/grade/rewrite/generate 节点）。
+
+\textbf{权衡}：Agentic RAG 在复杂查询上更准确，但增加延迟（路由/评分需要多次 LLM 调用）。简单事实查找用标准 RAG；多跳或含糊查询用 agentic RAG。
+
+\emph{\textbf{回顾：}第~16 和~18 章（RAG；Agent Harness）。}
+\end{questionbox}
+
+\begin{questionbox}[Q: 比较 Self-RAG 与 CRAG 提升检索质量的方法]
+\textbf{答案}：
+
+\textbf{Self-RAG}（Asai et al., 2023）：
+
+\begin{itemize}
+  \item 向 LLM 词表中训练特殊\emph{reflection tokens}
+  \item 模型推理时输出 [Retrieve]、[IsRel]、[IsSup]、[IsUse] 等 token
+  \item 模型决定\emph{何时}检索（不是每个查询都需要）
+  \item 检索后，模型自评分：检索段落是否相关？我的答案是否由它支持？
+  \item \textbf{训练}：在用 GPT-4 反思标签增强的数据上做 SFT
+  \item \textbf{优点}：单个模型处理所有事情。\textbf{缺点}：需要自定义训练。
+\end{itemize}
+
+\textbf{CRAG}（Corrective RAG，Yan et al., 2024）：
+
+\begin{itemize}
+  \item 使用轻量级\emph{检索评估器}（独立模型）给检索文档打分
+  \item 基于置信度采取三种动作：\texttt{Correct}（直接使用）、\texttt{Ambiguous}（用 web search 增强）、\texttt{Incorrect}（丢弃；回退到 web）
+  \item 增加\emph{知识精炼}步骤：只从检索文档中抽取相关句子
+  \item \textbf{优点}：可配合任何冻结 LLM 使用。\textbf{缺点}：多一个评估模型；增加延迟。
+\end{itemize}
+
+\textbf{关键区别}：Self-RAG 把检索决策嵌入 LLM 本身（需要训练）。CRAG 是包装在任意 LLM 外面的流程方法（不需要训练）。Self-RAG 更优雅；CRAG 对使用现有模型的生产环境更实用。
+
+\emph{\textbf{回顾：}第~16 章（Retrieval-Augmented Generation）。}
+\end{questionbox}
+
+\begin{questionbox}[Q: 什么是 lost-in-the-middle 问题，如何缓解？]
+\textbf{答案}：\textbf{问题}：当检索上下文很长（许多段落）时，LLM 会不成比例地关注上下文\emph{开头}和\emph{结尾}的信息，而忽略中间信息。如果答案在 10 个段落中的第 5 段，模型可能错过。
+
+\textbf{经验证据}：Liu 等人（2023）显示，在 20 文档检索中，相关文档位于第 5--15 位时，相比位于第 1--3 位，准确率下降 15--20\%。
+
+\textbf{缓解策略}：
+
+\begin{enumerate}
+  \item \textbf{重排序并截断}：使用 cross-encoder 重排，然后只包含 top-3 最相关段落（更少 = 更少 lost-in-middle）。
+  \item \textbf{策略性排序}：把最高相关段落放在上下文开头和结尾，把低相关段落放在中间。
+  \item \textbf{上下文压缩}：插入前把每个段落总结为 1--2 句话。文本更少 = 位置偏差更少。
+  \item \textbf{Map-reduce}：独立处理每个段落（map），再合并答案（reduce）。完全消除位置效应。
+  \item \textbf{引用 prompt}：要求模型引用使用了哪个段落。这会迫使它关注所有段落。
+  \item \textbf{减小 chunk size}：更小 chunk 意味着覆盖答案所需总 chunk 更少。
+\end{enumerate}
+
+\textbf{最佳实践}：检索许多（20+），重排到 top 3--5，按相关性排序（最好在前）。这对大多数用例都能绕开该问题。
+
+\emph{\textbf{回顾：}第~16 章（Retrieval-Augmented Generation）。}
+\end{questionbox}

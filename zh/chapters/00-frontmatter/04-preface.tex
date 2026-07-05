@@ -1,0 +1,103 @@
+\chapter*{前言}
+\addcontentsline{toc}{chapter}{前言}
+\label{preface}
+
+\section*{本指南为何存在}
+\label{why-this-guide-exists}
+
+在 2026 年构建智能 AI 系统，需要掌握极其宽广的知识体系--从 Transformer 如何在内部处理语言，到支撑训练成为可能的硬件与系统，再到提升训练效率的优化技术、教会模型推理并与人类意图对齐的强化学习算法，以及在大规模环境中协调自主系统的多智能体架构。
+
+这些知识分散在数百篇论文、博客文章、GitHub 仓库，以及少数实验室内部口耳相传的经验中。本指南之所以存在，是因为\textbf{实践者需要一份统一的参考资料}，覆盖整个技术栈--不只是理论，还包括让系统真正跑起来的实现细节。
+
+\section*{通往智能体式 AI 的个人旅程}
+\label{a-personal-journey-to-agentic-ai}
+
+我对智能体的兴趣始于二十年前，当时我还在攻读信息系统工程的第一个学位。我学习了面向智能体的软件工程（Agent-Oriented Software Engineering，AOSE）~\cite{wooldridge2000gaia} 课程，并学会了使用 JADE~\cite{bellifemine2007jade}（Java Agent DEvelopment Framework）构建多智能体系统--这是一个符合 FIPA 规范~\cite{fipa2002acl} 的平台，智能体通过结构化协议通信，围绕共享资源协商，并自主协调行动。大约在同一时期，Berners-Lee、Hendler 和 Lassila 的奠基性论文 ``The Semantic Web''~\cite{bernerslee2001semantic} 描绘了一种机器可读知识的愿景，使智能体能够在其上进行推理。这两条线索--自主智能体架构与语义知识表示--播下了一颗种子，并从此持续影响着我的职业道路。一个早期项目让这一愿景变得更加清晰：我尝试构建一个\emph{购物智能体}，该系统使用 OntoBuilder~\cite{gal2006ontobuilder} 开发，并由我尊敬的、后来的学术导师 Avigdor Gal 教授指导。它能够跨不同的异构网站自动填写商品搜索查询和订单，并通过本体匹配与映射理解各网站不同的数据模式。语义网承诺，这类智能体将在结构化、机器可读数据构成的世界中蓬勃发展。但在实践中，手工构建本体的脆弱性、真实世界商品数据的混乱，以及缺乏稳健的自然语言理解能力，使这一愿景始终像是“还要五年”才能实现。
+
+在随后的几年里，我持续关注 AI 每一波进展的到来：用于组合优化的神经网络和启发式搜索；深度学习与表示学习；大规模信息检索与个性化；以及最近的大语言模型革命。每一波浪潮都带来了强大的新工具，但梦想始终如一：构建能够在复杂环境中自主\emph{理解}、\emph{推理}和\emph{行动}的系统。
+
+2024--2026 年之所以不同寻常，是因为这些线索终于汇合到了一起。LLM 提供语言理解与生成能力；强化学习教会它们推理，并与人类意图对齐；模型上下文协议（Model Context Protocol，MCP）等工具使用协议让它们拥有在世界中行动的“手”；而智能体编排框架提供了 JADE 二十年前所设想的协调层--只是如今它由基础模型驱动，而不是由手写本体驱动。从很多意义上说，本指南正是我希望自己在这段旅程每一步都能拥有的参考资料。
+
+\section*{2026 年的技术图景}
+\label{the-landscape-in-2026}
+
+通往今天智能体式 AI 系统的道路，横跨了三十年在架构、训练和部署方面不断累积的突破：
+
+\begin{enumerate}
+  \item \textbf{架构基础（2017--2020）}: Transformer~\cite{vaswani2017attention} 将自注意力引入为通用的序列处理原语。规模定律表明，在更多数据上训练更大的模型通常会可靠地带来改进。GPT-2 和 GPT-3 证明，只要规模足够大，仅解码器 Transformer 就能够成为少样本学习器。
+  \item \textbf{系统与效率（2020--2023）}: Flash Attention~\cite{dao2022flashattention} 通过消除内存瓶颈，将训练速度提升了 2--4$\times$。LoRA~\cite{hu2022lora} 使在单节点上微调 70B+ 模型成为可能。专家混合模型（Mixture-of-Experts，MoE）将模型容量与计算成本解耦。vLLM 等模型推理引擎让吞吐量达到实时应用可用的水平。
+  \item \textbf{通过 RL 实现对齐（2022--2024）}: RLHF~\cite{ouyang2022training} 将有能力但不够有用的基础模型转化为有用的助手--这是 ChatGPT 背后的配方。DPO~\cite{rafailov2023direct} 将奖励模型和 RL 循环合并为单一监督损失，降低了对齐的使用门槛。各种变体迅速涌现：KTO~\cite{ethayarajh2024kto}、IPO~\cite{azar2024general}、ORPO~\cite{hong2024orpo}、GRPO~\cite{shao2024deepseekmath}。
+  \item \textbf{推理与自主性（2024--2026）}: DeepSeek-R1~\cite{deepseek2025r1} 和 OpenAI 的 o1/o3 证明，RL 可以教会模型\emph{推理本身}--模型会自发发现思维链、回溯和自我验证。与此同时，模型上下文协议（MCP）标准化了工具访问，Agent-to-Agent（A2A）使智能体间通信成为可能，生产级编排框架也逐渐成熟。
+\end{enumerate}
+
+\section*{本指南适合谁}
+\label{who-this-guide-is-for}
+
+本文档面向\textbf{真正动手构建系统的实践者}：
+
+\begin{itemize}
+  \item \textbf{ML 工程师}，他们需要理解 Transformer 内部机制、训练基础设施、优化，以及训练为什么会发散。
+  \item \textbf{应用研究人员}，他们需要为自己的特定领域评估架构、微调策略和 RL 方法。
+  \item \textbf{智能体开发者}，他们正在构建生产系统，需要编排模式、记忆架构、工具集成（MCP）和多智能体协调（A2A）。
+  \item \textbf{系统工程师}，他们负责训练基础设施、GPU 集群、分布式训练和模型推理部署。
+  \item \textbf{技术负责人}，他们需要围绕完整技术栈做架构和资源决策。
+\end{itemize}
+
+我们假设读者熟悉神经网络和基础概率。\textbf{不要求具备 LLM、RL 或系统方面的先验知识}--本指南会从第一性原理讲起。
+
+\section*{你将获得什么}
+\label{what-you-will-gain}
+
+读完本指南后，你将能够：
+
+\begin{itemize}
+  \item \textbf{理解 LLM 内部机制}--注意力机制、位置编码、MoE 路由、Flash Attention，以及为什么架构选择会影响下游能力。
+  \item \textbf{分析系统问题}--GPU 内存预算、分布式训练策略（FSDP、张量/流水线并行）、模型推理优化，以及使用 vLLM 进行生产部署。
+  \item \textbf{高效训练与微调}--LoRA/QLoRA、量化、知识蒸馏、优化器选择和学习率调度。
+  \item \textbf{使模型与人类偏好对齐}--实现 RLHF/DPO/GRPO/KTO 流程，调试奖励黑客和模式崩塌，并在 20 多种方法中选择合适的算法。
+  \item \textbf{构建推理模型}--理解 DeepSeek-R1、o1/o3 和 QwQ 如何在没有显式示范的情况下，通过 RL 发现思维链。
+  \item \textbf{设计智能体式系统架构}--选择编排模式，设计记忆，通过 MCP 集成工具，通过 A2A 协调智能体，并使用生产基准进行评估。
+  \item \textbf{严谨评估}--针对模型质量和智能体能力，应用合适的指标、基准和 LLM-as-Judge 模式。
+\end{itemize}
+
+\section*{本指南如何组织}
+\label{how-this-guide-is-organized}
+
+本指南共 29 章，分为六个部分：
+
+\begin{enumerate}
+  \item \textbf{第一部分 --- 基础}（第 1--3 章）：LLM 架构与优化（Transformer、注意力、位置编码、Flash Attention、LoRA、MoE），系统基础（GPU 层次结构、分布式训练、vLLM），以及经典 RL 理论（MDP、策略梯度、actor-critic）。
+  \item \textbf{第二部分 --- 面向 LLM 的 RL 方法}（第 4--12 章）：面向 LLM 的完整 RL 工具箱。先介绍语言模型的 RL 基础，然后完整处理 PPO、DPO、GRPO 和偏好优化变体（Online DPO、KTO、IPO、ORPO、SimPO）的数学细节，奖励模型训练，SFT 最佳实践，大规模系统架构，以及基于轨迹级 RL 的智能体式训练。
+  \item \textbf{第三部分 --- 推理能力}（第 13 章）：大型推理模型--DeepSeek-R1、OpenAI o1/o3/o4-mini、QwQ--以及 RL 如何发现思维链、MCTS、过程奖励模型和测试时计算扩展。
+  \item \textbf{第四部分 --- 评估}（第 14 章）：全面的 LLM 评估方法论--指标、LLM-as-Judge、人类标注、基准套件、污染检测，以及智能体式评估。
+  \item \textbf{第五部分 --- 智能体式 AI}（第 15--26 章）：完整的智能体式技术栈--智能体式 AI 引论、检索增强生成（RAG）与检索、记忆系统、编排和上下文管理、设计模式、智能体式环境和基准、模型上下文协议（MCP）、智能体技能、Agent-to-Agent 通信（A2A）、多智能体系统、开发框架和智能体式 UI。
+  \item \textbf{第六部分 --- 测评 \& 参考}（第 27--29 章）：108 道详尽测验题及完整答案，覆盖全部主题；一个速查章节，汇总关键公式、API 参考和故障模式诊断；以及包含未来方向的结语。
+\end{enumerate}
+
+本指南还包含 100 多道详尽测验题及完整答案，覆盖全部主题，并包含一个速查章节，汇总关键公式、API 参考和故障模式诊断。
+
+\section*{设计理念}
+\label{ch04-design-philosophy}
+
+本文档遵循三个原则：
+
+\begin{enumerate}
+  \item \textbf{先讲直觉，再讲形式化表达}。每个方程之前，都会先用通俗语言说明它表示什么，以及为什么重要。
+  \item \textbf{关注实现}。如果不知道如何让它真正运行起来，理论就没有用。全书都会提供代码、超参数表、内存预算、架构图和调试策略。
+  \item \textbf{诚实说明哪些方法有效}。我们会清楚说明哪些方法已经过生产验证，哪些仍属于研究探索。
+\end{enumerate}
+
+\section*{范围与有意省略的内容}
+\label{scope-and-deliberate-omissions}
+
+本指南聚焦于\textbf{文本输入、文本输出的语言模型}，以及围绕这类模型构建的 RL、系统和智能体式基础设施。以下几个重要领域被有意排除在外：
+
+\begin{itemize}
+  \item \textbf{多模态模型}（视觉--语言、音频、视频）。多模态架构会引入不同的训练流程（对比式预训练、跨模态对齐、模态专用编码器）、数据整理挑战和评估协议，每一项都值得用一本书的篇幅来讨论。纳入这些内容会让本指南的范围翻倍，却不会加深贯穿全书的 RL 与智能体式核心。
+  \item \textbf{特定领域部署}（医疗、法律、金融、科学发现）。领域适配会引入监管约束、专门评估和数据访问问题，这些问题与本文介绍的通用方法相对正交。我们覆盖的算法和架构\emph{正是}实践者适配这些领域时使用的构件，但具体适配细节更适合交给专门参考资料。
+  \item \textbf{个性化与推荐系统。} 个性化依赖用户建模、协同过滤和交互历史架构，形成了一条平行的研究传统。虽然 LLM 越来越多地被用于推荐系统\emph{内部}，但其核心技术（序列模型、基于 bandit 的探索、冷启动处理）足够不同，值得单独展开。
+\end{itemize}
+
+通过维持这条边界，我们可以保持一条连贯主线--\emph{从架构基础和系统基础设施，到产生对齐模型与推理模型的训练算法，再到自主智能体的编排和部署}--而不会让叙事在不同模态和垂直领域之间被割裂。
+
+--- \emph{Haggai Roitman, 2026}

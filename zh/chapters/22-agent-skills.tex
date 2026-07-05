@@ -1,0 +1,239 @@
+\chapter{智能体技能}
+\label{sec:agent-skills}
+
+随着智能体从由 prompt 和工具组成的单体式系统演进为模块化架构，一个关键设计问题随之出现：\emph{智能体的能力应该如何组织、发现和组合？}答案越来越指向\textbf{技能（skill）}这一概念---技能是离散的、可复用的行为单元，可以在不重新训练的情况下加载、组合和替换。
+
+这一思想由 Voyager~\cite{wang2023voyager} 推广开来。它展示了 Minecraft 中的一个 LLM 智能体如何积累不断增长的可执行代码技能库，其中每个技能都会被验证并存储起来，供之后复用。同样的原则也适用于生产智能体：技能以可组合、可版本化的格式封装领域专业知识，其规模可以超出任何单个 prompt 能承载的范围。技能常常会封装 MCP 服务器（第~\ref{sec:mcp} 章）来获得工具访问能力，从而把技能层接入标准化的工具层。
+
+\section{什么是技能？}
+\label{what-is-a-skill}
+
+\textbf{技能}是一个自包含的能力模块，它让智能体具备某个特定领域或任务的专业能力。不同于暴露单个函数的原始工具，技能包含：
+
+\begin{itemize}
+  \item \textbf{系统 prompt 增强}: 注入智能体上下文的领域特定指令、约束和角色设定元素。
+  \item \textbf{工具绑定}: 技能所需的一个或多个工具（API、MCP 服务器、本地命令）。
+  \item \textbf{知识}: 智能体正确执行技能所需的参考材料、示例或 few-shot 演示。
+  \item \textbf{工作流逻辑}: 引导智能体完成复杂任务的多步过程、决策树或条件流程。
+  \item \textbf{护栏}: 技能特定的安全约束、输出格式要求和验证规则。
+\end{itemize}
+
+\begin{keybox}[技能、工具与智能体]
+\begin{tabular}{@{}lp{5cm}p{8cm}@{}}
+\toprule
+\textbf{概念} & \textbf{范围} & \textbf{示例} \\
+\midrule
+\textbf{工具} & 单个函数调用 & \texttt{web\_search(query)} \\
+\textbf{技能} & 连贯能力（prompt + 工具 + 知识） & ``研究分析师''技能 \\
+\textbf{智能体} & 具备多个技能的自主实体 & 编码助手 \\
+\bottomrule
+\end{tabular}
+
+工具是一把锤子。技能是懂得\emph{如何搭建房屋框架}的本领。智能体则是决定动用哪些技能的木匠。
+\end{keybox}
+
+\section{技能架构模式}
+\label{skill-architecture-patterns}
+
+\subsection{静态技能加载}
+\label{static-skill-loading}
+
+最简单的模式：在智能体初始化时，根据配置加载技能。智能体始终可以访问它的所有技能。
+
+\begin{lstlisting}[style=pythonstyle]
+# Pseudocode -- framework-agnostic pattern
+agent = Agent(
+    model="claude-sonnet-4-20250514",
+    skills=["code-review", "documentation", "testing"],
+    # Each skill adds prompts, tools, and knowledge to the agent
+)
+\end{lstlisting}
+
+\textbf{优点：}简单、可预测、低延迟。\\
+
+\textbf{缺点：}未使用技能会浪费上下文窗口；无法扩展到数百个技能。
+
+\subsection{动态技能发现}
+\label{dynamic-skill-discovery}
+
+智能体会根据当前任务选择要激活哪些技能。技能路由器（通常是轻量级分类器，或基于 embedding 的匹配器）会判断相关性：
+
+\begin{lstlisting}[style=pythonstyle]
+# Pseudocode -- framework-agnostic pattern
+relevant_skills = skill_router.match(
+    user_request=message,
+    available_skills=skill_registry,
+    max_skills=3
+)
+agent.activate(relevant_skills)
+\end{lstlisting}
+
+\textbf{优点：}可以扩展到大型技能库；节省上下文。\\
+
+\textbf{缺点：}路由错误可能漏掉相关技能；会增加延迟。
+
+\subsection{层次化技能组合}
+\label{hierarchical-skill-composition}
+
+技能可以依赖其他技能，形成一个有向无环图（DAG）。高层技能（例如 ``部署应用''）可能调用子技能（``运行测试''、``构建 Docker 镜像''、``更新 DNS''）：
+
+\begin{itemize}
+  \item 技能显式声明依赖
+  \item 编排器在执行前解析依赖图
+  \item 子技能可以在多个父技能之间共享
+\end{itemize}
+
+\section{案例研究：Anthropic 的智能体设计}
+\label{case-study-anthropics-agent-design}
+
+Anthropic 的智能体架构方法~\cite{anthropic2024buildingagents}，是生产环境中基于技能的智能体设计最清晰的阐述之一。它的理念强调\textbf{简单优先于复杂}，以及\textbf{可组合构建块优先于单体框架}。（第~\ref{sec:agent-design-patterns} 章也从编排视角覆盖了这些模式。）
+
+\subsection{核心原则}
+\label{core-principles}
+
+\begin{enumerate}
+  \item \textbf{从最简单的方案开始。}优先尝试更简单的方法（单次 LLM 调用、检索 + 生成）；只有当这些方法被证明不够用时，再考虑采用智能体式模式。
+  \item \textbf{工作流与智能体。}Anthropic 区分：
+
+\begin{itemize}
+  \item \textbf{工作流}: 预定义的 LLM 调用编排---在特定节点包含 LLM 步骤的确定性控制流。它更可预测，也更容易调试。
+  \item \textbf{智能体}: LLM 动态决定下一步做什么---工具选择、迭代次数和停止条件都由模型驱动。它更灵活，但更难控制。
+\end{itemize}
+  \item \textbf{增强型 LLM 作为原子单元。}原语从来不是裸模型---它始终是一个与检索源、可调用工具和持久记忆打包在一起的模型。在实践中，这个复合单元就是加载了技能的模型。
+\end{enumerate}
+
+\subsection{构建块模式}
+\label{building-block-patterns}
+
+Anthropic 识别出五种可组合的工作流模式，它们可以作为技能模板：
+
+\begin{table}[ht!]
+\centering
+\caption{Anthropic 的可组合智能体模式。}
+\begin{tabular}{@{}lp{5cm}p{8cm}@{}}
+\toprule
+\textbf{模式} & \textbf{机制} & \textbf{何时使用} \\
+\midrule
+\textbf{提示链} & 顺序式 LLM 调用，其中每一步的输出都会作为下一步的输入。步骤之间设有校验关卡，验证中间结果。 & 具有清晰分解方式的多步转换 \\
+\textbf{路由} & 分类器或 LLM 根据任务类型，将输入导向专门处理器（技能）。 & 需要不同专业能力的明确任务类别 \\
+\textbf{并行化} & 多个 LLM 调用同时运行---可以是分区（拆分任务）或投票（同一任务，聚合结果）。 & 相互独立的子任务；或通过共识提升置信度 \\
+\textbf{编排器--工作器} & 中心 LLM 将任务拆成子任务，委派给工作器 LLM，然后综合结果。 & 子任务无法提前预测的复杂任务 \\
+\textbf{评估器--优化器} & 一个 LLM 生成，另一个 LLM 评估；不断迭代，直到达到质量阈值。 & 具有明确质量标准的任务（代码、写作） \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{增强型 LLM}
+\label{the-augmented-llm}
+
+在 Anthropic 的表述中，基本单元不是裸模型，而是\textbf{增强型 LLM}：
+
+\[
+\text{Augmented LLM} = \text{Model} + \text{Retrieval} + \text{Tools} + \text{Memory}
+\]
+
+这会直接映射到技能概念：每个技能会配置模型在特定任务中可以访问哪些检索源、工具和记忆存储。技能边界定义了模型在一次特定调用中\emph{能看见什么、能做什么}。
+
+\subsection{实践含义}
+\label{ch22-practical-implications}
+
+\begin{intuitionbox}[Anthropic 的关键洞察]
+最有效的智能体并不是最复杂的智能体。它们是\textbf{配有好工具的简单循环}：
+
+\begin{lstlisting}[style=pythonstyle]
+while not done:
+    action = llm.decide(context, tools)
+    result = execute(action)
+    context.append(result)
+    done = llm.should_stop(context)
+\end{lstlisting}
+
+智能来自（1）模型能力，（2）工具描述的质量，以及（3）任务界定的清晰程度---而不是复杂的编排逻辑。技能为（2）和（3）提供结构。
+\end{intuitionbox}
+
+\paragraph{来自 Anthropic 方法的设计建议：}
+\label{design-recommendations-from-anthropics-approach}
+
+\begin{itemize}
+  \item \textbf{保持智能体循环简单}: 避免过度设计控制流。让模型来决定。
+  \item \textbf{投入工具质量}: 详细、无歧义的工具描述，比复杂路由逻辑更有价值。
+  \item \textbf{使用结构化输出}: 强制模型以可解析格式输出决策（JSON、函数调用）---减少技能执行错误。
+  \item \textbf{内置故障恢复}: 技能应该优雅地处理错误---使用不同参数重试、请求澄清，或升级给人类。
+  \item \textbf{限制每个技能的范围}: 一个试图包办一切的技能，什么都做不好。狭窄、定义良好的技能，比宽泛技能更容易组合。
+\end{itemize}
+
+\section{技能生命周期}
+\label{skill-lifecycle}
+
+\begin{enumerate}
+  \item \textbf{发现}: 系统识别哪些技能可用（注册表、市场、本地定义）。
+  \item \textbf{选择}: 根据用户请求，匹配并加载相关技能。
+  \item \textbf{激活}: 将技能 prompt、工具和知识注入智能体上下文。
+  \item \textbf{执行}: 智能体使用技能能力完成任务。
+  \item \textbf{停用}: 移除技能上下文，为后续任务释放上下文窗口空间。
+  \item \textbf{学习}: 执行结果可能会更新技能的 few-shot 示例，或微调路由。
+\end{enumerate}
+
+\section{技能注册表与市场}
+\label{skill-registries-and-marketplaces}
+
+生产级技能系统需要基础设施：
+
+\begin{itemize}
+  \item \textbf{技能清单}: 结构化描述（名称、能力、所需工具、输入/输出 schema），用于支持自动发现和路由。
+  \item \textbf{版本控制}: 技能会演化；智能体需要固定到特定版本，以保证可复现性。
+  \item \textbf{依赖解析}: 技能可能需要特定 MCP 服务器、API key 或其他技能。
+  \item \textbf{权限模型}: 不是所有智能体都应该访问所有技能（安全、成本、能力边界）。
+  \item \textbf{市场}: 组织可以发布、共享和安装技能---类似于代码的软件包管理器。
+\end{itemize}
+
+\begin{examplebox}[技能清单示例]
+技能清单会声明编排器加载并调用技能所需的一切。目前还没有行业标准 schema；下面是一个示意格式，捕捉了真实实现（Anthropic MCP、OpenAI 函数规范、LangChain 工具定义）中的常见字段：
+
+\begin{lstlisting}[style=pythonstyle]
+// Illustrative schema -- not a specific SDK format
+{
+  "name": "code-review",
+  "description": "Review code changes for bugs, style, and security issues",
+  "version": "2.1.0",
+  "requires": {
+    "tools": ["file_read", "grep", "git_diff"],
+    "mcp_servers": ["github"],
+    "models": ["claude-sonnet-4-20250514"]
+  },
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "repo": {"type": "string"},
+      "pr_number": {"type": "integer"}
+    }
+  },
+  "prompts": ["skills/code-review/system.md"],
+  "knowledge": ["skills/code-review/style-guide.md"]
+}
+\end{lstlisting}
+\end{examplebox}
+
+\section{技能与微调}
+\label{skills-vs.-fine-tuning}
+
+一个自然问题是：为什么要使用运行时技能注入，而不是微调模型？
+
+\begin{table}[ht!]
+\centering
+\caption{用于添加能力的技能（上下文内）与微调对比。}
+\begin{tabular}{@{}lp{5cm}p{8cm}@{}}
+\toprule
+\textbf{维度} & \textbf{技能（上下文内）} & \textbf{微调} \\
+\midrule
+部署速度 & 即时 & 数小时--数天 \\
+灵活性 & 在运行时替换/组合 & 在训练时固定 \\
+上下文成本 & 使用上下文窗口 & 零运行时成本 \\
+深层行为变化 & 受上下文长度限制 & 深层参数化变化 \\
+多租户 & 每个用户可使用不同技能 & 所有人使用同一个模型 \\
+维护 & 更新文本文件 & 在新数据上重新训练 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+实践中，这两种方法是互补的：微调提供\emph{基础能力}（遵循指令、工具使用格式、推理能力），而技能则在运行时叠加于其上，提供\emph{任务特定的专业能力}。

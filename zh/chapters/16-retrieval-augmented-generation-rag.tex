@@ -1,0 +1,1405 @@
+\chapter{检索增强生成（RAG）}
+\label{retrieval-augmented-generation-rag}
+
+检索增强生成（Retrieval-Augmented Generation，RAG）~\cite{lewis2020retrieval} 已经成为生产环境中部署大语言模型时最具实际影响力的技术之一。RAG 不再只依赖训练期间编码在模型权重中的知识，而是为 LLM 配备一个动态、可更新的外部记忆，使其能够在大量知识密集型任务中给出准确、有依据、可验证的响应。
+
+\section{动机与问题陈述}
+\label{motivation-and-problem-statement}
+
+\begin{keybox}[为什么 LLM 需要外部知识]
+大语言模型以\emph{参数化}方式存储知识，也就是在训练期间将知识压缩进数十亿个权重。这带来三个根本限制：
+
+\begin{enumerate}
+  \item \textbf{幻觉}: 当问题超出模型可靠知识边界时，模型会自信地生成听起来合理但事实错误的陈述。
+  \item \textbf{知识陈旧}: 训练数据有截止日期；模型无法知道训练后发生的事件、新论文或产品更新。
+  \item \textbf{领域专属性}: 通用模型缺乏对私有代码库、内部文档、专门法规或企业数据的深入了解。
+\end{enumerate}
+\end{keybox}
+
+\subsection{参数化知识 vs.~非参数化知识}
+\label{parametric-vs.-non-parametric-knowledge}
+
+我们可以形式化地区分这两类知识来源。令 $\mathcal{M}_\theta$ 表示参数为 $\theta$ 的语言模型，令外部文档语料库为：
+\[
+\mathcal{D} = \{d_1, d_2, \ldots, d_N\}
+\]
+在每种范式下，给定查询 $q$ 生成答案 $a$ 的概率为：
+
+\begin{align}
+  P_{\text{parametric}}(a \mid q) &= P_{\mathcal{M}_\theta}(a \mid q) \\[6pt]
+  P_{\text{RAG}}(a \mid q, \mathcal{D}) &= \sum_{d \in \mathcal{D}} P_{\mathcal{M}_\theta}(a \mid q, d)\,
+    P_{\text{ret}}(d \mid q, \mathcal{D})
+\end{align}
+
+其中 $P_{\text{ret}}(d \mid q, \mathcal{D})$ 是文档上的检索分布。RAG 会对检索到的证据做边缘化（即在所有文档上求和），让生成建立在非参数化知识之上。
+
+\begin{intuitionbox}[图书馆类比]
+可以把参数化 LLM 想象成一位博览群书、却已毕业多年的学者：他脑子里装着一整座图书馆，但记忆早已停在毕业那一刻。RAG 相当于给这位学者发了一张借书证---他可以实时查阅资料、标注出处，遇到拿不准的地方就去翻原始文献核对，而不是凭记忆硬猜。
+\end{intuitionbox}
+
+\subsection{何时使用 RAG、微调或长上下文}
+\label{when-to-use-rag-vs.-fine-tuning-vs.-long-context}
+
+\begin{table}[ht!]
+\centering
+\caption{决策指南：RAG vs.~微调 vs.~长上下文}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lp{3cm}p{3.2cm}p{3.2cm}p{3.5cm}@{}}
+\toprule
+\textbf{标准} & \textbf{RAG} & \textbf{微调} & \textbf{长上下文} & \textbf{RAG + FT} \\
+\midrule
+知识频繁更新 & \checkmark{} & $\times$ & $\times$ & \checkmark{} \\
+需要引用 / 依据 & \checkmark{} & $\times$ & \checkmark{} & \checkmark{} \\
+私有大型语料库 & \checkmark{} & $\times$ & $\times$ & \checkmark{} \\
+适配风格 / 格式 & $\times$ & \checkmark{} & $\times$ & \checkmark{} \\
+教授新的推理能力 & $\times$ & \checkmark{} & $\times$ & \checkmark{} \\
+语料库能放入上下文窗口 & $\times$ & $\times$ & \checkmark{} & $\times$ \\
+要求低延迟 & $\times$ & \checkmark{} & $\times$ & $\times$ \\
+\bottomrule
+\end{tabular}
+}
+\end{table}
+
+\begin{warningbox}[常见误解]
+RAG \emph{不是}微调的替代品。微调教模型\emph{如何}推理和回应；RAG 提供推理所需的\emph{内容}。二者是互补的。相比基础模型，一个经过良好指令微调、善于遵循指令的模型，能更有效地利用检索到的上下文。
+\end{warningbox}
+
+\section{核心 RAG 架构}
+\label{core-rag-architecture}
+
+标准 RAG 系统由两个阶段组成：处理并存储文档的\textbf{离线索引流程}，以及服务查询的\textbf{在线检索-生成流程}。
+
+\subsection{完整流程图}
+\label{full-pipeline-diagram}
+
+\begin{figure}[ht!]
+\centering
+\includegraphics[width=\textwidth]{figures/fig_050_rag_arch.png}
+\caption{端到端 RAG 架构。离线流程（蓝色）对文档进行一次索引；在线流程（绿色/橙色）在模型推理时服务每个查询。}
+\label{fig:rag_arch}
+\end{figure}
+
+\subsection{索引流程}
+\label{indexing-pipeline}
+
+\paragraph{文档加载。}
+\label{document-loading.}
+
+文档会以异构格式进入系统（PDF、HTML、Markdown、DOCX、代码）。加载器提取干净文本并保留元数据（来源 URL、页码、章节标题、时间戳），这些元数据会与嵌入一起存储，用于过滤和引用。
+
+\paragraph{分块。}
+\label{chunking.}
+
+长文档必须拆分成文本块，使其既能放入 embedding 模型的上下文窗口（通常为 512 个 token），又保持语义连贯。分块（chunking）策略是 RAG 系统设计中影响最大的决策之一（见第~\ref{sec:chunking} 节）。
+
+\paragraph{嵌入。}
+\label{embedding.}
+
+每个文本块 $c_i$ 都会使用 embedding 模型 $f_\phi$ 编码为稠密向量 $\mathbf{e}_i = f_\phi(c_i) \in \mathbb{R}^d$。这些向量会与原始文本和元数据一起存入向量数据库（vector database）。
+
+\subsection{检索}
+\label{retrieval}
+
+给定查询 $q$，检索步骤会将其编码为 $\mathbf{q} = f_\phi(q)$，并通过余弦相似度找出最相似的 $k$ 个文本块：
+
+\begin{equation}
+  \text{sim}(\mathbf{q}, \mathbf{e}_i) = \frac{\mathbf{q} \cdot \mathbf{e}_i}{\|\mathbf{q}\|\,\|\mathbf{e}_i\|}
+\end{equation}
+
+top-$k$ 文本块 $\mathcal{C}_k = \{c_{(1)}, \ldots, c_{(k)}\}$ 会作为上下文返回。
+
+\subsection{生成}
+\label{generation}
+
+检索到的文本块会被注入 prompt 模板：
+
+\begin{lstlisting}[style=pythonstyle, caption={标准 RAG prompt 模板}]
+SYSTEM_PROMPT = """You are a helpful assistant. Answer the question using ONLY
+the provided context. If the context does not contain enough information,
+say so explicitly. Cite your sources using [Doc N] notation."""
+
+def build_rag_prompt(query: str, chunks: list[dict]) -> str:
+    context_str = "\n\n".join(
+        f"[Doc {i+1}] (Source: {c['source']}, Page: {c.get('page','N/A')})\n{c['text']}"
+        for i, c in enumerate(chunks)
+    )
+    return f"""{SYSTEM_PROMPT}
+
+Context:
+{context_str}
+
+Question: {query}
+
+Answer:"""
+\end{lstlisting}
+
+\section{检索方法}
+\label{retrieval-methods}
+
+\subsection{稀疏检索：BM25 与 TF-IDF}
+\label{sparse-retrieval-bm25-and-tf-idf}
+
+稀疏检索方法将文档和查询表示为词表上的高维稀疏向量。给定查询 $q$ 及其词项 $t_1, \ldots, t_n$，文档 $d$ 的经典 BM25 打分函数~\cite{robertson2009probabilistic} 为：
+
+\begin{equation}
+  \text{BM25}(d, q) = \sum_{i=1}^{n} \text{IDF}(t_i) \cdot
+    \frac{f(t_i, d) \cdot (k_1 + 1)}{f(t_i, d) + k_1 \cdot \left(1 - b + b \cdot \frac{|d|}{\text{avgdl}}\right)}
+\end{equation}
+
+其中 $f(t_i, d)$ 是词频，$|d|$ 是文档长度，$\text{avgdl}$ 是平均文档长度，$k_1 \in [1.2, 2.0]$ 和 $b = 0.75$ 是调节参数。
+
+\begin{keybox}[稀疏检索仍然占优的场景]
+\begin{itemize}
+  \item \textbf{精确关键词匹配}: 产品代码、错误代码、专有名词、稀有术语
+  \item \textbf{低资源领域}: 没有足够训练数据来训练稠密模型
+  \item \textbf{可解释性}: 容易调试为什么某个文档被检索到
+  \item \textbf{速度}: 不需要 GPU；可借助倒排索引扩展到数十亿文档
+  \item \textbf{词表外术语}: embedding 训练期间未见过的新术语
+\end{itemize}
+\end{keybox}
+
+\subsection{稠密检索：DPR}
+\label{dense-retrieval-dpr}
+
+稠密段落检索（Dense Passage Retrieval，DPR）~\cite{karpukhin2020dense} 使用两个独立的基于 BERT 的编码器---\emph{查询编码器} $E_Q$ 和\emph{段落编码器} $E_P$---并用对比损失训练，使相关查询-段落对在 embedding 空间中彼此接近。
+
+\paragraph{双编码器架构。}
+\label{bi-encoder-architecture.}
+
+\begin{equation}
+  \text{sim}(q, p) = E_Q(q)^\top E_P(p)
+\end{equation}
+
+\paragraph{使用批内负样本训练。}
+\label{training-with-in-batch-negatives.}
+
+给定一个包含 $B$ 个查询-段落对 $\{(q_i, p_i^+)\}_{i=1}^B$ 的批次，对比损失会把批次中的所有其他段落都当作负样本：
+
+\begin{equation}
+  \mathcal{L}_{\text{DPR}} = -\frac{1}{B} \sum_{i=1}^{B}
+    \log \frac{\exp\!\left(E_Q(q_i)^\top E_P(p_i^+) / \tau\right)}
+              {\sum_{j=1}^{B} \exp\!\left(E_Q(q_i)^\top E_P(p_j) / \tau\right)}
+\end{equation}
+
+其中 $\tau$ 是温度超参数。难负样本（词面相似但语义无关的段落）对于训练强检索器（retriever）至关重要。
+
+\paragraph{近似最近邻搜索。}
+\label{approximate-nearest-neighbor-search.}
+
+在大规模场景下，对数百万个 embedding 做穷举搜索不可行。FAISS~\cite{johnson2019billion}（Facebook AI Similarity Search）通过以下方式提供高效的近似最近邻（ANN）搜索：
+
+\begin{itemize}
+  \item \textbf{IVF（Inverted File Index）}: 将向量聚类到 Voronoi 单元中；只搜索邻近单元
+  \item \textbf{HNSW（Hierarchical Navigable Small World）}~\cite{malkov2018efficient}: 基于图的索引，搜索复杂度为 $O(\log N)$
+  \item \textbf{PQ（Product Quantization）}: 压缩向量以降低内存占用
+\end{itemize}
+
+\subsection{使用 Reciprocal Rank Fusion 的混合检索}
+\label{hybrid-retrieval-with-reciprocal-rank-fusion}
+
+混合检索结合稀疏分数和稠密分数。一个简单的线性组合是：
+\begin{equation}
+  s_{\text{hybrid}}(d, q) = \alpha \cdot s_{\text{dense}}(d, q) + (1-\alpha) \cdot s_{\text{sparse}}(d, q)
+\end{equation}
+
+不过，不同系统的分数不能直接比较。\textbf{Reciprocal Rank Fusion（RRF）}~\cite{cormack2009reciprocal} 通过基于排名而不是分数来避免这个问题：
+
+\begin{equation}
+  \text{RRF}(d) = \sum_{r \in \mathcal{R}} \frac{1}{k + \text{rank}_r(d)}
+\label{eq:rrf}
+\end{equation}
+
+其中 $\mathcal{R}$ 是排序列表集合（例如 BM25 排名和稠密排名），$\text{rank}_r(d)$ 是文档 $d$ 在列表 $r$ 中的排名，$k = 60$ 是平滑常数，用来抑制排名最靠前的文档在融合中占据过大权重。
+
+\begin{examplebox}[RRF 计算]
+假设 BM25 将文档 $d$ 排在第 3 位，稠密检索将其排在第 7 位。当 $k = 60$ 时：
+\[
+\text{RRF}(d) = \frac{1}{60 + 3} + \frac{1}{60 + 7} = \frac{1}{63} + \frac{1}{67} \approx 0.0159 + 0.0149 = 0.0308
+\]
+ 一个在两个列表中都排第 1 的文档得分为 $\frac{1}{61} + \frac{1}{61} \approx 0.0328$。
+\end{examplebox}
+
+\subsection{学习式稀疏检索：SPLADE 与 SPLADEv2}
+\label{learned-sparse-retrieval-splade-and-spladev2}
+
+\begin{intuitionbox}[为什么需要 SPLADE？]
+传统稀疏检索（BM25）依赖精确词面匹配 --- 当查询使用 ``car'' 而文档使用 ``automobile'' 时，它会失效。稠密检索（DPR）能捕捉语义，但会失去可解释性，在查询时需要 GPU，并且会产生大型索引。\textbf{SPLADE} 兼具两者优点：稀疏向量（像 BM25 一样可用快速倒排索引查询）加上学习到的语义扩展（像稠密模型一样处理同义词和相关概念）。
+\end{intuitionbox}
+
+\paragraph{SPLADE（v1）--- 核心思想。}
+\label{splade-v1-core-idea.}
+
+SPLADE（Sparse Lexical and Expansion Model）~\cite{formal2021splade} 使用预训练遮蔽语言模型（例如 BERT/DistilBERT）为每个文档或查询在\emph{整个词表}上生成一个稀疏向量。它的巧妙之处在于：MLM head 本就清楚文本中每个位置上哪些词在语义上相关，SPLADE 正是把这份现成的知识转用为词项的重要性权重。
+
+\paragraph{架构。}
+\label{ch16-architecture.}
+
+给定输入文本 $x = [x_1, \ldots, x_n]$：
+
+\begin{enumerate}
+  \item 通过 transformer 编码器，并经由 MLM head 得到上下文化表示 $\mathbf{H} \in \mathbb{R}^{n \times |\mathcal{V}|}$
+  \item 跨位置聚合并应用饱和激活：
+\end{enumerate}
+
+\begin{equation}
+  w_t(x) = \log\!\left(1 + \text{ReLU}\!\left(\max_{i \in [1,n]} \mathbf{H}_i[t]\right)\right)
+\end{equation}
+
+其中 $\mathbf{H}_i[t]$ 是词表 token $t$ 在输入位置 $i$ 上的 MLM logit。
+
+\begin{itemize}
+  \item $\log(1 + \cdot)$ 饱和项防止任何单个词项占主导（类似 BM25 中的 TF 饱和）
+  \item ReLU 确保稀疏性 --- 大多数词表项的权重为零
+  \item 跨位置的 $\max$ pooling 捕捉文本中任何位置对每个词项给出的最强信号
+  \item \textbf{扩展}: 即使 token \emph{没有出现在}原文中，也可能获得非零权重（例如关于 ``neural networks'' 的文档可能会给 ``deep learning''、``AI''、``backpropagation'' 分配权重）
+\end{itemize}
+
+\paragraph{打分。}
+\label{scoring.}
+
+查询和文档分别映射到稀疏向量 $\mathbf{w}^q, \mathbf{w}^d \in \mathbb{R}^{|\mathcal{V}|}$。相关性分数就是简单的点积：
+\begin{equation}
+  s(q, d) = \sum_{t \in \mathcal{V}} w_t^q \cdot w_t^d
+\end{equation}
+
+由于两个向量都是稀疏的（通常在 30K 词表中只有 20--200 个非零项），因此可以用标准倒排索引（Lucene、Anserini）高效计算，查询时不需要 GPU。
+
+\paragraph{训练。}
+\label{training.}
+
+SPLADE 使用对比学习训练（批内负样本 + 难负样本），并加入两个正则化项：
+
+\begin{equation}
+  \mathcal{L} = \mathcal{L}_{\text{contrastive}} + \lambda_q \|\mathbf{w}^q\|_1 + \lambda_d \|\mathbf{w}^d\|_1
+\end{equation}
+
+查询和文档表示上的 $L_1$ 惩罚鼓励稀疏性；没有它们，模型会学到稠密表示，从而违背该方法的目的。
+
+\paragraph{SPLADEv2 --- 关键改进。}
+\label{spladev2-key-improvements.}
+
+SPLADEv2~\cite{formal2021spladev2} 引入了多项改进，显著提升效率和效果：
+
+\begin{enumerate}
+  \item \textbf{来自 cross-encoder 的蒸馏}: SPLADEv2 不只基于二元相关性标签训练，而是使用 cross-encoder 教师模型（例如 MonoT5~\cite{nogueira2020document}）提供软相关性分数。这带来更丰富的训练信号：
+\begin{equation}
+    \mathcal{L}_{\text{distill}} = \text{KL}\!\left(\sigma(s_{\text{student}}) \,\|\, \sigma(s_{\text{teacher}})\right)
+\end{equation}
+  \item \textbf{独立的查询/文档编码器}: SPLADEv2 对查询和文档使用不同的稀疏性目标。查询被鼓励\emph{更稀疏}（查询更快），而文档可以稍微更稠密（离线预计算）：
+\begin{equation}
+    \lambda_q > \lambda_d \quad \text{(e.g., } \lambda_q = 3 \times 10^{-4},\; \lambda_d = 1 \times 10^{-4}\text{)}
+\end{equation}
+  \item \textbf{FLOPS 正则化}: SPLADEv2 不使用简单的 $L_1$，而是引入一个 FLOPS 感知正则项，直接惩罚期望检索成本：
+\begin{equation}
+    \mathcal{L}_{\text{FLOPS}} = \sum_{t \in \mathcal{V}} \left(\overline{a}_t^q\right)^2 + \sum_{t \in \mathcal{V}} \left(\overline{a}_t^d\right)^2
+\end{equation}
+ 其中 $\overline{a}_t$ 是一个批次中词项 $t$ 的平均激活。这会惩罚对很多文档都非零的词项（posting list 很长 = 检索慢）。
+  \item \textbf{高效主干}: 使用 DistilBERT（66M 参数）替代 BERT-base（110M），在质量损失很小的情况下将编码时间减半。
+\end{enumerate}
+
+\begin{keybox}[SPLADE vs. SPLADEv2 对比]
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lll@{}}
+\toprule
+\textbf{方面} & \textbf{SPLADE（v1）} & \textbf{SPLADEv2} \\
+\midrule
+训练信号 & 二元相关性 + 难负样本 & Cross-encoder 蒸馏 \\
+稀疏性控制 & $L_1$ 正则化 & FLOPS 感知正则化 \\
+查询/文档对称性 & 相同编码器，相同 $\lambda$ & 非对称（查询更稀疏） \\
+主干 & BERT-base（110M） & DistilBERT（66M） \\
+MRR@10（MS MARCO~\cite{bajaj2016msmarco}） & 34.0 & 36.8 \\
+文档平均非零词项 & $\sim$200 & $\sim$120（稀疏 40\%） \\
+\bottomrule
+\end{tabular}}
+\end{keybox}
+
+\begin{intuitionbox}[何时使用 SPLADE]
+\begin{itemize}
+  \item \textbf{使用 SPLADE/v2 的场景}: 你需要查询时不依赖 GPU 的语义检索，基础设施已经有倒排索引（Elasticsearch、Lucene），或者需要可解释的相关性分数（可以检查哪些扩展词项匹配）。
+  \item \textbf{更适合稠密检索的场景}: 你有用于查询编码的 GPU 预算，需要多语言支持（稠密模型迁移更好），或者查询非常短（1--2 个词，扩展帮助较小）。
+  \item \textbf{最佳实践}: 将 SPLADEv2 作为第一阶段检索器 + cross-encoder 重排序器（reranker）处理 top-$k$。这能以更低延迟达到或超过稠密检索流程。
+\end{itemize}
+\end{intuitionbox}
+
+\subsection{ColBERT：后期交互}
+\label{colbert-late-interaction}
+
+ColBERT~\cite{khattab2020colbert} 将查询和文档编码成 token 级 embedding 的\emph{集合}，并使用 \emph{MaxSim} 算子打分：
+
+\begin{equation}
+  s(q, d) = \sum_{i \in |\mathbf{q}|} \max_{j \in |\mathbf{d}|} \mathbf{q}_i^\top \mathbf{d}_j
+\label{eq:colbert}
+\end{equation}
+
+这种后期交互机制比单向量双编码器更有表达力，同时比 cross-encoder 快得多，因为文档 embedding 是离线预计算的。
+
+\paragraph{架构。}
+\label{architecture.-1}
+
+查询编码器 $E_Q$ 和文档编码器 $E_D$ 都是基于 BERT 的模型，生成\emph{逐 token} embedding（而不是单个 [CLS] 向量）。每个 token embedding 都通过线性层投影到较低维度（通常为 128）：
+\begin{align}
+  \mathbf{q}_i &= \text{Linear}(E_Q(q)_i) \in \mathbb{R}^{128}, \quad i = 1, \ldots, |q| \\
+  \mathbf{d}_j &= \text{Linear}(E_D(d)_j) \in \mathbb{R}^{128}, \quad j = 1, \ldots, |d|
+\end{align}
+
+\paragraph{训练。}
+\label{training.-1}
+
+ColBERT 使用正负段落上的 pairwise softmax 交叉熵损失训练。给定查询 $q$、正段落 $d^+$ 和一组负段落 $\{d^-_1, \ldots, d^-_N\}$：
+
+\begin{equation}
+  \mathcal{L}_{\text{ColBERT}} = -\log \frac{\exp(s(q, d^+))}{\exp(s(q, d^+)) + \sum_{k=1}^{N} \exp(s(q, d^-_k))}
+\end{equation}
+
+其中 $s(q, d)$ 是公式~\ref{eq:colbert} 中的 MaxSim 分数。负样本来源包括：
+
+\begin{itemize}
+  \item \textbf{批内负样本}: 同一训练批次中的其他段落（免费且数量充足）
+  \item \textbf{难负样本}: 由 BM25 检索出的词面相似但语义无关的段落（对质量影响最大）
+  \item \textbf{蒸馏负样本}（ColBERTv2~\cite{santhanam2022colbertv2}）: 使用 cross-encoder 教师模型挖掘最难负样本，并将其分数蒸馏到 ColBERT 中
+\end{itemize}
+
+\paragraph{索引与服务。}
+\label{indexing-and-serving.}
+
+索引时，所有文档 token embedding 都会预计算并存储（ColBERTv2 中可选使用残差量化压缩）。查询时，只实时编码查询 token，然后将 MaxSim 与已存储的文档 embedding 计算匹配。这种分离带来：
+
+\begin{itemize}
+  \item \textbf{离线文档编码}: 编码一次，服务多次查询
+  \item \textbf{PLAID 索引} \cite{santhanam2022colbertv2}: 对文档 embedding 聚类，使用质心进行初始候选检索，然后只在候选上计算精确 MaxSim，从而将延迟降低 5--10$\times$
+  \item \textbf{索引大小}: 每个文档 $|d| \times 128$ 个浮点数（大于单向量方法，但可通过量化压缩到约 $\sim$2 字节/维）
+\end{itemize}
+
+\subsection{检索方法对比}
+\label{retrieval-method-comparison}
+
+\begin{table}[ht!]
+\centering
+\caption{检索方法在关键维度上的对比}
+\label{tab:retrieval_methods}
+{\footnotesize
+\begin{tabular}{@{}llllll@{}}
+\toprule
+\textbf{方法} & \textbf{延迟} & \textbf{准确率} & \textbf{索引大小} & \textbf{GPU} & \textbf{最适合} \\
+\midrule
+TF-IDF \cite{sparckjones1972idf} & 极低 & 低 & 小 & 否 & 基线、精确匹配 \\
+BM25 \cite{robertson2009probabilistic} & 极低 & 中 & 小 & 否 & 关键词搜索、稀有术语 \\
+DPR / 双编码器 \cite{karpukhin2020dense} & 低 & 高 & 大 & 是 & 语义相似度 \\
+SPLADE \cite{formal2021splade} & 低 & 高 & 中 & 是 & 混合准确率 + 速度 \\
+ColBERT \cite{khattab2020colbert} & 中 & 很高 & 很大 & 是 & 高准确率检索 \\
+Cross-encoder \cite{nogueira2019passage} & 高 & 最高 & N/A & 是 & 对 top-$k$ 重排序 \\
+Hybrid（RRF） \cite{cormack2009reciprocal} & 低 & 很高 & 大 & 是 & 生产系统 \\
+\bottomrule
+\end{tabular}
+}
+\end{table}
+
+\section{分块策略}
+\label{sec:chunking}
+
+分块是将文档切分为片段的过程，这些片段需要（1）足够小，能够放入 embedding 模型的上下文窗口，（2）语义连贯，（3）在被单独检索出来时包含足够有用的上下文。
+
+\subsection{带重叠的固定大小分块}
+\label{fixed-size-chunking-with-overlap}
+
+最简单的策略是：每 $W$ 个 token 切分一次，相邻文本块之间保留 $O$ 个 token 的重叠。
+
+\begin{lstlisting}[style=pythonstyle, caption={带重叠的固定大小分块}]
+from langchain.text_splitter import RecursiveCharacterTextSplitter
+
+splitter = RecursiveCharacterTextSplitter(
+    chunk_size=512,       # tokens per chunk
+    chunk_overlap=64,     # overlap to preserve context across boundaries
+    length_function=len,
+    separators=["\n\n", "\n", ". ", " ", ""]
+)
+chunks = splitter.split_documents(documents)
+\end{lstlisting}
+
+\textbf{重叠公式}: 对长度为 $L$ 个 token 的文档，文本块数量为：
+\begin{equation}
+  N_{\text{chunks}} = \left\lceil \frac{L - O}{W - O} \right\rceil
+\end{equation}
+
+\subsection{语义分块}
+\label{semantic-chunking}
+
+语义分块不会按固定间隔切分，而是通过度量连续句子之间的 embedding 相似度来检测\emph{主题边界}并在此处切分：
+
+\begin{lstlisting}[style=pythonstyle, caption={通过 embedding 相似度进行语义分块}]
+from langchain_experimental.text_splitter import SemanticChunker
+from langchain_openai import OpenAIEmbeddings
+
+chunker = SemanticChunker(
+    embeddings=OpenAIEmbeddings(),
+    breakpoint_threshold_type="percentile",  # or "standard_deviation"
+    breakpoint_threshold_amount=95,          # split at top 5% dissimilarity
+)
+chunks = chunker.split_documents(documents)
+\end{lstlisting}
+
+\subsection{感知文档结构的分块}
+\label{document-structure-aware-chunking}
+
+对于结构化文档（Markdown、HTML、代码），应按自然边界切分：
+
+\begin{itemize}
+  \item \textbf{Markdown}: 在 \texttt{\#\#} 标题处切分，同时保留章节上下文
+  \item \textbf{HTML}: 在 \texttt{<section>}、\texttt{<article>}、\texttt{<p>} 标签处切分
+  \item \textbf{代码}: 在函数/类定义处切分，并在每个文本块中保留 import
+  \item \textbf{表格}: 将整张表作为单个文本块；绝不在行中间切分
+\end{itemize}
+
+\subsection{父子分块}
+\label{parent-child-chunking}
+
+这是一种强大的模式，它将检索粒度与生成上下文解耦：
+
+\begin{enumerate}
+  \item \textbf{索引较小的子文本块}（例如 128 个 token），用于精确检索
+  \item \textbf{向 LLM 返回较大的父文本块}（例如 512 个 token），提供更丰富的上下文
+\end{enumerate}
+
+\begin{lstlisting}[style=pythonstyle, caption={使用 LangChain 进行父子分块}]
+from langchain.retrievers import ParentDocumentRetriever
+from langchain.storage import InMemoryStore
+from langchain.text_splitter import RecursiveCharacterTextSplitter
+
+parent_splitter = RecursiveCharacterTextSplitter(chunk_size=2000)
+child_splitter  = RecursiveCharacterTextSplitter(chunk_size=400)
+
+retriever = ParentDocumentRetriever(
+    vectorstore=vectorstore,
+    docstore=InMemoryStore(),
+    child_splitter=child_splitter,
+    parent_splitter=parent_splitter,
+)
+retriever.add_documents(documents)
+\end{lstlisting}
+
+\subsection{文本块大小的经验准则}
+\label{empirical-guidelines-for-chunk-size}
+
+\begin{table}[ht!]
+\centering
+\caption{按用例推荐的文本块大小}
+\begin{tabular}{@{}lll@{}}
+\toprule
+\textbf{用例} & \textbf{推荐文本块大小} & \textbf{重叠} \\
+\midrule
+事实型问答（精确事实） & 128--256 tokens & 20--32 tokens \\
+摘要 / 综合 & 512--1024 tokens & 64--128 tokens \\
+代码检索 & 完整函数 & 无 \\
+法律 / 监管文档 & 段落级 & 1 句话 \\
+对话 / 聊天 & 256--512 tokens & 32--64 tokens \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{高级 RAG 模式}
+\label{advanced-rag-patterns}
+
+\subsection{查询转换}
+\label{query-transformation}
+
+原始用户查询往往含糊、过短，或者与文档语言匹配较差。查询转换技术会在搜索步骤之前改进检索。
+
+\paragraph{HyDE（Hypothetical Document Embeddings）~\cite{gao2022precise}。}
+\label{hyde-hypothetical-document-embeddings-.}
+
+不是直接对查询做 embedding，而是先生成一个\emph{假设答案}，再对它做 embedding：
+
+\begin{equation}
+  \hat{d} = \text{LLM}(q), \quad \mathbf{e}_{\text{query}} = f_\phi(\hat{d})
+\end{equation}
+
+背后的直觉是：假设答案与真实文档采用相近的语言风格，从而缩小查询和文档之间的分布落差。
+
+\paragraph{Step-Back Prompting。}
+\label{step-back-prompting.}
+
+对于具体问题，先生成一个更一般的 ``step-back'' 问题，同时检索原问题和 step-back 问题，并合并上下文。例如：``What is the boiling point of ethanol at 2 atm?'' $\to$ step-back: ``What factors affect the boiling point of liquids?''
+
+\paragraph{多查询生成。}
+\label{multi-query-generation.}
+
+生成 $M$ 个多样化的查询改写，分别检索，然后合并结果：
+
+\begin{lstlisting}[style=pythonstyle, caption={多查询检索}]
+from langchain.retrievers.multi_query import MultiQueryRetriever
+from langchain_openai import ChatOpenAI
+
+retriever = MultiQueryRetriever.from_llm(
+    retriever=vectorstore.as_retriever(search_kwargs={"k": 5}),
+    llm=ChatOpenAI(temperature=0.7),
+    include_original=True,   # also retrieve for original query
+)
+# Internally generates 3 query variants, retrieves for each, deduplicates
+docs = retriever.get_relevant_documents(query)
+\end{lstlisting}
+
+\subsection{重排序}
+\label{re-ranking}
+
+在初始检索得到 top-$k$ 候选后，\emph{cross-encoder} 重排序器会把查询和文档拼在一起联合编码、让二者在注意力中相互交互，从而为每个查询-文档对算出准确得多的相关性分数，代价是更高的延迟：
+
+\begin{equation}
+  s_{\text{cross}}(q, d) = \text{CrossEncoder}([q; d])
+\end{equation}
+
+Cross-encoder 不能用于第一阶段检索（没有预计算的文档 embedding），但非常适合对小候选集重排序（通常 $k = 20$--$100$）。
+
+\begin{lstlisting}[style=pythonstyle, caption={使用 BGE 的 cross-encoder 重排序}]
+from sentence_transformers import CrossEncoder
+
+reranker = CrossEncoder("BAAI/bge-reranker-large")
+
+def rerank(query: str, docs: list[str], top_n: int = 5) -> list[str]:
+    pairs = [(query, doc) for doc in docs]
+    scores = reranker.predict(pairs)
+    ranked = sorted(zip(scores, docs), reverse=True)
+    return [doc for _, doc in ranked[:top_n]]
+\end{lstlisting}
+
+\subsection{上下文压缩}
+\label{contextual-compression}
+
+检索到的文本块通常在相关段落周围包含无关句子。上下文压缩会使用 LLM 只抽取相关部分：
+
+\begin{lstlisting}[style=pythonstyle, caption={基于 LLM 的上下文压缩}]
+from langchain.retrievers import ContextualCompressionRetriever
+from langchain.retrievers.document_compressors import LLMChainExtractor
+
+compressor = LLMChainExtractor.from_llm(llm)
+compression_retriever = ContextualCompressionRetriever(
+    base_compressor=compressor,
+    base_retriever=vectorstore.as_retriever()
+)
+compressed_docs = compression_retriever.get_relevant_documents(query)
+\end{lstlisting}
+
+\subsection{Self-RAG}
+\label{self-rag}
+
+Self-RAG~\cite{asai2023selfrag} 训练单个模型来（1）决定\emph{是否}检索，（2）在有检索或无检索的情况下生成，（3）使用特殊反思 token \emph{批判}自己的输出：
+
+\begin{itemize}
+  \item \texttt{[Retrieve]}: 模型是否应该检索更多段落？
+  \item \texttt{[IsRel]}: 检索到的段落是否与查询相关？
+  \item \texttt{[IsSup]}: 生成的陈述是否由检索到的段落推出？
+  \item \texttt{[IsUse]}: 整体响应是否有用？
+\end{itemize}
+
+模型以端到端方式训练，在生成响应的同时预测这些 token，从而对检索和自我评分进行细粒度控制。
+
+\subsection{CRAG：纠错式 RAG}
+\label{crag-corrective-rag}
+
+CRAG~\cite{yan2024crag} 增加一个\emph{检索评估器}，对检索到的文档评分并触发纠正动作：
+
+\begin{enumerate}
+  \item 检索 top-$k$ 文档
+  \item 为每个文档评分：\textbf{正确} / \textbf{含糊} / \textbf{错误}
+  \item 如果所有文档都错误或含糊 $\to$ 回退到 Web 搜索
+  \item 如果部分文档正确 $\to$ 使用知识精炼（剔除无关句子）
+  \item 基于精炼后的上下文生成答案
+\end{enumerate}
+
+\subsection{Adaptive RAG}
+\label{adaptive-rag}
+
+Adaptive RAG~\cite{jeong2024adaptive} 根据预测复杂度将查询路由到不同检索策略：
+
+\begin{itemize}
+  \item \textbf{不检索}: 模型可以从参数中回答的简单事实查询
+  \item \textbf{单步 RAG}: 面向中等难度查询的标准检索后生成
+  \item \textbf{多步 RAG}: 面向复杂多跳问题的迭代检索
+\end{itemize}
+
+一个用查询复杂度标签训练的轻量分类器会为每个传入查询选择路径。
+
+\subsection{Graph RAG}
+\label{graph-rag}
+
+Microsoft 的 Graph RAG~\cite{edge2024local} 从文档语料库构建\emph{知识图谱}，并使用社区发现生成分层摘要：
+
+\begin{enumerate}
+  \item \textbf{实体抽取}: LLM 从每个文本块中抽取实体和关系
+  \item \textbf{图构建}: 构建图 $G = (V, E)$，其中节点是实体，边是关系
+  \item \textbf{社区发现}: 应用 Leiden 算法，在多个分辨率上寻找社区
+  \item \textbf{社区摘要}: LLM 为每个社区生成摘要
+  \item \textbf{查询}: 对全局查询，在社区摘要上做 map-reduce；对局部查询，使用标准向量搜索
+\end{enumerate}
+
+\begin{keybox}[何时使用 Graph RAG]
+Graph RAG 擅长需要跨大量文档综合信息的\emph{全局}查询（``What are the main themes in this corpus?''），但构建和维护成本高。标准 RAG 更适合\emph{局部}查询（``What did document X say about topic Y?''）。
+\end{keybox}
+
+\subsection{RAG-Fusion}
+\label{rag-fusion}
+
+RAG-Fusion~\cite{rackauckas2023ragfusion} 从原始查询生成多个搜索查询，分别检索，并使用 RRF（公式~\ref{eq:rrf}）融合排序列表：
+
+\begin{lstlisting}[style=pythonstyle, caption={使用 RRF 的 RAG-Fusion}]
+def reciprocal_rank_fusion(ranked_lists: list[list[str]], k: int = 60) -> list[str]:
+    """Fuse multiple ranked document lists using RRF."""
+    scores: dict[str, float] = {}
+    for ranked in ranked_lists:
+        for rank, doc_id in enumerate(ranked, start=1):
+            scores[doc_id] = scores.get(doc_id, 0.0) + 1.0 / (k + rank)
+    return sorted(scores, key=scores.get, reverse=True)
+
+def rag_fusion(query: str, retriever, llm, n_queries: int = 4) -> str:
+    # Step 1: Generate query variants
+    variants = generate_query_variants(query, llm, n=n_queries)
+    # Step 2: Retrieve for each variant
+    all_ranked = [retriever.retrieve(q) for q in [query] + variants]
+    # Step 3: Fuse with RRF
+    fused_docs = reciprocal_rank_fusion(all_ranked)
+    # Step 4: Generate answer
+    return generate_answer(query, fused_docs[:5], llm)
+\end{lstlisting}
+
+\section{高效 RAG 解码：REFRAG}
+\label{efficient-rag-decoding-refrag}
+
+RAG 的一个实际瓶颈是\emph{解码延迟}：拼接进 LLM 上下文的检索段落通常很长，但只有少量内容相关，从而增加首 token 延迟（TTFT）和 KV cache 内存。REFRAG \cite{lin2025refrag} 注意到一个现象：检索回来的段落彼此独立（它们是在重排序阶段经过多样化或去重后挑出来的），因此注意力模式呈\emph{块对角}结构---跨段落的注意力大多接近于零。这种稀疏性说明，解码时在 RAG 上下文上做的大部分计算其实都是多余的。
+
+\paragraph{Compress--Sense--Expand 框架。}
+\label{compresssenseexpand-framework.}
+
+REFRAG 通过三阶段解码策略利用这种结构：
+
+\begin{enumerate}
+  \item \textbf{Compress}: 用紧凑摘要（例如每个段落块的 mean-pooled keys/values）替代检索段落的完整 KV 表示，从而大幅降低内存。
+  \item \textbf{Sense}: 在每个解码步骤，对压缩表示执行轻量注意力，以识别哪些段落块与当前 token 相关。
+  \item \textbf{Expand}: 只为被选中的块重建完整 KV 条目，并在稀疏活跃集合上执行精确注意力。
+\end{enumerate}
+
+\paragraph{结果。}
+\label{refrag-results}
+
+在基于 LLaMA 的模型上，REFRAG 可实现最高 $30.85\times$ 的 TTFT 加速（相比已有稀疏注意力基线提升 $3.75\times$），且困惑度无损。它还在固定内存预算下将有效上下文长度扩展 $16\times$。这些收益在 RAG、多轮对话和长文档摘要任务中都成立。
+
+\begin{intuitionbox}[为什么 REFRAG 对智能体式 RAG 很重要]
+智能体式 RAG（第~\ref{sec:agentic_rag} 节）对每个查询都要\emph{多轮}检索，延迟会层层累加。像 REFRAG 这样的高效解码方法是不可或缺的基础设施：它们让每一轮的解码成本随上下文长度次线性增长，从而使迭代式的检索-推理-生成循环在大规模场景下依然可行。
+\end{intuitionbox}
+
+\section{智能体式 RAG}
+\label{sec:agentic_rag}
+
+\subsection{动机：静态 RAG 的局限}
+\label{motivation-limits-of-static-rag}
+
+标准 RAG 遵循固定的先检索后生成模式。它在以下场景中会失败：
+
+\begin{itemize}
+  \item \textbf{多跳问题}: ``Who founded the company that acquired OpenAI’s main competitor in 2023?'' 需要串联多次检索
+  \item \textbf{含糊查询}: 正确的检索策略取决于已经找到的内容
+  \item \textbf{异构来源}: 不同子问题需要不同知识库
+  \item \textbf{迭代式细化}: 初始检索可能揭示需要另一个查询
+\end{itemize}
+
+\begin{intuitionbox}[把 RAG 视为马尔可夫决策过程]
+智能体式 RAG 将检索表述为一个序贯决策问题。\emph{状态}是当前上下文（查询 + 到目前为止检索到的文档）；\emph{动作}包括检索、推理、生成和停止；\emph{奖励}是答案正确性。智能体学习何时检索以及检索什么的策略。
+\end{intuitionbox}
+
+\subsection{智能体式 RAG 架构}
+\label{agentic-rag-architecture}
+
+\begin{figure}[ht!]
+\centering
+\includegraphics[width=0.85\textwidth]{figures/fig_051_agentic_rag.png}
+\caption{智能体式 RAG 控制流。智能体会迭代地规划、检索、评估充分性，并在返回答案前自检依据。}
+\label{fig:agentic_rag}
+\end{figure}
+
+\subsection{多源路由}
+\label{multi-source-routing}
+
+智能体式 RAG 系统可以把不同的子查询路由到专门的知识源。道理很简单：不同类型的问题需要不同的检索后端---没有哪一个索引能在所有场景下都做到最好。
+
+\paragraph{为什么需要路由？}
+\label{why-route}
+
+考虑一个金融分析师助手处理四类查询：
+
+\begin{itemize}
+  \item ``What is our company’s PTO policy?'' $\rightarrow$ \textbf{向量数据库}（内部文档）
+  \item ``What did the Fed announce yesterday?'' $\rightarrow$ \textbf{Web 搜索}（实时）
+  \item ``Show Q3 revenue by region'' $\rightarrow$ \textbf{SQL 数据库}（结构化数据）
+  \item ``How does our auth middleware validate tokens?'' $\rightarrow$ \textbf{代码索引}（代码库）
+\end{itemize}
+
+从单一索引平铺检索的方法要么找不到答案，要么返回无关段落。路由会在检索开始前为对应子问题选择\emph{正确工具}。
+
+\paragraph{路由策略。}
+\label{routing-strategies.}
+
+主要有三种方法，复杂度逐步提高：
+
+\begin{enumerate}
+  \item \textbf{基于规则的路由。} 关键词触发（例如 SQL 关键词 $\rightarrow$ 数据库，URL 模式 $\rightarrow$ Web）。速度快且可解释，但对含糊查询很脆弱。
+  \item \textbf{基于分类器的路由。} 轻量模型（例如微调后的 BERT 分类器，或查询 embedding 上的逻辑回归）预测最佳来源。低延迟（$<$10 ms），并可基于路由日志训练，但需要标注数据。
+  \item \textbf{基于 LLM 的路由。} LLM 自身在结构化输出调用中决定来源（见下面的 Listing）。最灵活---能处理新的查询类型并解释其推理---但会增加一次 LLM 调用延迟。
+\end{enumerate}
+
+\begin{intuitionbox}[作为学习策略的路由器]
+多源路由在最简单形式下是一个\emph{分类}问题，在最丰富形式下是一个\emph{规划}问题。当把它视为 RL 策略时---其中状态是查询加对话历史，动作是来源选择（以及可选的查询重写），奖励是下游答案质量---路由器就可以通过策略梯度技术（第~\ref{ch:po-variants} 章）进行端到端优化。
+\end{intuitionbox}
+
+\paragraph{实践考虑。}
+\label{practical-considerations.}
+
+\begin{itemize}
+  \item \textbf{回退链}: 如果主来源返回低置信度结果，尝试次优来源。
+  \item \textbf{并行扇出}: 对含糊查询，同时从多个来源检索，并通过 Reciprocal Rank Fusion（表~\ref{tab:retrieval_methods}）融合结果。
+  \item \textbf{成本意识}: Web 搜索和 API 调用可能有金钱成本或速率限制；路由器应将这些因素纳入考虑。
+  \item \textbf{可观测性}: 记录每个路由决策及其理由---这对于调试和重新训练至关重要。
+\end{itemize}
+
+\begin{lstlisting}[style=pythonstyle, caption={多源智能体式 RAG 路由器}]
+from enum import Enum
+from pydantic import BaseModel
+
+class KnowledgeSource(str, Enum):
+    VECTOR_DB   = "vector_db"    # internal documents
+    WEB_SEARCH  = "web_search"   # real-time web
+    SQL_DB      = "sql_db"       # structured data
+    CODE_INDEX  = "code_index"   # codebase
+    API         = "api"          # external APIs
+
+class RouteDecision(BaseModel):
+    source: KnowledgeSource
+    refined_query: str
+    reasoning: str
+
+def route_query(query: str, llm) -> RouteDecision:
+    """Use LLM to decide which knowledge source to query."""
+    prompt = f"""Given the query: "{query}"
+
+Decide which knowledge source to use:
+- vector_db: for internal documents, policies, past reports
+- web_search: for current events, recent information
+- sql_db: for numerical data, statistics, structured records
+- code_index: for code examples, API documentation
+- api: for real-time data (weather, stock prices, etc.)
+
+Return a JSON with: source, refined_query, reasoning."""
+
+    return llm.with_structured_output(RouteDecision).invoke(prompt)
+\end{lstlisting}
+
+\subsection{完整智能体式 RAG 实现}
+\label{full-agentic-rag-implementation}
+
+前面的章节介绍了单个组件---路由、检索、评估。一个完整的智能体式 RAG 系统会将这些组件编排为\emph{有状态节点图}，其控制流取决于中间结果。下面的实现使用 LangGraph 将四个节点连接成一个循环：
+
+\begin{enumerate}
+  \item \textbf{Plan}: 将用户查询分解为子查询（每个信息需求一个）。
+  \item \textbf{Retrieve}: 将每个子查询路由到合适来源并获取文档。
+  \item \textbf{Evaluate}: 判断累积上下文是否足以回答原始查询。
+  \item \textbf{Generate}: 使用检索文档中的引用综合最终答案。
+\end{enumerate}
+
+关键设计模式是\emph{条件循环}：评估后，智能体要么进入生成（如果上下文足够或迭代预算耗尽），要么带着细化后的子查询回到检索。这对应了 RL 智能体在信息收集动作上运行时的感知-动作-评估循环。
+
+\begin{lstlisting}[style=pythonstyle, caption={基于 LangGraph 的智能体式 RAG}]
+from typing import TypedDict, Annotated
+from langgraph.graph import StateGraph, END
+from langgraph.prebuilt import ToolNode
+import operator
+
+class AgentState(TypedDict):
+    query: str
+    sub_queries: list[str]
+    retrieved_docs: Annotated[list[dict], operator.add]
+    context_sufficient: bool
+    answer: str
+    iterations: int
+    max_iterations: int
+
+def plan_node(state: AgentState) -> AgentState:
+    """Decompose query into sub-queries."""
+    sub_queries = decompose_query(state["query"])
+    return {**state, "sub_queries": sub_queries, "iterations": 0}
+
+def retrieve_node(state: AgentState) -> AgentState:
+    """Retrieve documents for current sub-queries."""
+    new_docs = []
+    for sq in state["sub_queries"]:
+        source = route_query(sq)
+        docs = retrieve_from_source(sq, source)
+        new_docs.extend(docs)
+    return {**state, "retrieved_docs": new_docs,
+            "iterations": state["iterations"] + 1}
+
+def evaluate_node(state: AgentState) -> AgentState:
+    """Evaluate whether retrieved context is sufficient."""
+    sufficient = evaluate_context_sufficiency(
+        query=state["query"],
+        docs=state["retrieved_docs"]
+    )
+    return {**state, "context_sufficient": sufficient}
+
+def generate_node(state: AgentState) -> AgentState:
+    """Generate answer from retrieved context."""
+    answer = generate_with_citations(
+        query=state["query"],
+        docs=state["retrieved_docs"]
+    )
+    return {**state, "answer": answer}
+
+def should_retrieve(state: AgentState) -> str:
+    if state["context_sufficient"]:
+        return "generate"
+    if state["iterations"] >= state["max_iterations"]:
+        return "generate"  # give up and generate with what we have
+    return "retrieve"
+
+# Build the graph
+workflow = StateGraph(AgentState)
+workflow.add_node("plan",     plan_node)
+workflow.add_node("retrieve", retrieve_node)
+workflow.add_node("evaluate", evaluate_node)
+workflow.add_node("generate", generate_node)
+
+workflow.set_entry_point("plan")
+workflow.add_edge("plan",     "retrieve")
+workflow.add_edge("retrieve", "evaluate")
+workflow.add_conditional_edges("evaluate", should_retrieve,
+    {"retrieve": "retrieve", "generate": "generate"})
+workflow.add_edge("generate", END)
+
+agent = workflow.compile()
+
+# Run
+result = agent.invoke({
+    "query": "What were the main causes of the 2023 banking crisis?",
+    "max_iterations": 3,
+    "retrieved_docs": [],
+    "iterations": 0,
+})
+\end{lstlisting}
+
+\subsection{工具增强 RAG}
+\label{tool-augmented-rag}
+
+智能体式 RAG 可以将检索与计算工具结合：
+
+\begin{lstlisting}[style=pythonstyle, caption={结合 SQL 和检索的工具增强 RAG}]
+from langchain.agents import create_tool_calling_agent, AgentExecutor
+from langchain.tools import tool
+
+@tool
+def search_documents(query: str) -> str:
+    """Search internal document knowledge base."""
+    docs = vectorstore.similarity_search(query, k=5)
+    return "\n\n".join(d.page_content for d in docs)
+
+@tool
+def query_database(sql: str) -> str:
+    """Execute SQL query on the analytics database."""
+    return db.run(sql)
+
+@tool
+def web_search(query: str) -> str:
+    """Search the web for current information."""
+    return tavily_client.search(query)
+
+@tool
+def execute_python(code: str) -> str:
+    """Execute Python code for calculations."""
+    return python_repl.run(code)
+
+tools = [search_documents, query_database, web_search, execute_python]
+agent = create_tool_calling_agent(llm, tools, prompt)
+executor = AgentExecutor(agent=agent, tools=tools, verbose=True)
+\end{lstlisting}
+
+\subsection{Search-R1：通过 RL 训练的智能体式 RAG}
+\label{search-r1-rl-trained-agentic-rag}
+
+上面的智能体式 RAG 方法依赖\emph{提示工程式}编排 --- 智能体的搜索行为由指令控制，而不是通过训练学得。\textbf{Search-R1}~\cite{jin2025searchr1} 采用一种根本不同的方法：它通过强化学习训练 LLM，使其在推理过程中\emph{学习何时搜索、搜索什么以及搜索多少次}。
+
+\paragraph{核心思想。}
+\label{core-idea.}
+
+Search-R1 扩展了 DeepSeek-R1~\cite{deepseek2025r1} 推理框架，将搜索引擎查询视为 RL 训练循环中的\textbf{动作}。在思维链生成期间，模型可以发出特殊 token \texttt{<search>query</search>} 来触发从搜索引擎实时检索。检索结果会被注入回推理上下文，模型随后继续生成。
+
+\paragraph{形式化设置。}
+\label{formal-setup.}
+
+模型生成一条与搜索动作交错的推理轨迹：
+\[
+\underbrace{\text{think}_1}_{\text{reasoning}} \to \underbrace{\texttt{<search>}q_1\texttt{</search>}}_{\text{action}} \to \underbrace{[\text{results}_1]}_{\text{observation}} \to \text{think}_2 \to \texttt{<search>}q_2\texttt{</search>} \to \cdots \to \text{answer}
+\]
+ 整条轨迹（推理 + 搜索 + 最终答案）由一个终端奖励打分：最终答案相对于真值标签的正确性。
+
+\paragraph{训练算法。}
+\label{training-algorithm.}
+
+Search-R1 使用 GRPO（Group Relative Policy Optimization）：
+
+\begin{enumerate}
+  \item \textbf{每个问题采样 $N$ 条轨迹}，每条轨迹可能包含 0--5 次搜索调用
+  \item \textbf{实时执行搜索} --- 环境返回真实搜索引擎结果
+  \item \textbf{给终端答案正确性打分}（相对于真值的精确匹配或 F1）
+  \item \textbf{计算组相对优势}: $\hat{A}_i = (R_i - \mu_G) / \sigma_G$
+  \item \textbf{用 GRPO 裁剪目标更新策略} --- 强化有效搜索的轨迹
+\end{enumerate}
+
+模型会学到：
+
+\begin{itemize}
+  \item \textbf{不确定时搜索} --- 对已经知道的知识避免不必要搜索
+  \item \textbf{构造有效查询} --- 学会返回相关结果的查询措辞
+  \item \textbf{多次搜索} --- 根据初始结果迭代细化查询
+  \item \textbf{整合检索上下文} --- 使用搜索结果支持或纠正其推理
+\end{itemize}
+
+\paragraph{Search-R1 与基于 prompt 的智能体式 RAG 有何不同。}
+\label{how-search-r1-differs-from-prompt-based-agentic-rag.}
+
+\begin{table}[ht!]
+\centering
+\caption{Search-R1（RL 训练）vs.~基于 prompt 的智能体式 RAG。}
+\begin{tabular}{@{}lp{5cm}p{8cm}@{}}
+\toprule
+\textbf{维度} & \textbf{基于 prompt 的智能体式 RAG} & \textbf{Search-R1} \\
+\midrule
+搜索决策 & Prompt/启发式 & 通过 RL 学得 \\
+查询构造 & Prompt 驱动（``rewrite query''） & 端到端训练 \\
+\# 搜索次数 & 固定或由 LLM 在模型推理时决定 & 学得最优次数 \\
+训练信号 & 无（冻结模型） & 正确性奖励 \\
+搜索整合 & 追加到上下文 & 与 CoT 交错 \\
+失败恢复 & 重试启发式 & 学得回退/改写 \\
+模型推理开销 & 框架开销（LangGraph） & 模型原生行为 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{结果。}
+\label{search-r1-results}
+
+在开放域问答基准（NQ~\cite{kwiatkowski2019natural}、TriviaQA~\cite{joshi2017triviaqa}、HotpotQA~\cite{yang2018hotpotqa}）上，使用 7B 模型的 Search-R1 优于：
+
+\begin{itemize}
+  \item 标准 RAG（单次检索）15--20\% 准确率
+  \item Prompt 驱动的智能体式 RAG（ReAct 风格）8--12\% 准确率
+  \item 接近大得多的模型（70B）配合标准 RAG 的性能
+\end{itemize}
+
+这里最值得记住的一点是：\textbf{学会何时搜索、如何搜索，比单纯拥有一个知道更多的大模型更有价值}。一个善于搜索的小模型，往往能胜过一个不搜索的大模型。
+
+\begin{intuitionbox}[Search-R1：范式转变]
+传统 RAG 问的是：``面对这个查询，我该检索些什么？''（这是在生成之前就定下的流程决策）。
+
+Search-R1 问的是：``根据我目前已经推理到的程度，我还需要更多信息吗？如果需要，提出哪个具体问题才能补上这块缺口？''（这是在生成\emph{过程中}做出的、可学习的决策）。
+
+这就像两种学生：一种在开考前先把课本翻一遍，另一种则是在解题途中发现卡住了，才有针对性地去查参考资料。后者更高效，也更有的放矢。
+\end{intuitionbox}
+
+\section{评估}
+\label{rag-evaluation}
+
+评估 RAG 系统比单独评估检索或生成都要难，因为错误可能出现在流程的\emph{任何一环}，而且会层层累积。再完美的生成器也救不回一次无关的检索；反过来，再完美的检索结果，一旦碰上一个会产生幻觉、或干脆无视上下文的生成器，也只能白白浪费、发挥不出作用。
+
+因此，有效的 RAG 评估在\textbf{三个层次}上进行：
+
+\begin{enumerate}
+  \item \textbf{检索质量}: 检索器是否找出了正确段落？（Recall、Precision、MRR、NDCG）
+  \item \textbf{生成质量}: 答案是否正确、忠实于检索上下文并且完整？（Correctness、Faithfulness、Answer Relevance）
+  \item \textbf{端到端质量}: 完整系统是否满足用户？（人类偏好、任务成功率、延迟调整后的效用）
+\end{enumerate}
+
+一个常见失败模式是只优化其中一个层次---例如，使用很大的 $K$ 最大化 Recall@$K$ 会让上下文充满边缘相关段落，实际会\emph{降低}生成质量。下面的指标同时覆盖检索和生成，帮助实践者诊断瓶颈出在哪个阶段。
+
+\subsection{检索指标}
+\label{retrieval-metrics}
+
+令 $\mathcal{R}_k$ 表示排名 $k$ 处的检索文档集合，$\mathcal{R}^*$ 表示相关文档集合。
+
+\paragraph{Recall@K。}
+\label{recallk.}
+
+\begin{equation}
+  \text{Recall@}K = \frac{|\mathcal{R}_K \cap \mathcal{R}^*|}{|\mathcal{R}^*|}
+\end{equation}
+
+\paragraph{Precision@K。}
+\label{precisionk.}
+
+\begin{equation}
+  \text{Precision@}K = \frac{|\mathcal{R}_K \cap \mathcal{R}^*|}{K}
+\end{equation}
+
+\paragraph{Mean Reciprocal Rank（MRR）。}
+\label{mean-reciprocal-rank-mrr.}
+
+\begin{equation}
+  \text{MRR} = \frac{1}{|Q|} \sum_{i=1}^{|Q|} \frac{1}{\text{rank}_i}
+\end{equation}
+ 其中 $\text{rank}_i$ 是查询 $i$ 的第一个相关文档的排名。
+
+\paragraph{Normalized Discounted Cumulative Gain（NDCG@K）。}
+\label{normalized-discounted-cumulative-gain-ndcgk.}
+
+\begin{equation}
+  \text{NDCG@}K = \frac{\text{DCG@}K}{\text{IDCG@}K}, \quad
+  \text{DCG@}K = \sum_{i=1}^{K} \frac{\text{rel}_i}{\log_2(i+1)}
+\end{equation}
+ 其中 $\text{rel}_i \in \{0, 1, 2, \ldots\}$ 是第 $i$ 个结果的分级相关性，IDCG 是理想（完美）DCG。
+
+\subsection{生成指标}
+\label{generation-metrics}
+
+\paragraph{忠实性。}
+\label{faithfulness.}
+
+衡量生成答案是否\emph{基于}检索上下文，也就是答案中的每个主张是否都能归因到检索文档。由 LLM judge 评估：
+
+\begin{equation}
+  \text{Faithfulness} = \frac{\text{\# claims supported by context}}{\text{\# total claims in answer}}
+\end{equation}
+
+\paragraph{答案相关性。}
+\label{answer-relevance.}
+
+衡量答案是否回应了问题。计算方式是从答案生成问题，并度量这些问题与原始查询的相似度：
+
+\begin{equation}
+  \text{AnswerRelevance} = \frac{1}{N} \sum_{i=1}^{N} \cos\!\left(E(q), E(\hat{q}_i)\right)
+\end{equation}
+
+其中 $\hat{q}_i$ 是从答案生成的问题。
+
+\paragraph{上下文精确率与召回率。}
+\label{context-precision-and-recall.}
+
+\begin{align}
+  \text{ContextPrecision@}K &= \frac{1}{K} \sum_{k=1}^{K} \text{Precision@}k \cdot \mathbf{1}[\text{doc}_k \text{ is relevant}] \\
+  \text{ContextRecall} &= \frac{\text{\# ground-truth claims attributable to context}}{\text{\# total ground-truth claims}}
+\end{align}
+
+\subsection{RAGAs 框架}
+\label{ragas-framework}
+
+RAGAs（Retrieval Augmented Generation Assessment）~\cite{es2023ragas} 提供了一个使用 LLM judge 的无参考评估框架：
+
+\begin{lstlisting}[style=pythonstyle, caption={RAGAs 评估（v0.1 API；v0.2+ 使用 \texttt{user\_input}、\texttt{response}、\texttt{retrieved\_contexts}、\texttt{reference}）}]
+from ragas import evaluate
+from ragas.metrics import (
+    faithfulness,
+    answer_relevancy,
+    context_precision,
+    context_recall,
+    answer_correctness,
+)
+from datasets import Dataset
+
+eval_dataset = Dataset.from_dict({
+    "question":  questions,
+    "answer":    generated_answers,
+    "contexts":  retrieved_contexts,   # list of lists
+    "ground_truth": reference_answers,
+})
+
+results = evaluate(
+    dataset=eval_dataset,
+    metrics=[
+        faithfulness,
+        answer_relevancy,
+        context_precision,
+        context_recall,
+        answer_correctness,
+    ],
+)
+print(results.to_pandas())
+\end{lstlisting}
+
+\subsection{常见失败模式}
+\label{ch16-common-failure-modes}
+
+\begin{warningbox}[需要监控的 RAG 失败模式]
+\begin{enumerate}
+  \item \textbf{检索遗漏}: 相关文档存在于语料库中，但没有被检索到。原因包括：分块较差、embedding 模型不匹配、查询-文档词汇差距。
+  \item \textbf{上下文污染}: 检索到的文档包含误导性或矛盾信息，导致模型生成错误答案。
+  \item \textbf{Lost-in-the-Middle}: LLM 会更关注长上下文的开头和结尾；位于中间的相关信息可能被忽略~\cite{liu2023lost}。
+  \item \textbf{过度检索}: 检索过多文本块会稀释相关信号，并增加延迟和成本。
+  \item \textbf{检索后仍然幻觉}: 模型忽略检索上下文，转而从参数化记忆生成，尤其是在上下文与训练数据矛盾时。
+  \item \textbf{编造引用}: 模型把主张归因到并不支持这些主张的文档。
+\end{enumerate}
+\end{warningbox}
+
+\section{生产环境考虑}
+\label{production-considerations}
+
+\subsection{Embedding 模型选择}
+\label{embedding-model-selection}
+
+在整个 RAG 系统里，embedding 模型是影响最大的一项选型决策，它直接决定了检索质量的天花板。这个领域发展很快；表~\ref{tab:embedding_models} 按成本--质量梯度梳理了当前可选的方案。
+
+\begin{table}[ht!]
+\centering
+\caption{生产 RAG 的 embedding 模型（截至 2026 年）。MTEB 分数是检索、分类、聚类和 STS 任务上的总体平均值。}
+\label{tab:embedding_models}
+{\footnotesize
+\begin{tabular}{@{}llllll@{}}
+\toprule
+\textbf{模型} & \textbf{维度} & \textbf{最大 Token} & \textbf{MTEB 均值} & \textbf{访问方式} & \textbf{备注} \\
+\midrule
+\emph{基于 API（托管）} &  &  &  &  &  \\
+Voyage \texttt{voyage-4-large} & 1024* & 32K & --- & API & 最佳检索质量 \\
+OpenAI \texttt{text-embedding-3-large} & 3072 & 8191 & 64.6 & API & Matryoshka 维度 \\
+Cohere \texttt{embed-english-v3.0} & 1024 & 512 & 64.5 & API & int8/binary 支持 \\
+Google \texttt{text-embedding-005} & 768 & 2048 & --- & API & Vertex AI 集成 \\
+\emph{开放权重（自托管）} &  &  &  &  &  \\
+\texttt{nvidia/NV-Embed-v2}~\cite{lee2024nvembed} & 4096 & 32K & 72.3 & 免费 & \#1 MTEB（2024 年 9 月） \\
+\texttt{Alibaba-NLP/gte-Qwen2-7B}~\cite{li2023gte} & 3584 & 32K & 70.2 & 免费 & Apache-2.0，多语言 \\
+\texttt{BAAI/bge-m3}~\cite{chen2024bgem3} & 1024 & 8192 & 65.0 & 免费 & Dense + sparse + multi-vec \\
+\texttt{jinaai/jina-embeddings-v3} & 1024 & 8192 & 66.0 & 免费 & 多语言，LoRA adapters \\
+\texttt{BAAI/bge-large-en-v1.5}~\cite{xiao2023cpack} & 1024 & 512 & 64.2 & 免费 & 成熟、支持完善 \\
+\bottomrule
+\end{tabular}
+}
+\end{table}
+
+
+
+\paragraph{选择标准。}
+\label{selection-criteria.}
+
+\begin{itemize}
+  \item \textbf{领域匹配}: 专用模型（例如用于代码的 \texttt{voyage-code-3}、用于金融的 \texttt{voyage-finance-2}）在领域任务上可能比通用模型高出 5--15\%。
+  \item \textbf{上下文长度}: 具备 32K token 上下文的模型（Voyage-4、NV-Embed-v2）可以不分块地嵌入整篇文档，简化流程。
+  \item \textbf{Matryoshka embeddings}: 支持灵活输出维度（256--4096）的模型，允许在服务时用质量换存储/延迟，而无需重新编码。
+  \item \textbf{量化支持}: 模型级 int8 或 binary 量化（Cohere、Voyage）可在召回损失很小的情况下将索引大小降低 4--32$\times$。
+  \item \textbf{多语言}: 对于非英语或跨语言 RAG，优先选择明确进行多语言训练的模型（BGE-M3、Jina-v3、Voyage-4）。
+\end{itemize}
+
+\subsection{向量数据库对比}
+\label{vector-database-comparison}
+
+\begin{table}[ht!]
+\centering
+\caption{生产 RAG 系统的向量数据库对比}
+{\footnotesize
+\begin{tabular}{@{}llllll@{}}
+\toprule
+\textbf{数据库} & \textbf{托管方式} & \textbf{规模} & \textbf{过滤} & \textbf{混合} & \textbf{最适合} \\
+\midrule
+FAISS & 自托管 & 数十亿 & 有限 & 否 & 研究、离线 \\
+Pinecone & 托管 & 数十亿 & 是 & 是 & Serverless、易搭建 \\
+Weaviate & 两者均可 & 数十亿 & 是 & 是 & GraphQL、多模态 \\
+Chroma & 自托管 & 数百万 & 是 & 否 & 本地开发、原型 \\
+Qdrant & 两者均可 & 数十亿 & 是 & 是 & 高性能 \\
+Milvus & 两者均可 & 数十亿 & 是 & 是 & 企业、GPU 加速 \\
+pgvector & 自托管 & 数百万 & 是 & 是 & 现有 Postgres 用户 \\
+\bottomrule
+\end{tabular}
+}
+\end{table}
+
+\href{https://qdrant.tech}{https://qdrant.tech} \href{https://milvus.io}{https://milvus.io} \href{https://github.com/pgvector/pgvector}{https://github.com/pgvector/pgvector}
+
+\subsection{延迟优化}
+\label{ch16-latency-optimization}
+
+\begin{enumerate}
+  \item \textbf{预过滤}: 在 ANN 搜索前使用元数据过滤器（日期范围、类别、来源）缩小搜索空间
+  \item \textbf{近似 NN}: 使用 HNSW 或 IVF 索引替代精确搜索；接受约 $\sim$1\% 的召回损失，换取 $10\times$ 加速
+  \item \textbf{Embedding 缓存}: 为频繁重复的查询缓存 embedding
+  \item \textbf{异步检索}: 并行从多个来源检索
+  \item \textbf{流式生成}: 在检索完成时流式输出 LLM 结果
+  \item \textbf{量化}: 对 embedding 使用 int8 或 binary 量化，以减少内存并提高吞吐
+\end{enumerate}
+
+\paragraph{异步并行检索。}
+\label{async-parallel-retrieval.}
+
+上面的技术（3）和（4）可以自然组合：缓存查询 embedding，然后将检索请求并发扇出到多个后端。在多源 RAG 系统（第~\ref{sec:agentic_rag} 节）中，用户查询可能需要来自向量数据库、关键词索引和 Web API 的结果。顺序检索会叠加延迟；并行检索只付出\emph{最慢}来源的成本。Listing~\ref{lst:async_retrieve} 展示了使用 Python 的 \texttt{asyncio} 实现该模式---\texttt{lru\_cache} 装饰器确保重复查询完全跳过 embedding 模型，而 \texttt{asyncio.gather} 会同时分派所有来源查询。
+
+\begin{lstlisting}[style=pythonstyle, caption={面向低延迟的异步并行检索}, label=lst:async_retrieve]
+import asyncio
+from functools import lru_cache
+
+@lru_cache(maxsize=1024)
+def get_cached_embedding(text: str) -> list[float]:
+    return embedding_model.embed_query(text)
+
+async def parallel_retrieve(
+    query: str,
+    sources: list[str],
+    k: int = 5
+) -> list[dict]:
+    """Retrieve from multiple sources in parallel."""
+    tasks = [
+        asyncio.create_task(retrieve_from_source_async(query, src, k))
+        for src in sources
+    ]
+    results = await asyncio.gather(*tasks, return_exceptions=True)
+    # Flatten and deduplicate
+    all_docs = []
+    for r in results:
+        if not isinstance(r, Exception):
+            all_docs.extend(r)
+    return deduplicate_by_content(all_docs)
+\end{lstlisting}
+
+\subsection{增量索引与版本管理}
+\label{incremental-indexing-and-versioning}
+
+在生产环境中，文档语料库从来不是一成不变的---政策会修订，新报告每天都在涌入，过时的内容也必须及时清除。整库重建索引（重新分块、重新嵌入、重新上传）成本高，还会造成停机。增量索引则在文档粒度上应用变更，正好解决了这个问题。
+
+\paragraph{核心操作。}
+\label{core-operations.}
+
+\begin{itemize}
+  \item \textbf{Upsert}: 当文档被创建或更新时，删除该 \texttt{doc\_id} 的所有现有文本块，对新内容重新分块、嵌入并插入。这能保证不会留下陈旧片段。
+  \item \textbf{Delete/Expire}: 按文档 ID（显式删除）或 TTL（对新闻、市场数据等时间敏感来源自动垃圾回收）移除文本块。
+  \item \textbf{版本跟踪}: 在文本块元数据中存储 \texttt{version} 和 \texttt{indexed\_at} 时间戳。这支持回滚（从来源恢复上一版本）和可审计性（``which version did the model see?''）。
+\end{itemize}
+
+\paragraph{一致性挑战。}
+\label{consistency-challenges.}
+
+\begin{itemize}
+  \item \textbf{Embedding 模型漂移}: 如果升级 embedding 模型，旧向量和新向量不兼容。解决方案包括：（a）为每个模型版本维护独立索引，并在后台迁移；或（b）使用兼容 Matryoshka 的模型，使维度截断保持兼容性。
+  \item \textbf{分块边界移动}: 改变分块策略会让所有现有文本块失效。版本元数据可帮助识别并选择性地重新索引受影响文档。
+  \item \textbf{最终一致性}: 在分布式向量数据库中，新 upsert 的向量可能无法立即被搜索到。应设计能够容忍短暂索引滞后的流程（通常为数秒到数分钟）。
+\end{itemize}
+
+\paragraph{实现。}
+\label{implementation.}
+
+Listing~\ref{lst:incremental_index} 展示了一个最小的 \texttt{RAGIndexManager} 类，它封装 upsert 和过期逻辑，适合包装任何支持元数据过滤的向量存储。
+
+\begin{lstlisting}[style=pythonstyle, caption={带版本管理的增量索引更新}, label={lst:incremental_index}]
+class RAGIndexManager:
+    def __init__(self, vectorstore, metadata_store, chunker, embedder):
+        self.vs = vectorstore
+        self.meta = metadata_store
+        self.chunker = chunker
+        self.embedder = embedder
+
+    def upsert_document(self, doc_id: str, content: str,
+                        metadata: dict) -> None:
+        """Add or update a document, replacing old chunks."""
+        # Delete existing chunks for this document
+        self.vs.delete(filter={"doc_id": doc_id})
+        # Chunk new version (vectorstore embeds internally)
+        chunks = self.chunker.split_text(content)
+        self.vs.add_texts(
+            texts=chunks,
+            metadatas=[{**metadata, "doc_id": doc_id,
+                        "version": metadata.get("version", 1),
+                        "indexed_at": datetime.utcnow().isoformat()}
+                       for _ in chunks],
+        )
+
+    def expire_old_documents(self, ttl_days: int = 365) -> int:
+        """Remove documents older than TTL."""
+        cutoff = (datetime.utcnow() - timedelta(days=ttl_days)).isoformat()
+        return self.vs.delete(filter={"indexed_at": {"$lt": cutoff}})
+\end{lstlisting}
+
+\section{RAG + 微调的协同}
+\label{rag-fine-tuning-synergy}
+
+\subsection{何时结合 RAG 与微调}
+\label{when-to-combine-rag-with-fine-tuning}
+
+微调和 RAG 解决的是互补弱点：
+
+\begin{itemize}
+  \item \textbf{仅微调}: 模型学会风格和格式，但可能产生事实幻觉
+  \item \textbf{仅 RAG}: 模型可以访问事实，但可能不知道如何最优地使用它们
+  \item \textbf{结合}: 微调模型以\emph{良好使用检索上下文}---引用来源、承认不确定性，并忽略无关上下文
+\end{itemize}
+
+\subsection{RAFT：检索增强微调}
+\label{raft-retrieval-augmented-fine-tuning}
+
+RAFT~\cite{zhang2024raft} 使用相关文档和\emph{干扰}文档的混合来训练模型回答问题，教模型识别并只使用相关上下文：
+
+\begin{enumerate}
+  \item 对每个训练样本 $(q, a, d^*)$，采样 $k-1$ 个干扰文档 $\{d_i^-\}$
+  \item 微调输入: \texttt{[q, }$d^*$\texttt{, }$d_1^-$\texttt{, \ldots{}, }$d_{k-1}^-$\texttt{]} $\to$ \texttt{[chain-of-thought + a]}
+  \item 思维链会显式引用 $d^*$，教模型将答案建立在证据上
+\end{enumerate}
+
+\begin{equation}
+  \mathcal{L}_{\text{RAFT}} = -\mathbb{E}_{(q,a,d^*,\{d_i^-\})} \left[
+    \log P_\theta\!\left(\text{CoT}(d^*) \oplus a \;\middle|\; q, d^*, \{d_i^-\}\right)
+  \right]
+\end{equation}
+
+\subsection{检索器-生成器联合训练}
+\label{joint-retriever-generator-training}
+
+为了获得最高性能，可以联合训练检索器和生成器。REALM~\cite{guu2020realm} 和 RAG~\cite{lewis2020retrieval} 论文提出了端到端训练，使梯度流过检索步骤：
+
+\begin{equation}
+  \nabla_\theta \mathcal{L} = \nabla_\theta \left[
+    -\log \sum_{d \in \mathcal{D}} P_\theta(a \mid q, d) \cdot P_\phi(d \mid q)
+  \right]
+\end{equation}
+
+检索器参数 $\phi$ 通过 REINFORCE 估计器更新，或者将 $P_\phi(d \mid q)$ 视为文档上的可微注意力来更新。
+
+\begin{warningbox}[联合训练挑战]
+检索器-生成器联合训练很强大，但也很复杂：（1）随着 $\phi$ 改变，文档索引必须周期性刷新（异步索引刷新），（2）训练信号稀疏（只有 top-$k$ 文档有贡献），（3）如果没有从预训练检索器仔细初始化，训练会不稳定。
+\end{warningbox}
+
+\section{RAG 方法综合对比}
+\label{comprehensive-rag-approach-comparison}
+
+\begin{table}[ht!]
+\centering
+\caption{RAG 方法在关键维度上的对比}
+{\footnotesize
+\begin{tabular}{@{}llllll@{}}
+\toprule
+\textbf{方法} & \textbf{准确率} & \textbf{延迟} & \textbf{复杂度} & \textbf{成本} & \textbf{最适合} \\
+\midrule
+Naive RAG \cite{lewis2020retrieval} & 中 & 低 & 低 & 低 & 原型、简单 QA \\
+RAG + Re-ranking \cite{nogueira2019passage} & 高 & 中 & 中 & 中 & 生产 QA 系统 \\
+HyDE \cite{gao2022precise} & 高 & 中 & 低 & 中 & 语义不匹配领域 \\
+Multi-Query RAG & 高 & 中 & 中 & 中 & 含糊查询 \\
+RAG-Fusion \cite{rackauckas2023ragfusion} & 高 & 中 & 中 & 中 & 多样查询类型 \\
+Self-RAG \cite{asai2023selfrag} & 高 & 中 & 高 & 中 & 选择性检索 \\
+CRAG \cite{yan2024crag} & 高 & 中 & 高 & 高 & 不可靠语料库 \\
+Adaptive RAG \cite{jeong2024adaptive} & 高 & 低--高 & 高 & 中 & 混合查询复杂度 \\
+Graph RAG \cite{edge2024local} & 很高 & 高 & 很高 & 高 & 全局综合查询 \\
+Agentic RAG & 很高 & 高 & 很高 & 高 & 多跳推理 \\
+RAFT \cite{zhang2024raft} & 很高 & 低 & 很高 & 很高 & 领域专属部署 \\
+\bottomrule
+\end{tabular}
+}
+\end{table}
+
+\begin{questionbox}[RAG 系统的关键设计问题]
+为生产环境设计 RAG 系统时，应考虑：
+
+\begin{enumerate}
+  \item \textbf{查询分布是什么？} 事实型、分析型和多跳查询需要不同检索策略。
+  \item \textbf{语料库有多大、多动态？} 文档数百万且频繁更新时，更适合带增量索引的托管向量数据库。
+  \item \textbf{延迟要求是什么？} 低于 100ms 的响应无法容纳重排序和智能体式循环；批处理或异步用例则可以承受它们。
+  \item \textbf{依据性有多关键？} 医疗、法律、金融等高风险领域需要忠实性评估和引用验证。
+  \item \textbf{词汇是否专门化？} 领域特定术语可能需要混合检索或领域适配的 embedding 模型。
+\end{enumerate}
+\end{questionbox}
+
+\begin{keybox}[RAG 最佳实践总结]
+\begin{itemize}
+  \item \textbf{从简单开始}: 分块良好的朴素 RAG 往往优于分块较差的复杂系统
+  \item \textbf{单独评估检索}: 先修复检索，再优化生成
+  \item \textbf{使用混合检索}: BM25 + 稠密检索 + RRF 是强默认选择
+  \item \textbf{加入重排序}: 对 top-20 候选使用 cross-encoder 重排序器，投入产出比很高
+  \item \textbf{监控忠实性}: 在生产环境中用 LLM judge 跟踪幻觉率
+  \item \textbf{积极缓存}: 文档 embedding 只做一次；缓存高频查询 embedding
+  \item \textbf{带重叠分块}: 10--15\% 的重叠可以防止边界处信息丢失
+  \item \textbf{存储丰富元数据}: 来源、日期、章节和文档类型支持强大的预过滤，可显著提高精确率
+\end{itemize}
+\end{keybox}

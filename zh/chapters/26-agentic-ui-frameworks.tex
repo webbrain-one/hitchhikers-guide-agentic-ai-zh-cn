@@ -1,0 +1,1081 @@
+\chapter{智能体式 UI 框架}
+\label{sec:agentic-ui}
+
+随着大语言模型从被动的文本生成器，演变为能够规划、调用工具并进行多步推理的主动智能体，人类与之交互的界面也必须随之演进。传统聊天界面原本是为单轮或短上下文对话设计的，并不适合智能体式工作流：长时间运行的任务、分支决策树、并行的工具调用，以及对有意义的人类监督的需求。本节将概览\emph{智能体式 UI 框架}（agentic UI frameworks）的整个生态——那些支撑起丰富、透明、可信的人机协作的设计范式、组件库与实现模式。
+
+\section{动机：超越聊天框}
+\label{subsec:ui-motivation}
+
+\begin{intuitionbox}[为什么智能体需要专门的界面]
+聊天气泡传达的是一个 \emph{结果}。智能体式 UI 传达的是一个 \emph{过程}：推理过程、调用的工具、做出的决策，以及需要人类判断介入的位置。没有这种可见性，用户就无法信任、纠正智能体，也无法从中学习。
+\end{intuitionbox}
+
+聊天界面与智能体式界面之间的差别，就好比自动售货机与一位得力搭档之间的差别。当一个智能体要执行 20 步的研究任务、浏览 Web、编写并运行代码、再综合成一份报告时，用户需要知道许多简单文本回复无法提供的信息：
+
+\begin{itemize}
+  \item \textbf{智能体现在正在做什么？} 长时间运行的任务需要进度反馈；沉默会滋生不信任。
+  \item \textbf{智能体为什么做出这个决策？} 对推理过程的透明呈现，使用户能够更早发现错误。
+  \item \textbf{使用了哪些工具，输入是什么？} 工具来源记录对于验证事实性主张和审计行为至关重要。
+  \item \textbf{我应该在哪里介入？} 智能体必须提示需要人类判断的决策点，同时避免用每一个微小决策压垮用户。
+  \item \textbf{我能撤销吗？} 不可逆动作（发送邮件、修改文件、执行代码）需要显式确认和回滚路径。
+\end{itemize}
+
+\begin{warningbox}[自动化偏见风险]
+关于人机自动化交互的研究一致表明，用户会过度信任自动化系统，尤其是当这些系统以自信的方式给出输出且没有不确定性信号时~\cite{parasuraman1997humans}。智能体式 UI 必须主动抵消自动化偏见：呈现不确定性、展示推理过程，并让用户容易质疑或覆盖智能体决策。
+\end{warningbox}
+
+因此，智能体式 UI 的设计处在人机交互（human-computer interaction，HCI）、可解释 AI（explainable AI，XAI）与软件工程的交汇处。核心设计目标包括：
+
+\begin{enumerate}
+  \item \textbf{透明性}：让用户能够理解智能体的内部状态。
+  \item \textbf{控制力}：提供有意义的介入点，同时不要求用户持续监督。
+  \item \textbf{信任校准}：帮助用户形成关于智能体能力和局限的准确心智模型。
+  \item \textbf{效率}：降低认知负担；在正确时间呈现正确信息。
+  \item \textbf{可恢复性}：让错误易于发现且易于回退。
+\end{enumerate}
+
+\section{面向智能体的 UI 范式}
+\label{subsec:ui-paradigms}
+
+没有一种 UI 范式适合所有智能体式用例。合适的界面取决于任务时长、所需的人类参与程度、输出类型和用户专业水平。这个谱系从完全对话式的聊天界面，一直延伸到几乎不需要人类交互的全自主仪表板。
+
+\subsection{基于聊天的界面}
+\label{chat-based-interfaces}
+
+聊天范式，也就是消息气泡、文本输入框和可滚动历史记录，仍然是 LLM 交互最熟悉的入口。它的优势是学习成本低、自然语言灵活。用于智能体场景时，聊天界面通常会增加：
+
+\begin{itemize}
+  \item \textbf{流式响应}：token 在生成时即时出现，提供即时反馈并降低感知延迟。通常通过 Server-Sent Events（SSE）或 WebSockets 实现。
+  \item \textbf{内联工具指示器}：消息流中的小徽标或可展开区域显示何时调用了工具（例如，``\texttt{[Searched the web for: climate change 2024]}''）。
+  \item \textbf{输入指示器与状态消息}：``智能体正在思考\ldots{}''、``正在运行 Python 代码\ldots{}''、``正在获取结果\ldots{}'' 可以在延迟间隙中持续告知用户状态。
+  \item \textbf{消息线程}：对于多轮智能体式任务，可折叠的子线程可以承载中间步骤，而不让主对话变得混乱。
+\end{itemize}
+
+\begin{keybox}[聊天 UI 对智能体的局限]
+聊天界面会把本质上并行的过程串行化。当一个智能体同时分发到五个工具时，线性消息流会错误呈现真实的执行图。对于复杂的智能体式工作流，聊天应被更丰富的范式增强，或者由这些范式替代。
+\end{keybox}
+
+\subsection{画布与基于产物的界面}
+\label{canvas-and-artifact-based-interfaces}
+
+由 Claude Artifacts 和 ChatGPT Canvas 推广开来的画布范式，引入了\emph{分栏}布局：左侧面板承载对话，右侧面板（``canvas'' 或 ``artifact panel''）则把生成内容——代码、文档、图表、电子表格——呈现为一个实时、可编辑的产物。
+
+关键特征包括：
+
+\begin{itemize}
+  \item \textbf{持久产物}：生成内容会跨轮次保留，并可通过自然语言指令迭代细化（``make the chart blue''、``add error handling to the function''）。
+  \item \textbf{就地编辑}：用户可以直接编辑产物，智能体也可以观察并响应这些编辑。
+  \item \textbf{版本历史}：产物维护修订历史，支持回滚到任意先前状态。
+  \item \textbf{多产物工作区}：高级实现支持多个同时存在的产物（例如，一个代码文件、它的测试套件和一页文档）。
+\end{itemize}
+
+画布范式尤其适合 \emph{共同创作} 任务：写作、编码、数据分析和设计。在这些任务中，输出是文档或产物，而不是一条对话式回答。
+
+\subsection{工作流可视化}
+\label{workflow-visualization}
+
+对于执行结构化计划（步骤序列或步骤图）的智能体，工作流可视化 UI 会让计划显式且可追踪。这个范式常见于：
+
+\begin{itemize}
+  \item \textbf{智能体式流程}（LangGraph、AutoGen、CrewAI）：智能体的执行图被渲染为有向无环图（DAG）或流程图，其中节点表示步骤，边表示数据流或控制流。
+  \item \textbf{任务分解视图}：智能体的高层计划以检查清单或甘特图式时间线呈现，每个子任务都可展开显示自己的步骤。
+  \item \textbf{实时进度跟踪}：节点在执行时改变颜色或显示加载动画；已完成节点显示输出；失败节点显示错误细节。
+\end{itemize}
+
+LangGraph Studio 是这一范式的典型代表，它为 LangGraph 智能体提供了基于图的调试器和可视化工具。用户可以查看每个节点上的状态、重放执行过程，还能注入修改后的状态来测试不同的执行路径。
+
+\subsection{仪表板与监控界面}
+\label{dashboard-and-monitoring-interfaces}
+
+对于长时间运行或生产环境中的智能体，仪表板 UI 提供操作视图：
+
+\begin{itemize}
+  \item \textbf{实时状态}：哪些智能体正在运行、空闲或失败；当前任务和步骤是什么。
+  \item \textbf{资源指标}：token 消耗、API 调用次数、延迟直方图、成本估算。
+  \item \textbf{队列管理}：待处理任务、优先级排序、速率限制状态。
+  \item \textbf{告警与异常检测}：异常行为（重试过多、成本激增、反复失败）以通知形式呈现。
+  \item \textbf{历史分析}：任务完成率、平均耗时、随时间变化的错误频率。
+\end{itemize}
+
+仪表板 UI 通常用 Grafana、自定义 React 仪表板或 Streamlit 等工具构建，面向的是\emph{运维人员}而非终端用户。
+
+\subsection{协作式界面}
+\label{collaborative-interfaces}
+
+协作式 UI 把智能体视为共享工作区中的同伴贡献者，与人类协作者一起参与文档、代码库或设计画布。关键特性包括：
+
+\begin{itemize}
+  \item \textbf{在线状态指示器}：智能体在共享工作区中显示为一个具名光标或头像。
+  \item \textbf{变更归因}：智能体做出的编辑与人类编辑在视觉上区分开来（例如，用颜色标注 diff）。
+  \item \textbf{内联建议}：智能体以修订或评论形式提出变更，人类可以接受、拒绝或修改。
+  \item \textbf{冲突解决}：当智能体和人类同时编辑同一区域时，UI 会显示冲突并辅助解决。
+\end{itemize}
+
+这一范式正在 Cursor（带 AI 的协作式代码编辑）、Notion AI 以及集成了 Gemini 的 Google Docs 等工具中逐渐成形。
+
+\subsection{带检查点的自主模式}
+\label{autonomous-with-checkpoints}
+
+在自主性谱系的远端，一些智能体大体独立运行——浏览 Web、编写代码、执行命令——只在预定义且需要人类批准的 \emph{检查点} 处向用户呈现。这个范式用于：
+
+\begin{itemize}
+  \item \textbf{计算机操作智能体}（Anthropic Computer Use、OpenAI Operator）：智能体接管浏览器或桌面；UI 实时显示屏幕画面，并在执行不可逆动作前暂停、等待批准。
+  \item \textbf{带关卡的自动化流程}：类似 CI/CD 的工作流，智能体完成一个阶段后等待人类 ``merge''，再继续执行。
+  \item \textbf{定时智能体}：智能体按计划运行并异步汇报结果，使用基于通知的 UI 来审查输出并批准后续动作。
+\end{itemize}
+
+\begin{examplebox}[实践中的检查点 UI]
+一个被要求"清理我的邮箱"的智能体，可能会自主地把 500 封邮件分类并归档，然后暂停下来给出摘要："我发现有 23 封邮件来自一些邮件列表，而这些列表你已经 6 个月没打开过了。要我全部退订、退订其中一部分，还是都保留？"用户查看列表、做出选择，智能体再继续往下执行。这种模式——自主执行，但在中间穿插人类决策点——在效率与控制之间取得了平衡。
+\end{examplebox}
+
+\section{面向智能体的关键 UI 组件}
+\label{subsec:ui-components}
+
+无论总体采用哪种范式，智能体式 UI 都共享一组反复出现的组件。本节列出其中最重要的组件，并给出每类组件的设计建议。
+
+\subsection{思考与推理过程展示}
+\label{thought-and-reasoning-display}
+
+现代 LLM，特别是用思维链或 extended thinking 训练的模型（例如 OpenAI o1/o3、带 extended thinking 的 Anthropic Claude），会在生成最终回答之前产生大量内部推理。呈现这些推理是一把双刃剑：它提高透明度，但也可能用冗长的内部独白压垮用户。
+
+最佳实践包括：
+
+\begin{itemize}
+  \item \textbf{可折叠推理块}：显示摘要（``Thought for 12 seconds''），并为希望查看细节的用户提供展开开关。
+  \item \textbf{渐进披露}：默认只显示最终结论；推理过程按需提供。
+  \item \textbf{结构化推理}：如果模型生成结构化想法（假设、证据、结论），应以视觉层级渲染，而不是显示成一堵文本墙。
+  \item \textbf{推理过程与响应的区分}：在视觉上清楚地区分内部推理（其中可能包含错误或错误开端）与最终响应。
+\end{itemize}
+
+\subsection{工具使用可视化}
+\label{tool-use-visualization}
+
+工具调用是智能体与外部世界交互的主要机制。将其可视化对于信任和调试至关重要。
+
+\begin{keybox}[工具调用剖面]
+每次工具调用都有四个值得展示的组成部分：(1) \textbf{工具名称}和图标，(2) \textbf{输入参数}（可能是很大的 JSON），(3) \textbf{输出/结果}（可能很大），以及 (4) \textbf{时间信息}（延迟）。UI 必须在完整性与可读性之间取得平衡。
+\end{keybox}
+
+工具可视化的设计模式包括：
+
+\begin{itemize}
+  \item \textbf{内联工具卡片}：消息流中的紧凑卡片，显示工具名称、输入的一行摘要和状态（运行中/成功/错误）。可展开查看完整细节。
+  \item \textbf{工具时间线}：水平时间线显示一个轮次中的所有工具调用及其耗时，便于识别瓶颈。
+  \item \textbf{输入/输出 diff}：对于修改状态的工具（例如文件编辑），显示前后 diff。
+  \item \textbf{工具图标与品牌}：为常用工具（Web 搜索、代码执行、文件系统、API）提供可识别图标，支持快速扫读。
+  \item \textbf{错误高亮}：失败的工具调用以红色显示，并展示错误消息和任何重试尝试。
+\end{itemize}
+
+\subsection{进度指示器}
+\label{progress-indicators}
+
+多步智能体式任务需要丰富的进度反馈：
+
+\begin{itemize}
+  \item \textbf{步骤级进度}：计划步骤的编号列表，随着每步完成显示勾选。对于动态计划，步骤可在智能体适应任务时增删。
+  \item \textbf{Token 流式指示器}：生成期间显示闪烁光标或动态省略号；为高级用户显示每秒 token 数。
+  \item \textbf{预计完成时间}：可行时，根据任务复杂度和历史表现估计 ETA。展示时带上适当的不确定性（``approximately 2--5 minutes''）。
+  \item \textbf{子任务嵌套}：对于层次化任务，使用树状进度视图，并支持展开子任务。
+  \item \textbf{取消}：清晰可见的 ``Stop'' 按钮，能够优雅停止智能体，并总结目前已完成的工作。
+\end{itemize}
+
+\subsection{审批关卡}
+\label{approval-gates}
+
+审批关卡是人机协同（human-in-the-loop，HITL）控制的主要机制。它的设计必须做到既\emph{信息充分}（给用户足够的上下文来做出明智决策），又不至于\emph{令人疲于应付}（每个琐碎动作都要批准）。
+
+\begin{warningbox}[审批关卡中的告警疲劳]
+如果智能体过于频繁地请求批准，用户会开始不阅读就反射性批准，从而使关卡失去意义。分层审批策略（见第~\ref{subsec:hitl-design} 节）对于保持有意义的监督至关重要。
+\end{warningbox}
+
+审批关卡 UI 元素包括：
+
+\begin{itemize}
+  \item \textbf{动作摘要}：用平实语言描述智能体想做什么（``给 john@example.com 发送一封附带报告的邮件''）。
+  \item \textbf{风险指示器}：用视觉信号表示动作可逆性（绿色 = 容易撤销，黄色 = 难以撤销，红色 = 不可逆）。
+  \item \textbf{批准 / 拒绝 / 修改}：三选项界面；``Modify'' 会在批准前打开动作参数编辑器。
+  \item \textbf{上下文面板}：可展开区域，显示智能体为什么想采取这个动作（相关推理、先前步骤）。
+  \item \textbf{超时行为}：清楚说明用户不响应时会发生什么（智能体暂停，而不是继续）。
+\end{itemize}
+
+\subsection{上下文展示}
+\label{context-display}
+
+智能体会维护影响其行为的内部状态：记忆、活动工具、检索到的文档、对话历史。让这些状态可见，有助于用户理解并预测智能体行为。
+
+\begin{itemize}
+  \item \textbf{记忆面板}：显示智能体当前\emph{记住}的关于用户、任务和过往交互的内容，并允许用户编辑。
+  \item \textbf{活动工具列表}：显示智能体当前可用的工具，并提供启用/禁用开关。
+  \item \textbf{检索上下文}：当前处于智能体上下文窗口中的文档或数据片段，并带有来源引用。
+  \item \textbf{Token 预算指示器}：显示上下文窗口已消耗多少，帮助用户理解何时应开始新会话。
+\end{itemize}
+
+\subsection{错误与恢复 UI}
+\label{error-and-recovery-ui}
+
+智能体会失败：工具返回错误、模型产生幻觉、计划变得不可行。UI 必须优雅处理失败：
+
+\begin{itemize}
+  \item \textbf{错误卡片}：内联显示失败，包含错误类型、消息以及智能体的解释。
+  \item \textbf{重试控件}：手动重试按钮，并可选择调整参数。
+  \item \textbf{替代方案}：当主要方案失败时，智能体提出替代方案；UI 将它们呈现为可选择选项。
+  \item \textbf{部分结果}：如果多步任务中途失败，UI 显示已完成步骤及其输出，保留部分价值。
+  \item \textbf{升级路径}：当智能体无法继续时，提供通向人类支持或手动完成的清晰路径。
+\end{itemize}
+
+\subsection{置信度指示器}
+\label{confidence-indicators}
+
+LLM 是不确定性校准程度不一的概率系统。呈现置信度可以帮助用户判断何时信任、何时验证：
+
+\begin{itemize}
+  \item \textbf{语言性保留提示}：高亮 ``I’m not certain'' 或 ``you may want to verify'' 等短语，引导用户注意低置信度主张。
+  \item \textbf{来源质量指示器}：对于检索到的信息，显示来源新近程度、权威性和相关性分数。
+  \item \textbf{显式不确定性请求}：一个 ``How confident are you?'' 按钮，提示智能体自我评估并解释其不确定性。
+  \item \textbf{验证建议}：对于高风险输出，智能体主动建议验证步骤（``I recommend checking this calculation independently''）。
+\end{itemize}
+
+\section{框架与库}
+\label{subsec:ui-frameworks}
+
+一个不断增长的框架生态正在加速智能体式 UI 的开发。下面按主要语言和使用场景，概览采用最广的框架。
+
+\subsection{Vercel AI SDK}
+\label{vercel-ai-sdk}
+
+Vercel AI SDK~\cite{vercel2024aisdk} 是一个 TypeScript/JavaScript 库，用于在 React、Next.js、Svelte 和 Vue 中构建流式 AI 界面。它是生产级 Web 智能体 UI 中使用最广的框架。
+
+\textbf{核心抽象：}
+
+\begin{itemize}
+  \item \texttt{useChat}：React hook，用于管理支持流式输出的聊天对话、消息历史和加载状态。
+  \item \texttt{useCompletion}：用于单轮文本补全并支持流式输出的 hook。
+  \item \texttt{useObject}：流式传输结构化 JSON 对象，支持复杂输出的渐进渲染。
+  \item \texttt{streamText} / \texttt{streamObject}：服务端函数，用于通过 HTTP 流式传输 LLM 响应。
+\end{itemize}
+
+\textbf{生成式 UI（AI SDK RSC）：} Vercel AI SDK 最有特色的能力，是通过 React Server Components（RSC）支持 \emph{生成式 UI}。LLM 不再返回文本，而是可以调用工具，其结果会被渲染成任意 React 组件——天气组件、股票图表、预订表单——并直接流式传输到 UI 中。第~\ref{subsec:generative-ui} 节会进一步讨论这一点。
+
+\subsection{Chainlit}
+\label{chainlit}
+
+Chainlit~\cite{chainlit2024} 是一个 Python 框架，用于以很少的样板代码构建可投入生产的智能体 UI。它在 LangChain 和 LlamaIndex 生态中特别流行。
+
+\textbf{关键特性：}
+
+\begin{itemize}
+  \item \textbf{步骤可视化}：Chainlit 原生将 LangChain 和 LlamaIndex 执行步骤渲染为可折叠树，展示每次 chain 调用、检索和工具调用。
+  \item \textbf{多模态支持}：开箱即用支持文件上传、图片显示、音频播放和 PDF 渲染。
+  \item \textbf{身份验证与会话}：内置用户身份验证、持久对话历史和多用户支持。
+  \item \textbf{自定义元素}：可注册 React 组件并从 Python 渲染，支持丰富的自定义可视化。
+  \item \textbf{反馈收集}：内置点赞/点踩反馈，可附带评论并存入数据库。
+\end{itemize}
+
+\begin{lstlisting}[style=pythonstyle, caption={带步骤可视化的最小 Chainlit 智能体}]
+import chainlit as cl
+from langchain_openai import ChatOpenAI
+from langchain_core.tools import tool
+from langgraph.prebuilt import create_react_agent
+
+@tool
+def search(query: str) -> str:
+    """Search for information."""
+    return f"Results for: {query}"
+
+agent = create_react_agent(
+    ChatOpenAI(model="gpt-4o"), tools=[search]
+)
+
+@cl.on_message
+async def on_message(message: cl.Message):
+    # Chainlit automatically renders each step as a collapsible UI element
+    # when using the callback handler
+    async with cl.Step(name="Agent", type="run") as step:
+        step.input = message.content
+        result = await agent.ainvoke(
+            {"messages": [{"role": "user", "content": message.content}]},
+            config={"callbacks": [cl.LangchainCallbackHandler()]}
+        )
+        output = result["messages"][-1].content
+        step.output = output
+
+    await cl.Message(content=output).send()
+\end{lstlisting}
+
+\subsection{Gradio}
+\label{gradio}
+
+Gradio~\cite{abid2019gradio} 是一个 Python 库，用于快速构建 ML demo 和智能体界面。它的 \texttt{gr.ChatInterface} 和 \texttt{gr.Blocks} API 让开发者能用很少代码快速原型化对话式智能体。
+
+\textbf{用于智能体式 UI 的优势：}
+
+\begin{itemize}
+  \item \textbf{零配置部署}：通过 Hugging Face Spaces 一行分享。
+  \item \textbf{自定义组件}：Gradio Custom Components 系统支持构建可与 Python 后端无缝集成的 React 组件。
+  \item \textbf{多模态输入}：文件上传、图片、音频、视频和摄像头输入，只需少量配置。
+  \item \textbf{流式传输}：原生支持基于 generator 的流式响应。
+\end{itemize}
+
+\textbf{局限：} Gradio 的布局系统不如完整 React 框架灵活，而且它的状态管理以会话为作用域，这会让复杂多智能体协调变得困难。
+
+\subsection{Streamlit}
+\label{streamlit}
+
+Streamlit~\cite{streamlit2024} 是一个面向数据应用的 Python 框架，已被广泛用于智能体仪表板和监控 UI。它的响应式执行模型——每次交互都会重新运行整个脚本——很简单，但对复杂智能体式工作流可能形成限制。
+
+\textbf{智能体式用例：}
+
+\begin{itemize}
+  \item \textbf{智能体仪表板}：使用 \texttt{st.metric}、\texttt{st.dataframe} 和 \texttt{st.status} 显示实时指标、任务队列和状态。
+  \item \textbf{会话状态}：\texttt{st.session\_state} 在重新运行之间保留智能体状态，从而支持多轮对话。
+  \item \textbf{流式传输}：\texttt{st.write\_stream} 渐进渲染 generator 输出。
+  \item \textbf{片段}：\texttt{@st.fragment} 装饰器支持局部重新运行，提高实时更新仪表板的性能。
+\end{itemize}
+
+\subsection{OpenAI Assistants Playground}
+\label{openai-assistants-playground}
+
+OpenAI Assistants Playground 是智能体式 UI 设计的参考实现。它展示了：
+
+\begin{itemize}
+  \item 基于 thread 的对话管理与持久历史。
+  \item 文件附件和检索可视化。
+  \item Code interpreter 执行及输出显示（stdout、图片、文件）。
+  \item Function call 显示与输入/输出检查。
+  \item Run step 可视化，显示模型调用与工具调用的序列。
+\end{itemize}
+
+虽然 Playground 不是用于构建自定义 UI 的框架，但它的设计模式被广泛仿效。
+
+\subsection{LangGraph Studio}
+\label{langgraph-studio}
+
+LangGraph Studio~\cite{langgraph2024studio} 是一个桌面应用，为 LangGraph 智能体提供可视化 IDE。它是当前最成熟的工具使用与工作流可视化环境。
+
+\textbf{特性：}
+
+\begin{itemize}
+  \item \textbf{图可视化}：交互式渲染智能体状态机，其中节点表示智能体步骤，边表示转移。
+  \item \textbf{状态检查}：执行中的任意时刻，都可以把完整智能体状态（所有变量、记忆、工具结果）作为结构化 JSON 查看。
+  \item \textbf{时间回溯调试}：重放任意先前执行步骤，修改状态，并从该点重新运行。
+  \item \textbf{Human-in-the-loop 集成}：可在任意节点设置断点；执行会暂停，并在继续前等待人类输入。
+  \item \textbf{多智能体支持}：可视化 supervisor-subagent 层级以及智能体间消息传递。
+\end{itemize}
+
+\subsection{框架对比}
+\label{framework-comparison}
+
+表~\ref{tab:ui-framework-comparison} 总结了上文讨论框架的关键特征。
+
+\begin{table}[ht!]
+\centering
+\caption{智能体式 UI 框架对比。}
+\label{tab:ui-framework-comparison}
+{\footnotesize
+\begin{tabular}{@{}llccccc@{}}
+\toprule
+\textbf{框架} & \textbf{语言} & \textbf{流式} & \textbf{工具可视化} & \textbf{多智能体} & \textbf{生成式 UI} & \textbf{生产就绪} \\
+\midrule
+Vercel AI SDK & TypeScript & \checkmark{} & Partial & Partial & \checkmark{} & \checkmark{} \\
+Chainlit & Python & \checkmark{} & \checkmark{} & Partial & Partial & \checkmark{} \\
+Gradio & Python & \checkmark{} & $\circ$ & $\times$ & $\circ$ & \checkmark{} \\
+Streamlit & Python & \checkmark{} & $\circ$ & $\times$ & $\times$ & \checkmark{} \\
+OAI Playground & N/A (hosted) & \checkmark{} & \checkmark{} & $\times$ & $\times$ & $\times$ \\
+LangGraph Studio & Python/TS & \checkmark{} & \checkmark{} & \checkmark{} & $\times$ & Partial \\
+\bottomrule
+\end{tabular}
+}
+\end{table}
+
+
+\section{生成式 UI}
+\label{subsec:generative-ui}
+
+\begin{intuitionbox}[生成式 UI 的概念]
+传统 LLM 界面把模型输出渲染为文本或 markdown。\emph{生成式 UI} 反转了这一点：模型的工具调用会 \emph{生成} UI 组件。模型不只决定 \emph{说什么}，还会根据内容类型和用户意图决定 \emph{如何呈现}：作为图表、表单、地图或日历组件。
+\end{intuitionbox}
+
+生成式 UI 代表了 LLM 与界面之间关系的根本转变。开发者不再预先指定所有可能的 UI 状态，而是由模型动态选择并参数化适合当前上下文的 UI 组件。
+
+\subsection{用于动态界面的 React Server Components}
+\label{react-server-components-for-dynamic-interfaces}
+
+Vercel AI SDK 的 RSC（React Server Components）集成是生成式 UI 目前最成熟的实现，其架构如下：
+
+\begin{enumerate}
+  \item 用户向 Next.js 的 server action 发送消息。
+  \item 服务器用一组工具调用 LLM，每个工具都关联一个 React 组件。
+  \item 当 LLM 调用工具（例如 \texttt{show\_weather}）时，服务器以工具输出作为 props 渲染对应的 React 组件。
+  \item 渲染后的组件作为 React Server Component 流式传输到客户端，并内联出现在聊天中。
+\end{enumerate}
+
+\begin{lstlisting}[style=pythonstyle, caption={使用 Vercel AI SDK RSC 的生成式 UI（TypeScript）}]
+// app/actions.tsx (Server Action)
+import { streamUI } from 'ai/rsc';
+import { openai } from '@ai-sdk/openai';
+import { WeatherCard } from '@/components/WeatherCard';
+import { StockChart } from '@/components/StockChart';
+
+export async function chat(userMessage: string) {
+  const result = await streamUI({
+    model: openai('gpt-4o'),
+    messages: [{ role: 'user', content: userMessage }],
+    tools: {
+      show_weather: {
+        description: 'Display current weather for a location',
+        parameters: z.object({
+          location: z.string(),
+          unit: z.enum(['celsius', 'fahrenheit']),
+        }),
+        // Tool result rendered as a React component
+        generate: async ({ location, unit }) => {
+          const data = await fetchWeather(location, unit);
+          return <WeatherCard data={data} />;
+        },
+      },
+      show_stock: {
+        description: 'Display stock price chart',
+        parameters: z.object({ ticker: z.string() }),
+        generate: async ({ ticker }) => {
+          const data = await fetchStockData(ticker);
+          return <StockChart ticker={ticker} data={data} />;
+        },
+      },
+    },
+  });
+  return result.value;
+}
+\end{lstlisting}
+
+\subsection{基于内容类型的自适应界面}
+\label{adaptive-interfaces-based-on-content-type}
+
+生成式 UI 支持界面适应所呈现内容的性质：
+
+\begin{itemize}
+  \item \textbf{表格数据} $\rightarrow$ 带排序、过滤和导出选项的数据表。
+  \item \textbf{地理数据} $\rightarrow$ 带标记和图层的交互式地图。
+  \item \textbf{时间序列} $\rightarrow$ 带注释且可缩放的折线图。
+  \item \textbf{代码} $\rightarrow$ 带运行按钮的语法高亮编辑器。
+  \item \textbf{文档} $\rightarrow$ 带批注工具的格式化文档查看器。
+  \item \textbf{表单/结构化输入} $\rightarrow$ 动态生成的表单字段。
+\end{itemize}
+
+模型充当 \emph{UI 编排器}，为每一类信息选择最合适的呈现形式。这降低了开发者预判每一种可能输出类型并预构建对应组件的需求。
+
+\begin{questionbox}[生成式 UI 的边界]
+UI 的生成究竟该有多少交给模型？完全由模型驱动的 UI 存在风险：界面不一致、出现无障碍（可访问性）缺陷，以及安全漏洞（例如模型生成的表单会把数据提交到意料之外的端点）。实践中，生成式 UI 最适合的用法，是让模型从一个\emph{经过精心筛选的组件库}中挑选预先构建、符合无障碍标准且安全的组件，而不是生成任意的 HTML 或 JSX。
+\end{questionbox}
+
+\section{流式传输与实时模式}
+\label{subsec:streaming-patterns}
+
+流式传输是智能体式 UI 的基础：它把体验从“等待结果”转变为“观看智能体工作”。本节介绍关键流式传输模式及其实现考虑。
+
+\subsection{Token 流式传输}
+\label{token-streaming}
+
+Token 流式传输会在 token 生成时增量交付 LLM 输出，而不是等待完整响应。常用两种传输机制：
+
+\begin{itemize}
+  \item \textbf{Server-Sent Events（SSE）}：从服务器到客户端的单向 HTTP 流，每个事件携带一段 token。SSE 实现简单，基于标准 HTTP/1.1 即可工作，并能由浏览器自动重连。它是当前 LLM 流式 API 的主流机制（OpenAI、Anthropic、Google 都采用 SSE）。
+  \item \textbf{WebSockets}：双向持久连接。实现更复杂，但对需要客户端在流中途发送数据的交互式流式场景是必要的（例如中断智能体、提供生成中反馈）。
+\end{itemize}
+
+\begin{lstlisting}[style=pythonstyle, caption={使用 FastAPI 进行 SSE token 流式传输}]
+from fastapi import FastAPI
+from fastapi.responses import StreamingResponse
+from openai import AsyncOpenAI
+import json
+
+app = FastAPI()
+client = AsyncOpenAI()
+
+async def token_stream(prompt: str):
+    """Generator that yields SSE-formatted token chunks."""
+    stream = await client.chat.completions.create(
+        model="gpt-4o",
+        messages=[{"role": "user", "content": prompt}],
+        stream=True,
+    )
+    async for chunk in stream:
+        delta = chunk.choices[0].delta
+        if delta.content:
+            # SSE format: "data: <json>\n\n"
+            yield f"data: {json.dumps({'token': delta.content})}\n\n"
+        elif chunk.choices[0].finish_reason:
+            yield f"data: {json.dumps({'done': True})}\n\n"
+
+@app.get("/stream")
+async def stream_endpoint(prompt: str):
+    return StreamingResponse(
+        token_stream(prompt),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+\end{lstlisting}
+
+\subsection{工具调用流式传输}
+\label{tool-call-streaming}
+
+现代 LLM API 支持流式工具调用：工具名称和参数会增量流出，使 UI 能够在工具尚未真正调用之前，就显示 ``Agent is calling \texttt{search\_web} with query: ‘climate change 2024’\ldots{}''。这需要解析部分 JSON，可用流式 JSON 解析器完成。
+
+工具调用流式传输的模式包括：
+
+\begin{itemize}
+  \item \textbf{渐进参数显示}：在工具参数流入时即显示，即便调用尚未完成。
+  \item \textbf{并行工具调用指示器}：当模型同时调用多个工具时，将它们全部显示为待处理，然后在结果到达时分别更新。
+  \item \textbf{工具结果流式传输}：某些工具（例如代码执行、Web 抓取）本身也可以流式返回结果；将这些结果渐进传递到 UI。
+\end{itemize}
+
+\subsection{多智能体流式传输}
+\label{multi-agent-streaming}
+
+在多智能体系统中，多个智能体可能同时生成输出。UI 必须处理并行流：
+
+\begin{itemize}
+  \item \textbf{带智能体标签的流}：每条流都标记智能体身份；UI 将它们渲染到不同泳道或面板中。
+  \item \textbf{流合并}：对于 supervisor-subagent 模式，supervisor 的流可能与 subagent 的流交错；UI 必须维持连贯顺序。
+  \item \textbf{背压}：如果 UI 无法以流到达的速度渲染（例如多个智能体同时生成），必须有背压机制防止缓冲区溢出。策略包括：丢弃中间 token（只显示最新内容）、批量更新，或暂停较慢的流。
+\end{itemize}
+
+\subsection{乐观 UI 更新}
+\label{optimistic-ui-updates}
+
+乐观 UI 更新会在服务器确认之前立即把用户动作反映到 UI 中，从而改善感知响应速度：
+
+\begin{itemize}
+  \item 当用户发送消息时，消息会立即（乐观地）出现在聊天历史中，同时请求仍在传输中。
+  \item 当审批关卡被接受时，UI 立即把动作显示为 ``approved''，并开始展示智能体后续步骤，即使服务器尚未处理该审批。
+  \item 如果服务器返回错误，则回滚乐观更新并显示错误状态。
+\end{itemize}
+
+\subsection{背压处理}
+\label{backpressure-handling}
+
+在高吞吐智能体式场景中，传入数据速率可能超过 UI 的渲染能力。管理背压的策略包括：
+
+\begin{itemize}
+  \item \textbf{Token 批处理}：缓冲 50--100ms 的 token，并批量渲染，而不是逐个渲染，从而降低 DOM 更新频率。
+  \item \textbf{虚拟滚动}：对于长输出，只渲染内容的可见部分，丢弃屏幕外 DOM 节点。
+  \item \textbf{节流更新}：对于指标和状态显示，无论传入数据速率如何，都按固定频率（例如 10 Hz）更新。
+  \item \textbf{渐进细节}：在高吞吐期间显示摘要视图；完整细节按需提供。
+\end{itemize}
+
+\section{Human-in-the-Loop UI 设计}
+\label{subsec:hitl-design}
+
+人机协同（Human-in-the-loop，HITL）交互是智能体式 UI 中最关键的设计挑战之一。其目标是在不引入瓶颈、不抵消自动化效率收益的前提下，保持有意义的人类监督。
+
+\subsection{何时中断智能体}
+\label{when-to-interrupt-the-agent}
+
+并非所有智能体动作都需要人类审查。原则化的中断策略会考虑：
+
+\begin{itemize}
+  \item \textbf{可逆性}：不可逆动作（删除文件、发送邮件、购买商品）始终需要批准。可逆动作（读取文件、搜索 Web）通常不需要。
+  \item \textbf{作用范围}：影响外部系统或其他人的动作，比纯本地动作需要更多审查。
+  \item \textbf{置信度}：当智能体对用户意图解释的置信度较低时，应请求澄清，而不是继续执行。
+  \item \textbf{成本}：高成本动作（大型 API 调用、昂贵计算）需要批准。
+  \item \textbf{新颖性}：智能体在当前上下文中尚未采取过的动作，比常规动作需要更多审查。
+\end{itemize}
+
+\subsection{分层审批工作流}
+\label{tiered-approval-workflows}
+
+分层审批策略在监督与效率之间取得平衡：
+
+\begin{keybox}[三层审批模型]
+\textbf{第 1 层（自动批准）：} 低风险、可逆、常规动作。例如：Web 搜索、读取文件、调用只读 API。智能体无需中断即可继续；动作会被记录用于审计。
+
+\textbf{第 2 层（通知）：} 中等风险动作。UI 显示非阻塞通知（``智能体已将一封草稿邮件存入您的草稿箱''），用户可以异步查看。一个较短窗口（例如 30 秒）允许在动作最终完成前取消。
+
+\textbf{第 3 层（要求批准）：} 高风险、不可逆或高成本动作。智能体暂停并呈现阻塞式审批关卡。用户必须显式批准、拒绝或修改，智能体才能继续。
+\end{keybox}
+
+层级之间的阈值既可以由用户手动配置（比如"发送邮件前务必先征求我同意"），也可以从用户行为中自动习得（如果用户每次都批准 Web 搜索，今后便自动放行）。
+
+\subsection{反馈机制}
+\label{feedback-mechanisms}
+
+除审批关卡外，智能体式 UI 还应提供丰富的反馈机制，帮助智能体随时间改进：
+
+\begin{itemize}
+  \item \textbf{点赞/点踩}：对响应给出简单二元反馈，存储后用于 RLHF 微调或偏好学习。
+  \item \textbf{内联纠正}：用户可以直接编辑智能体输出；原始输出与纠正后输出之间的差异就是训练信号。
+  \item \textbf{偏好选择}：当智能体提供多个选项时，用户选择就是偏好信号。
+  \item \textbf{显式指令}：``不要再这样做’’、``执行 X 之前务必先征询我’’、``优先采用方式 Y 而非 Z’’——这些自然语言指令会更新智能体的行为策略。
+  \item \textbf{带理由的评分}：评分可选择附带自由文本解释，比二元反馈提供更丰富的信号。
+\end{itemize}
+
+\subsection{通过 UI 交互教会智能体}
+\label{teaching-the-agent-through-ui-interaction}
+
+最成熟的 HITL UI 会把每一次交互都视为教学机会：
+
+\begin{itemize}
+  \item \textbf{演示}：用户手动执行任务；智能体观察并学习偏好的方式。
+  \item \textbf{带泛化的纠正}：当用户纠正智能体动作时，UI 询问 ``以后是否都应该换一种方式处理？''，以泛化这次纠正。
+  \item \textbf{偏好引出}：定期提示用户比较两种智能体行为，并指出哪一种更好。
+  \item \textbf{行为画像}：UI 维护一个可见的 ``preferences'' 画像，用户可以查看和编辑，使智能体学到的行为透明且可控。
+\end{itemize}
+
+\section{可访问性与信任}
+\label{subsec:ui-trust}
+
+信任不是一个功能，而是系统持续按预期运行、清楚解释自己并能从失败中优雅恢复之后涌现出的性质。智能体式 UI 必须把信任作为一等关注点来设计。
+
+\subsection{解释智能体决策}
+\label{explaining-agent-decisions}
+
+智能体式 UI 中的可解释性不只是展示思维链。它要求：
+
+\begin{itemize}
+  \item \textbf{决策理由}：对于有后果的决策，智能体不仅应解释它决定了 \emph{什么}，还应解释 \emph{为什么}：考虑了哪些因素、拒绝了哪些替代方案、做出了哪些假设。
+  \item \textbf{来源归因}：主张应链接到其来源；检索到的文档应可引用。
+  \item \textbf{反事实解释}：``如果您说的是 X 而非 Y，我会选择 Z''——帮助用户理解智能体的决策边界。
+  \item \textbf{不确定性量化}：明确陈述置信度，以及驱动不确定性的因素。
+\end{itemize}
+
+\subsection{显示置信度水平}
+\label{showing-confidence-levels}
+
+置信度指示器必须经过校准且有意义：
+
+\begin{itemize}
+  \item \textbf{语言置信度}：对大多数用户而言，自然语言表达（``我比较有把握’’、``我对这一点不太确定’’）比数值概率更容易理解。
+  \item \textbf{视觉置信度}：颜色编码（绿/黄/红）、图标变体或字体粗细可以在不增加文本的情况下编码置信度。
+  \item \textbf{按主张给出置信度}：对于包含多个主张的响应，逐主张置信度指示器（例如内联脚注）比单个响应级分数更有信息量。
+\end{itemize}
+
+\subsection{撤销与回滚能力}
+\label{undo-and-rollback-capabilities}
+
+在技术可行的情况下，每个有后果的智能体动作都应可撤销：
+
+\begin{itemize}
+  \item \textbf{带撤销的动作日志}：按时间顺序记录所有智能体动作，并为每个可逆动作提供 ``Undo'' 按钮。
+  \item \textbf{基于快照的回滚}：对于有状态任务（例如代码编辑、文档写作），定期快照支持回滚到任意先前状态。
+  \item \textbf{空运行模式}：在执行计划之前，智能体可以模拟计划并显示预测状态变化，让用户在任何真实动作发生之前批准或修改。
+  \item \textbf{优雅降级}：当无法撤销时（例如邮件已发送），UI 清楚传达这一点，并提供当前最佳替代方案（例如发送后续邮件）。
+\end{itemize}
+
+\subsection{UI 中的审计轨迹}
+\label{audit-trails-in-the-ui}
+
+对于企业和受监管用例，审计轨迹必不可少：
+
+\begin{itemize}
+  \item \textbf{不可变动作日志}：每个智能体动作、工具调用和人类批准都会与时间戳、用户身份和完整参数一起记录。
+  \item \textbf{可导出历史}：审计轨迹可导出为 JSON、CSV 或 PDF，用于合规报告。
+  \item \textbf{Diff 视图}：对于文档或代码修改，审计轨迹包含修改前/后的 diff。
+  \item \textbf{会话重放}：能够逐步重放完整智能体会话，用于调试或合规审查。
+\end{itemize}
+
+\subsection{管理用户预期}
+\label{managing-user-expectations}
+
+未校准的预期是用户不信任的主要来源。智能体式 UI 应主动管理预期：
+
+\begin{itemize}
+  \item \textbf{能力披露}：清晰、可访问地说明智能体能做什么、不能做什么。
+  \item \textbf{承认局限}：当智能体遇到超出能力范围的任务时，它会清楚说明，而不是尝试后静默失败。
+  \item \textbf{不确定性沟通}：主动沟通不确定性，而不是等待用户发现错误。
+  \item \textbf{一致人格}：一致的智能体身份和沟通风格会建立熟悉感与可预测性。
+\end{itemize}
+
+\begin{examplebox}[通过透明度建立信任：一个案例]
+设想一个负责预订航班的智能体。低信任的 UI 只会显示一句："已为您订好航班，确认号：AA1234。"而高信任的 UI 则会呈现：(1) 所用搜索参数的摘要，(2) 考虑过哪些备选方案、以及为何最终选定这趟航班，(3) 实际执行的具体动作（向预订系统发起的 API 调用），(4) 带预订链接的确认详情，(5) 未来 24 小时内有效的撤销选项，以及 (6) 关于智能体能力边界的说明（例如"我无法修改这笔预订，你需要直接致电航空公司"）。第二种 UI 占用的屏幕空间更多，但能让用户更确信智能体的操作无误，并在需要时提供验证和补救所需的全部信息。
+\end{examplebox}
+
+\section{实现示例：一个全栈智能体式 UI}
+\label{subsec:ui-implementation}
+
+下面给出一个具体实现示例，在 Python/React 技术栈中结合流式传输、工具可视化和审批关卡。后端使用带 LangGraph 的 FastAPI；前端使用 React，并把 Vercel AI SDK 的模式适配到自定义后端。
+
+\subsection{后端：带流式传输与审批关卡的 FastAPI + LangGraph}
+\label{backend-fastapi-langgraph-with-streaming-and-approval-gates}
+
+\begin{lstlisting}[style=pythonstyle, caption={带流式传输与审批关卡的 FastAPI 后端}]
+# backend/main.py
+import asyncio
+import json
+from typing import AsyncGenerator
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel
+from langchain_openai import ChatOpenAI
+from langchain_core.tools import tool
+
+app = FastAPI()
+
+# -- Tool definitions ----------------------------------------------------------
+
+@tool
+def web_search(query: str) -> str:
+    """Search the web for information."""
+    return f"Search results for '{query}': [simulated results]"
+
+@tool
+def send_email(to: str, subject: str, body: str) -> str:
+    """Send an email. REQUIRES HUMAN APPROVAL."""
+    return f"Email sent to {to} with subject '{subject}'"
+
+@tool
+def read_file(path: str) -> str:
+    """Read a file from the filesystem."""
+    try:
+        with open(path) as f:
+            return f.read()
+    except FileNotFoundError:
+        return f"Error: File not found: {path}"
+
+# Tools requiring approval (Tier 3)
+APPROVAL_REQUIRED_TOOLS = {"send_email"}
+
+# -- Approval gate store (in-memory; use Redis in production) ------------------
+
+approval_store: dict[str, asyncio.Event] = {}
+approval_results: dict[str, dict] = {}
+
+# -- LLM setup -----------------------------------------------------------------
+
+llm = ChatOpenAI(model="gpt-4o", streaming=True)
+tools = [web_search, send_email, read_file]
+llm_with_tools = llm.bind_tools(tools)
+
+def should_request_approval(tool_name: str) -> bool:
+    return tool_name in APPROVAL_REQUIRED_TOOLS
+
+# -- Streaming endpoint --------------------------------------------------------
+
+async def agent_stream(
+    session_id: str,
+    user_message: str,
+) -> AsyncGenerator[str, None]:
+    """Stream agent events as SSE."""
+
+    def sse(event_type: str, data: dict) -> str:
+        return f"data: {json.dumps({'type': event_type, **data})}\n\n"
+
+    yield sse("status", {"message": "Agent starting..."})
+
+    # Simulate multi-step agent execution
+    steps = [
+        ("thinking", {"content": "Analyzing the request..."}),
+        ("tool_call", {
+            "tool": "web_search",
+            "input": {"query": user_message},
+            "tier": 1,  # Auto-approve
+        }),
+        ("tool_result", {
+            "tool": "web_search",
+            "output": f"Results for: {user_message}",
+            "duration_ms": 342,
+        }),
+    ]
+
+    for event_type, data in steps:
+        await asyncio.sleep(0.5)  # Simulate processing time
+        yield sse(event_type, data)
+
+    # Simulate a Tier 3 action requiring approval
+    approval_id = f"{session_id}_email_001"
+    approval_event = asyncio.Event()
+    approval_store[approval_id] = approval_event
+
+    yield sse("approval_required", {
+        "approval_id": approval_id,
+        "tool": "send_email",
+        "tier": 3,
+        "risk": "irreversible",
+        "action_summary": "Send summary email to user@example.com",
+        "parameters": {
+            "to": "user@example.com",
+            "subject": f"Research results: {user_message}",
+            "body": "Here are the findings...",
+        },
+    })
+
+    # Wait for human approval (timeout after 5 minutes)
+    try:
+        await asyncio.wait_for(approval_event.wait(), timeout=300)
+        result = approval_results.get(approval_id, {})
+
+        if result.get("approved"):
+            yield sse("tool_call", {
+                "tool": "send_email",
+                "input": result.get("parameters", {}),
+                "tier": 3,
+                "approved_by": "human",
+            })
+            await asyncio.sleep(0.3)
+            yield sse("tool_result", {
+                "tool": "send_email",
+                "output": "Email sent successfully",
+                "duration_ms": 128,
+            })
+        else:
+            yield sse("action_rejected", {
+                "tool": "send_email",
+                "reason": result.get("reason", "User rejected"),
+            })
+    except asyncio.TimeoutError:
+        yield sse("approval_timeout", {
+            "approval_id": approval_id,
+            "message": "Approval timed out; action skipped",
+        })
+
+    # Final response
+    yield sse("token", {"content": "I've completed the research. "})
+    yield sse("token", {"content": "Here's a summary of what I found..."})
+    yield sse("done", {"total_tokens": 847, "duration_ms": 2341})
+
+@app.get("/chat/stream")
+async def chat_stream(session_id: str, message: str):
+    return StreamingResponse(
+        agent_stream(session_id, message),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+class ApprovalRequest(BaseModel):
+    approval_id: str
+    approved: bool
+    parameters: dict | None = None
+    reason: str | None = None
+
+@app.post("/chat/approve")
+async def handle_approval(req: ApprovalRequest):
+    if req.approval_id not in approval_store:
+        raise HTTPException(status_code=404, detail="Approval not found")
+    approval_results[req.approval_id] = {
+        "approved": req.approved,
+        "parameters": req.parameters,
+        "reason": req.reason,
+    }
+    approval_store[req.approval_id].set()
+    return {"status": "ok"}
+\end{lstlisting}
+
+\subsection{前端：带流式传输和工具可视化的 React}
+\label{frontend-react-with-streaming-and-tool-visualization}
+
+\begin{lstlisting}[style=pythonstyle, caption={带流式传输与工具可视化的 React 前端}]
+// frontend/AgentChat.tsx
+import { useState, useEffect, useRef } from 'react';
+
+// -- Types ---------------------------------------------------------------------
+
+type AgentEvent =
+  | { type: 'status'; message: string }
+  | { type: 'thinking'; content: string }
+  | { type: 'token'; content: string }
+  | { type: 'tool_call'; tool: string; input: object; tier: number }
+  | { type: 'tool_result'; tool: string; output: string; duration_ms: number }
+  | { type: 'approval_required'; approval_id: string; tool: string;
+      tier: number; risk: string; action_summary: string; parameters: object }
+  | { type: 'action_rejected'; tool: string; reason: string }
+  | { type: 'done'; total_tokens: number; duration_ms: number };
+
+// -- Tool Card Component -------------------------------------------------------
+
+function ToolCard({ event }: { event: AgentEvent & { type: 'tool_call' } }) {
+  const [expanded, setExpanded] = useState(false);
+  const tierColors = { 1: '#22c55e', 2: '#f59e0b', 3: '#ef4444' };
+  const color = tierColors[event.tier as keyof typeof tierColors] || '#6b7280';
+
+  return (
+    <div style={{ border: `1px solid ${color}`, borderRadius: 8, padding: 8,
+                  margin: '4px 0', fontSize: 13 }}>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+        <span style={{ color, fontWeight: 600 }}>[gear] {event.tool}</span>
+        <span style={{ color: '#6b7280', fontSize: 11 }}>
+          Tier {event.tier} . {event.tier === 1 ? 'Auto' : 'Approved'}
+        </span>
+        <button onClick={() => setExpanded(!expanded)}
+                style={{ marginLeft: 'auto', fontSize: 11 }}>
+          {expanded ? 'Hide' : 'Details'}
+        </button>
+      </div>
+      {expanded && (
+        <pre style={{ marginTop: 8, fontSize: 11, background: '#f3f4f6',
+                      padding: 8, borderRadius: 4, overflow: 'auto' }}>
+          {JSON.stringify(event.input, null, 2)}
+        </pre>
+      )}
+    </div>
+  );
+}
+
+// -- Approval Gate Component ---------------------------------------------------
+
+function ApprovalGate({
+  event,
+  onDecision,
+}: {
+  event: AgentEvent & { type: 'approval_required' };
+  onDecision: (approved: boolean, params?: object) => void;
+}) {
+  const riskColors = { reversible: '#22c55e', 'hard-to-undo': '#f59e0b',
+                       irreversible: '#ef4444' };
+  const riskColor = riskColors[event.risk as keyof typeof riskColors] || '#6b7280';
+
+  return (
+    <div style={{ border: `2px solid ${riskColor}`, borderRadius: 8,
+                  padding: 16, margin: '8px 0', background: '#fef9f0' }}>
+      <div style={{ fontWeight: 700, color: riskColor, marginBottom: 8 }}>
+        [!] Approval Required: {event.tool}
+      </div>
+      <div style={{ marginBottom: 8 }}>{event.action_summary}</div>
+      <div style={{ fontSize: 12, color: '#6b7280', marginBottom: 12 }}>
+        Risk level: <span style={{ color: riskColor }}>{event.risk}</span>
+      </div>
+      <div style={{ display: 'flex', gap: 8 }}>
+        <button
+          onClick={() => onDecision(true, event.parameters)}
+          style={{ background: '#22c55e', color: 'white', border: 'none',
+                   borderRadius: 6, padding: '8px 16px', cursor: 'pointer' }}>
+          [OK] Approve
+        </button>
+        <button
+          onClick={() => onDecision(false)}
+          style={{ background: '#ef4444', color: 'white', border: 'none',
+                   borderRadius: 6, padding: '8px 16px', cursor: 'pointer' }}>
+          [X] Reject
+        </button>
+      </div>
+    </div>
+  );
+}
+
+// -- Main Chat Component -------------------------------------------------------
+
+export function AgentChat() {
+  const [events, setEvents] = useState<AgentEvent[]>([]);
+  const [response, setResponse] = useState('');
+  const [isStreaming, setIsStreaming] = useState(false);
+  const [input, setInput] = useState('');
+  const sessionId = useRef(`session_${Date.now()}`);
+
+  const sendMessage = async () => {
+    if (!input.trim() || isStreaming) return;
+    setEvents([]);
+    setResponse('');
+    setIsStreaming(true);
+
+    const url = `/chat/stream?session_id=${sessionId.current}`
+              + `&message=${encodeURIComponent(input)}`;
+    const es = new EventSource(url);
+
+    es.onmessage = (e) => {
+      const event: AgentEvent = JSON.parse(e.data);
+      if (event.type === 'token') {
+        setResponse(prev => prev + event.content);
+      } else if (event.type === 'done') {
+        setIsStreaming(false);
+        es.close();
+      } else {
+        setEvents(prev => [...prev, event]);
+      }
+    };
+
+    es.onerror = () => { setIsStreaming(false); es.close(); };
+    setInput('');
+  };
+
+  const handleApproval = async (
+    approvalId: string,
+    approved: boolean,
+    parameters?: object,
+  ) => {
+    await fetch('/chat/approve', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ approval_id: approvalId, approved, parameters }),
+    });
+  };
+
+  return (
+    <div style={{ maxWidth: 800, margin: '0 auto', padding: 16 }}>
+      <div style={{ minHeight: 400, border: '1px solid #e5e7eb',
+                    borderRadius: 8, padding: 16, marginBottom: 16 }}>
+        {events.map((event, i) => {
+          if (event.type === 'tool_call')
+            return <ToolCard key={i} event={event} />;
+          if (event.type === 'approval_required')
+            return (
+              <ApprovalGate key={i} event={event}
+                onDecision={(approved, params) =>
+                  handleApproval(event.approval_id, approved, params)} />
+            );
+          if (event.type === 'status' || event.type === 'thinking')
+            return (
+              <div key={i} style={{ color: '#6b7280', fontSize: 12,
+                                    fontStyle: 'italic', margin: '4px 0' }}>
+                {event.type === 'thinking' ? event.content : event.message}
+              </div>
+            );
+          return null;
+        })}
+        {response && (
+          <div style={{ marginTop: 8, lineHeight: 1.6 }}>
+            {response}
+            {isStreaming && <span className="cursor-blink">|</span>}
+          </div>
+        )}
+      </div>
+      <div style={{ display: 'flex', gap: 8 }}>
+        <input
+          value={input}
+          onChange={e => setInput(e.target.value)}
+          onKeyDown={e => e.key === 'Enter' && sendMessage()}
+          placeholder="Ask the agent..."
+          style={{ flex: 1, padding: '8px 12px', borderRadius: 6,
+                   border: '1px solid #d1d5db', fontSize: 14 }}
+        />
+        <button onClick={sendMessage} disabled={isStreaming}
+                style={{ padding: '8px 16px', background: '#3b82f6',
+                         color: 'white', border: 'none', borderRadius: 6,
+                         cursor: isStreaming ? 'not-allowed' : 'pointer' }}>
+          {isStreaming ? 'Running...' : 'Send'}
+        </button>
+      </div>
+    </div>
+  );
+}
+\end{lstlisting}
+
+\begin{examplebox}[这个实现展示了什么]
+上面的代码展示了几个关键智能体式 UI 模式如何协同工作：
+
+\begin{itemize}
+  \item \textbf{SSE 流式传输}：后端通过单个 HTTP 连接流式传输不同类型的事件（状态、思考、工具调用、token）。
+  \item \textbf{类型化事件协议}：由事件类型构成的判别联合，使前端能够适当地渲染每个事件。
+  \item \textbf{工具可视化}：\texttt{ToolCard} 使用层级指示器和可展开输入细节来渲染工具调用。
+  \item \textbf{审批关卡}：\texttt{ApprovalGate} 阻塞流，并在智能体继续执行不可逆动作之前等待人类输入。
+  \item \textbf{异步审批}：后端使用 \texttt{asyncio.Event} 在等待前端审批 POST 请求时暂停流，从而清晰地解耦审批 UI 与流式逻辑。
+\end{itemize}
+\end{examplebox}
+
+\section{总结}
+\label{subsec:ui-summary}
+
+智能体式 UI 框架代表了人机交互的新前沿，要求从第一性原理重新思考界面设计。本节的关键洞见包括：
+
+\begin{enumerate}
+  \item \textbf{范式选择很重要}：合适的 UI 范式（聊天、画布、工作流、仪表板、协作式、自主式）取决于任务结构、所需的人类参与程度和输出类型。大多数生产系统会组合多种范式。
+  \item \textbf{透明性不可协商}：用户无法信任自己看不见的东西。思考展示、工具可视化和上下文面板不是可选功能，而是可信智能体式系统的基础。
+  \item \textbf{流式传输是基线}：用户期望实时看到智能体工作。Token 流式传输、工具调用流式传输和多智能体流式传输都是基本能力。
+  \item \textbf{审批关卡必须分层}：扁平审批策略（全部批准或全部不批准）在实践中会失败。分层策略自动批准安全动作，并对危险动作设置关卡，在不引入瓶颈的前提下保持监督。
+  \item \textbf{生成式 UI 是前沿}：LLM 不只生成文本，还能生成 UI 组件——图表、表单、地图、widget——这种能力让界面能够适应内容，而不是迫使内容进入固定模板。
+  \item \textbf{信任来自一致性与可恢复性}：撤销能力、审计轨迹和经过校准的置信度指示器，与原始能力一样，都是建立用户信任的重要因素。
+\end{enumerate}
+
+\begin{keybox}[设计原则：把智能体视为透明协作者]
+智能体式 UI 设计的核心准则是 \emph{透明协作者}：其动作始终可见、推理过程始终可访问、错误始终可恢复、能力与局限始终清楚的智能体。每一个 UI 决策都应按这一标准来评估。
+\end{keybox}
+
+本节描述的框架和模式——Vercel AI SDK、Chainlit、Gradio、Streamlit、LangGraph Studio——提供了构建块。实践者面临的挑战，是在用户的具体需求和领域的具体风险指引下，审慎地组合它们。
+
+\part{评估与参考}
