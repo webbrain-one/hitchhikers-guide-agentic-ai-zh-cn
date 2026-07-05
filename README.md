@@ -13,6 +13,16 @@
 
 这不是官方中文版，也不表示原作者或 arXiv 对译文逐字审阅或背书。涉及关键技术细节时，请以英文原文为准。
 
+## 译者说明与联系
+
+译文在忠实原意的前提下，对中文表达与排版做了必要适配；术语力求前后一致，公式、代码、专有名词与文献引用均与原书保持可追溯。书中若有疏漏、误译或排版问题，责任在译者，不代表原作者的观点或表述。
+
+- 简体中文翻译与编辑：Andy Bo Wu
+- 邮箱：<andybowu@gmail.com>
+- GitHub：[@AndyBoWu](https://github.com/AndyBoWu)
+- LinkedIn：[andybowu](https://www.linkedin.com/in/andybowu)
+- X：[@andybowu](https://x.com/andybowu)
+
 ## 仓库结构
 
 ```text
@@ -36,7 +46,7 @@ latexmk -xelatex -interaction=nonstopmode -halt-on-error -outdir=output/pdf zh/b
 
 ## 反馈
 
-欢迎通过 GitHub Issues 提交错别字、漏译、术语建议或排版问题。反馈时请尽量附上 PDF 页码、章节标题或对应源码位置。
+欢迎通过 GitHub Issues 提交错别字、漏译、术语建议或排版问题，也可以通过上面的联系方式与译者交流。反馈时请尽量附上 PDF 页码、章节标题或对应源码位置。
 
 ## 署名
 
