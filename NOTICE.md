@@ -13,7 +13,7 @@
 
 - 中文工作译名：《智能体式 AI 漫游指南：从基础到系统》
 - 简体中文翻译与编辑：Andy Bo Wu
-- GitHub: `@AndyBoWu`
+- GitHub: <https://github.com/andybowu>
 - Status: 经原作者授权的简体中文翻译
 
 This is a Simplified Chinese translation prepared with the permission of the original author, Haggai Roitman, and released under CC BY-SA 4.0. The author has not line-by-line verified the translation's accuracy, and arXiv does not review or endorse content.

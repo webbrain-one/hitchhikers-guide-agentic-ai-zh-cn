@@ -19,8 +19,8 @@
 
 - 简体中文翻译与编辑：Andy Bo Wu
 - 邮箱：<andybowu@gmail.com>
-- GitHub：[@AndyBoWu](https://github.com/AndyBoWu)
-- LinkedIn：[andybowu](https://www.linkedin.com/in/andybowu)
+- GitHub：<https://github.com/andybowu>
+- LinkedIn：<https://www.linkedin.com/in/andybowu/>
 - X：[@andybowu](https://x.com/andybowu)
 
 ## 仓库结构
