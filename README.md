@@ -21,7 +21,7 @@
 - 邮箱：<andybowu@gmail.com>
 - GitHub：<https://github.com/andybowu>
 - LinkedIn：<https://www.linkedin.com/in/andybowu/>
-- X：[@andybowu](https://x.com/andybowu)
+- X：<https://x.com/andybowu>
 
 ## 仓库结构
 
